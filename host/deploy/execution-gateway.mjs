@@ -7,6 +7,26 @@ import { fileURLToPath } from 'node:url';
 import { equal, sendJson, securityHeaders } from '../server/security.mjs';
 import { proxyHttp, proxyWebSocket } from '../server/proxy.mjs';
 
+/** Fork exec-daemon ports start here (SAND_BOX_FORK_PORT_BASES.execDaemon). */
+export const FORK_EXEC_PORT_BASE = 14000;
+export const FORK_PROXY_PORT = 18450;
+export const MAX_FORK_WINDOW = 256;
+
+/** Route /exec-fork/<index>/... to a local fork daemon, or to the box-side fork-proxy. */
+export function resolveForkExecRoute(pathname, { boxHost, boxToken, token } = {}) {
+  if (!pathname || pathname.includes('..') || /%2e|%2f|%5c|\\/i.test(pathname)) return null;
+  const fork = /^\/exec-fork\/(\d+)(\/[^#]*)$/.exec(pathname);
+  if (!fork) return null;
+  const index = Number(fork[1]);
+  if (!Number.isInteger(index) || index < 0 || index > MAX_FORK_WINDOW) return null;
+  const inBox = boxHost === '127.0.0.1' || boxHost === 'localhost';
+  return {
+    target: new URL(inBox ? `http://127.0.0.1:${FORK_EXEC_PORT_BASE + index}` : `http://${boxHost}:${FORK_PROXY_PORT}`),
+    path: inBox ? fork[2] : `/exec-fork/${index}${fork[2]}`,
+    token: inBox ? boxToken : token,
+  };
+}
+
 /** One authenticated endpoint for the shipped Exec/window/VNC protocols. */
 export function createExecutionGateway({ token, boxHost = 'box', boxToken = 'local', ports = {}, tls } = {}) {
   if (!/^[A-Za-z0-9_-]{32,256}$/.test(token ?? '')) throw new Error('A strong execution node key is required');
@@ -18,6 +38,8 @@ export function createExecutionGateway({ token, boxHost = 'box', boxToken = 'loc
   function route(request) {
     const pathname = request.url.split('?')[0];
     if (pathname.includes('..') || /%2e|%2f|%5c|\\/i.test(pathname)) return null;
+    const forkRoute = resolveForkExecRoute(pathname, { boxHost, boxToken, token });
+    if (forkRoute) return forkRoute;
     const match = /^\/(exec|windows|vnc\/(desktop|fork))(\/[^#]*)$/.exec(request.url);
     if (!match) return null;
     return { target: new URL(`http://${boxHost}:${services[match[2] ?? match[1]]}`), path: match[3], token: boxToken };

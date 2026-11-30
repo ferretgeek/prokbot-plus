@@ -24,6 +24,26 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+  fork-proxy:
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: release/Dockerfile.execution
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    network_mode: service:box
+    environment:
+      GROKBOT_NODE_TOKEN: ${GROKBOT_NODE_TOKEN:?Set an execution node key}
+      GROKBOT_BOX_HOST: 127.0.0.1
+      GROKBOT_NODE_PORT: "18450"
+      GROKBOT_NODE_BIND: 0.0.0.0
+    depends_on: [box]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
   box:
     image: ${GROKBOT_BOX_IMAGE:-grokbot-box-input:9d2ac1b}
     platform: linux/amd64
