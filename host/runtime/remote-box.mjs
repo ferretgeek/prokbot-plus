@@ -1,6 +1,19 @@
 import { posix } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+/** Map a box daemon endpoint onto the split-mode execution gateway URL.
+ *  Primary exec (1337) -> /exec, window router (1339) -> /windows,
+ *  fork exec-daemons (14000+) -> /exec-fork/<index>. Local mode (no URL) is unchanged.
+ */
+export function executionGatewayBaseUrl(endpoint, env = process.env) {
+  const root = env.GROKBOT_EXECUTION_URL?.trim().replace(/\/+$/, '');
+  if (!root) return `http://${endpoint.host}:${endpoint.port}`;
+  const port = Number(endpoint.port);
+  if (port === 1339) return `${root}/windows`;
+  if (port >= 14000 && port < 15000) return `${root}/exec-fork/${port - 14000}`;
+  return `${root}/exec`;
+}
+
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const CHUNK_BYTES = 12 * 1024;
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -14,7 +27,7 @@ with open(p,'rb') as f:
  print(json.dumps({'identity':[s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns],'data':base64.b64encode(chunk).decode()}))`;
 
 /** Keep the original Exec/window protocol; replace assumptions about shared local files. */
-export function installRemoteBoxAdapter(bindings, original, env = process.env) {
+export function installRemoteBoxAdapter(bindings, original, env = process.env, extraLoopbackClasses = []) {
   const host = env.GROKBOT_BOX_HOST?.trim();
   if (!host) return { mode: 'in-container' };
   if (!/^[A-Za-z0-9.-]+$/.test(host) && !/^\[[0-9a-f:]+\]$/i.test(host)) throw new Error('GROKBOT_BOX_HOST must be a hostname or IP address');
@@ -24,6 +37,9 @@ export function installRemoteBoxAdapter(bindings, original, env = process.env) {
   if (!LoopbackSandBox || !buildHostShellArgs || !shellExecutorResource) throw new Error('Remote Box dependencies are missing');
   class RemoteBox extends LoopbackSandBox {
     describe() { return { backend: 'remote-exec', host }; }
+    async listBoundForkWindows() {
+      return listLiveForkWindows(this);
+    }
     async downloadFile(ctx, agentId, boxPath) {
       const resolved = posix.resolve('/workspace', boxPath);
       await this.assertFileReadAllowed(resolved);
@@ -61,6 +77,50 @@ export function installRemoteBoxAdapter(bindings, original, env = process.env) {
     }
   }
   bindings.createSandBox = options => new RemoteBox({ ...options, host, authToken: token, homeDir: '/home/box' });
-  bindings.formatSandBoxStartupSummary = () => `[sand-host] remote execution desktop: ${host}`;
+
+  const classes = [LoopbackSandBox, original?.LoopbackSandBox, ...(Array.isArray(extraLoopbackClasses) ? extraLoopbackClasses : [])];
+  const patched = [];
+  for (const cls of classes) {
+    if (cls && !patched.includes(cls) && patchListBoundForkWindows(cls)) patched.push(cls);
+  }
+  console.error(`[sand-host] remote execution: patched fork-window listing on ${patched.length} SandBox class(es)`);
+
+  const executionUrl = env.GROKBOT_EXECUTION_URL?.trim();
+  bindings.formatSandBoxStartupSummary = () => `[sand-host] remote execution desktop: ${host}${executionUrl ? ` via ${executionUrl}` : ''}`;
   return { mode: 'remote-exec', host, maxDownloadBytes: MAX_FILE_BYTES };
+}
+
+async function listLiveForkWindows(box) {
+  const first = 2;
+  const last = 100;
+  const timeoutMs = 800;
+  const found = [];
+  const batchSize = 20;
+  const ping = box.pingBoxClassified?.bind(box);
+  if (typeof ping !== 'function') return [];
+  for (let start = first; start <= last; start += batchSize) {
+    const chunk = [];
+    for (let i = start; i < start + batchSize && i <= last; i++) {
+      const endpoint = { host: box.host, port: 14000 + i, authToken: box.authToken };
+      chunk.push(
+        ping({ signal: AbortSignal.timeout(timeoutMs) }, endpoint, timeoutMs)
+          .then(result => result?.outcome === 'ok' ? i : null)
+          .catch(() => null),
+      );
+    }
+    const hits = await Promise.all(chunk);
+    for (const index of hits) if (index != null) found.push(index);
+  }
+  if (found.length) {
+    console.error(`[sand-host] remote execution: ${found.length} live fork window(s)`);
+  }
+  return found.sort((a, b) => a - b);
+}
+
+function patchListBoundForkWindows(cls) {
+  if (typeof cls !== 'function' || typeof cls.prototype !== 'object' || !cls.prototype) return false;
+  cls.prototype.listBoundForkWindows = function listBoundForkWindows() {
+    return listLiveForkWindows(this);
+  };
+  return true;
 }
