@@ -4,6 +4,10 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
+## 未发布 / Unreleased
+
+- **远端 MCP OAuth 发现与 DCR 边界修复 / Remote MCP OAuth discovery and DCR edge-case fixes**：修复了授权服务在刷新或换取 token 时返回 `401` 且带非 `invalid_client` 错误码（例如 `invalid_grant`）会误删共享 DCR 注册记录的问题；收紧了根地址 `issuer` 的比较规则，仅容忍末尾单个 `/`，不再放行带 `userinfo` 或端口/大小写差异的地址；`isMetadataHostname` 同步拦截 IPv4-mapped 和 NAT64 形式的 Azure WireServer 等云元数据地址。Fixed DCR token requests dropping a shared registration on HTTP `401` responses that report a non-`invalid_client` OAuth error (such as `invalid_grant`); tightened root `issuer` comparison so only a single trailing `/` is tolerated and userinfo, default-port, or case differences are rejected; aligned `isMetadataHostname` to also block IPv4-mapped and NAT64 forms of cloud metadata addresses including Azure WireServer (`168.63.129.16`).
+
 ## ProkBot Plus 1.26.0 (2026-12-07)
 
 添加远端 MCP 应用省事多了：在管理页贴上服务地址点「自动探测」，认证方式和 OAuth 地址会自动填好；Notion、Linear、Sentry 这类支持动态客户端注册（DCR）的服务不用再自己去申请 Client ID。只有 Host 需要更新，要重新构建镜像；各客户端与 1.25.6 相同。改动通过了单元测试（本机模拟的 MCP 和授权服务），自动探测也对 Host 文档里列出的真实服务实际跑过（只读取公开元数据，没有注册和授权），完整的注册加授权流程还没有在运行中的 Host 上用真实服务走过，遇到问题请开 Issue。Adding a remote MCP app is much easier: paste the service URL on the admin page and click "Auto-probe" to fill in the authentication type and OAuth endpoints, and services that support Dynamic Client Registration (DCR), such as Notion, Linear and Sentry, no longer need a Client ID of your own. Only the Host needs updating, and its image has to be rebuilt; every client is the same as 1.25.6. The changes passed unit tests against local mock MCP and authorization servers, and auto-probing was run against the real services listed in the Host README (reading public metadata only, without registering or authorizing), but the full registration and authorization flow has not yet been tried with a real service on a running Host; please open an issue if anything goes wrong.

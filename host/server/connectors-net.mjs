@@ -79,15 +79,20 @@ function parseIpv6(ip) {
   return groups;
 }
 
-function classifyIpv4(octets) {
-  const [a, b, c, d] = octets;
-  // Cloud metadata IPs (AWS/GCP/Azure 169.254.169.254, Alibaba Cloud 100.100.100.200)
-  // are checked before CGNAT / link-local so they are always blocked under every policy.
-  if (
+function isCloudMetadataIpv4(a, b, c, d) {
+  return (
     (a === 169 && b === 254 && c === 169 && d === 254) ||
     (a === 100 && b === 100 && c === 100 && d === 200) ||
     (a === 168 && b === 63 && c === 129 && d === 16) // Azure WireServer
-  ) {
+  );
+}
+
+function classifyIpv4(octets) {
+  const [a, b, c, d] = octets;
+  // Cloud metadata IPs (AWS/GCP/Azure 169.254.169.254, Alibaba Cloud 100.100.100.200,
+  // Azure WireServer 168.63.129.16) are checked before CGNAT / link-local so they are
+  // always blocked under every policy.
+  if (isCloudMetadataIpv4(a, b, c, d)) {
     return "blocked";
   }
   if (a === 169 && b === 254) return "blocked"; // link-local 169.254.0.0/16
@@ -203,21 +208,26 @@ export function isMetadataHostname(hostname) {
     ) {
       return true;
     }
-    if (
+    const isIpv4Mapped =
       v6[0] === 0 &&
       v6[1] === 0 &&
       v6[2] === 0 &&
       v6[3] === 0 &&
       v6[4] === 0 &&
-      v6[5] === 0xffff
-    ) {
-      const a = (v6[6] >> 8) & 0xff;
-      const b = v6[6] & 0xff;
-      const c = (v6[7] >> 8) & 0xff;
-      const d = v6[7] & 0xff;
-      return (
-        (a === 169 && b === 254 && c === 169 && d === 254) ||
-        (a === 100 && b === 100 && c === 100 && d === 200)
+      v6[5] === 0xffff;
+    const isNat64 =
+      v6[0] === 0x0064 &&
+      v6[1] === 0xff9b &&
+      v6[2] === 0 &&
+      v6[3] === 0 &&
+      v6[4] === 0 &&
+      v6[5] === 0;
+    if (isIpv4Mapped || isNat64) {
+      return isCloudMetadataIpv4(
+        (v6[6] >> 8) & 0xff,
+        v6[6] & 0xff,
+        (v6[7] >> 8) & 0xff,
+        v6[7] & 0xff,
       );
     }
   }

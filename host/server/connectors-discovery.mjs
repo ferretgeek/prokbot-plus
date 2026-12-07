@@ -133,15 +133,11 @@ function validateResourceIdentifier(value, mcpUrl) {
 // RFC 8414 §3.3: the issuer must equal the identifier the well-known URL was built from.
 // For a root issuer "https://as.example" and "https://as.example/" build the same URL, so
 // only that trailing slash is tolerated; any other difference is rejected.
-const ROOT_ISSUER = /^https?:\/\/[^/?#]+\/?$/;
+const ROOT_ISSUER = /^https?:\/\/[^/?#@]+\/?$/;
 function sameIssuer(issuer, expected) {
   if (issuer === expected) return true;
-  try {
-    return ROOT_ISSUER.test(issuer) && ROOT_ISSUER.test(expected) &&
-      new URL(issuer).origin === new URL(expected).origin;
-  } catch {
-    return false;
-  }
+  if (!ROOT_ISSUER.test(issuer) || !ROOT_ISSUER.test(expected)) return false;
+  return issuer === `${expected}/` || expected === `${issuer}/`;
 }
 
 function isProtectedResourceMetadataRequest(rawUrl, resourceMetadataUrl) {

@@ -220,8 +220,12 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-07)
      endpoints), out-of-range HTTP statuses are rejected instead of crashing
      the process, redirected well-known guesses fall through to the next
      candidate, the PRM resource may be a same-origin path prefix,
-     registrations are dropped on invalid_client, and 198.18.0.0/15 (fake-ip
-     proxies) and DNS64 addresses of public hosts count as public.
+     registrations are dropped on invalid_client (or bare 401 without an OAuth
+     error code, preserving registrations on 401 invalid_grant), root issuer
+     matching rejects userinfo and tolerates only a trailing slash,
+     isMetadataHostname blocks IPv4-mapped and NAT64 cloud metadata addresses
+     including Azure WireServer, and 198.18.0.0/15 (fake-ip proxies) and DNS64
+     addresses of public hosts count as public.
    - Admin API support for connector customInstructions: POST/PUT on
      /admin/api/connectors and /admin/api/apps accept optional
      customInstructions (preserving existing values when omitted, matching the

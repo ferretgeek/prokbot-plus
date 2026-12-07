@@ -320,7 +320,7 @@ export class ConnectorOAuth {
       try {
         error = JSON.parse((await response.text()).slice(0, 64_000))?.error;
       } catch {}
-      if (response.status === 401 || error === "invalid_client") {
+      if (error === "invalid_client" || (response.status === 401 && !error)) {
         await this.store.forgetRegistration(runtime.authorizationServer, runtime.redirectUri, clientId);
       }
     }
