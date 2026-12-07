@@ -8,6 +8,7 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { check } from "./security.mjs";
 import { readJson, writePrivate } from "./storage.mjs";
+import { isMetadataHostname } from "./connectors-net.mjs";
 
 export const connectorId = (value) => {
   check(
@@ -41,10 +42,11 @@ function customInstructions(value) {
   );
   return value;
 }
-export function connectorUrl(value, label = "服务地址") {
+export function rawConnectorUrl(value, label = "服务地址") {
+  const trimmed = text(value, 2048, label);
   let url;
   try {
-    url = new URL(text(value, 2048, label));
+    url = new URL(trimmed);
   } catch {
     check(false, 400, `${label}格式无效`);
   }
@@ -54,15 +56,14 @@ export function connectorUrl(value, label = "服务地址") {
       !url.password &&
       !url.search &&
       !url.hash &&
-      ![
-        "169.254.169.254",
-        "metadata.google.internal",
-        "100.100.100.200",
-      ].includes(url.hostname),
+      !isMetadataHostname(url.hostname),
     400,
     `${label}须为不含凭证或查询参数的 HTTP(S) 地址`,
   );
-  return url.href;
+  return trimmed;
+}
+export function connectorUrl(value, label = "服务地址") {
+  return new URL(rawConnectorUrl(value, label)).href;
 }
 export function validateConnector(input, previous) {
   check(
@@ -104,10 +105,20 @@ export function validateConnector(input, previous) {
     );
   }
   if (auth.type === "oauth2") {
-    nextAuth.authorizationUrl = connectorUrl(auth.authorizationUrl, "授权地址");
-    nextAuth.tokenUrl = connectorUrl(auth.tokenUrl, "Token 地址");
-    nextAuth.clientId = text(auth.clientId, 512, "Client ID");
-    check(nextAuth.clientId, 400, "Client ID 不能为空");
+    const clientId =
+      auth.clientId !== undefined && auth.clientId !== null
+        ? text(auth.clientId, 512, "Client ID")
+        : "";
+    if (clientId) {
+      nextAuth.authorizationUrl = connectorUrl(auth.authorizationUrl, "授权地址");
+      nextAuth.tokenUrl = connectorUrl(auth.tokenUrl, "Token 地址");
+      nextAuth.clientId = clientId;
+    } else {
+      if (auth.authorizationUrl)
+        nextAuth.authorizationUrl = rawConnectorUrl(auth.authorizationUrl, "授权地址");
+      if (auth.tokenUrl)
+        nextAuth.tokenUrl = rawConnectorUrl(auth.tokenUrl, "Token 地址");
+    }
     nextAuth.scopes = auth.scopes ?? [];
     check(
       Array.isArray(nextAuth.scopes) &&
@@ -121,8 +132,8 @@ export function validateConnector(input, previous) {
       "Scopes 格式无效",
     );
     if (auth.resource)
-      nextAuth.resource = connectorUrl(auth.resource, "Resource");
-    if (auth.issuer) nextAuth.issuer = connectorUrl(auth.issuer, "Issuer");
+      nextAuth.resource = rawConnectorUrl(auth.resource, "Resource");
+    if (auth.issuer) nextAuth.issuer = rawConnectorUrl(auth.issuer, "Issuer");
   }
   const iconDataUrl = input.iconDataUrl ?? null;
   check(
@@ -185,7 +196,9 @@ export class ConnectorStore {
       revision: 0,
       connectors: [],
       states: [],
+      registrations: [],
     });
+    this.data.registrations ??= [];
     return this;
   }
   seal(value) {
@@ -251,6 +264,74 @@ export class ConnectorStore {
     );
     check(row, 404, "连接器不存在");
     return row;
+  }
+  findRegistration(authorizationServer, redirectUri) {
+    const now = Date.now();
+    return (
+      (this.data.registrations ?? []).find(
+        (item) =>
+          item.authorizationServer === authorizationServer &&
+          item.redirectUri === redirectUri &&
+          (!item.expiresAt || item.expiresAt > now + 60_000),
+      ) ?? null
+    );
+  }
+  unsealRegistrationSecret(authorizationServer, redirectUri, clientId) {
+    const match = (this.data.registrations ?? []).find(
+      (item) =>
+        item.authorizationServer === authorizationServer &&
+        item.redirectUri === redirectUri &&
+        item.clientId === clientId,
+    );
+    return match?.clientSecret ? this.unseal(match.clientSecret) : null;
+  }
+  saveRegistration(record) {
+    return this.mutate(
+      (data) => {
+        data.registrations ??= [];
+        const now = Date.now();
+        const activeKeys = new Set();
+        for (const row of data.connectors ?? []) {
+          const cred = this.unseal(row.credential);
+          if (cred?.dcr && cred.authorizationServer && cred.redirectUri) {
+            activeKeys.add(JSON.stringify([cred.authorizationServer, cred.redirectUri]));
+          }
+        }
+        data.registrations = data.registrations.filter(
+          (item) =>
+            !item.expiresAt ||
+            item.expiresAt > now ||
+            activeKeys.has(JSON.stringify([item.authorizationServer, item.redirectUri])),
+        );
+        const index = data.registrations.findIndex(
+          (item) =>
+            item.authorizationServer === record.authorizationServer &&
+            item.redirectUri === record.redirectUri,
+        );
+        if (index >= 0) data.registrations[index] = record;
+        else data.registrations.push(record);
+        if (data.registrations.length > 200) {
+          const keep = [];
+          const evictable = [];
+          for (const item of data.registrations) {
+            const key = JSON.stringify([item.authorizationServer, item.redirectUri]);
+            if (activeKeys.has(key) || (item.authorizationServer === record.authorizationServer && item.redirectUri === record.redirectUri)) {
+              keep.push(item);
+            } else {
+              evictable.push(item);
+            }
+          }
+          evictable.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+          const allowedEvictable = Math.max(0, 200 - keep.length);
+          data.registrations = [
+            ...keep,
+            ...evictable.slice(evictable.length - allowedEvictable),
+          ];
+        }
+        return record;
+      },
+      { configuration: false },
+    );
   }
   setCustomInstructions(id, input) {
     const value = customInstructions(input);

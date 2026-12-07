@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import { check } from './security.mjs';
 import { digest, packageId, packagePath, validateFiles, textField } from './package-files.mjs';
 import { validateConnector, connectorUrl } from './connectors-store.mjs';
+import { assertPublicHttpsLiteral } from './connectors-net.mjs';
 
 export const runnerDependencies = { '@modelcontextprotocol/sdk': '1.32.1', zod: '4.6.7' };
 const localized = (value, max, label) => typeof value === 'string' ? { en: textField(value, max, label), 'zh-CN': value.trim() } :
@@ -9,8 +10,14 @@ const localized = (value, max, label) => typeof value === 'string' ? { en: textF
 
 export function validatePlugin(input) {
   check(input?.schemaVersion === 1 && ['grokbot-plugin', 'grokbot-app'].includes(input.kind), 400, 'Unsupported plugin format');
-  const id = packageId(input.id), files = validateFiles(input.files), paths = new Map(files.map(file => [file.path, file]));
-  check(!['executor', 'preview', 'import', 'app-builder'].includes(id), 400, 'Reserved plugin ID');
+  const id = packageId(input.id);
+  check(!['executor', 'preview', 'import', 'probe', 'app-builder'].includes(id), 400, 'Reserved plugin ID');
+  const runtime = input.runtime ?? { kind: 'skills-only' };
+  check(['node-stdio', 'remote-mcp', 'skills-only'].includes(runtime.kind), 400, 'Unsupported plugin runtime');
+  const files = runtime.kind === 'remote-mcp' && (input.files === undefined || (Array.isArray(input.files) && input.files.length === 0))
+    ? []
+    : validateFiles(input.files);
+  const paths = new Map(files.map(file => [file.path, file]));
   const version = textField(input.version, 80, 'plugin version');
   check(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version), 400, 'Invalid plugin version');
   const name = localized(input.name, 100, 'plugin name'), description = localized(input.description, 2000, 'plugin description');
@@ -24,8 +31,6 @@ export function validatePlugin(input) {
       ext === 'webp' ? bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP' :
         bytes[0] === 255 && bytes[1] === 216, 400, 'Invalid plugin icon bytes');
   }
-  const runtime = input.runtime ?? { kind: 'skills-only' };
-  check(['node-stdio', 'remote-mcp', 'skills-only'].includes(runtime.kind), 400, 'Unsupported plugin runtime');
   let normalizedRuntime = { kind: runtime.kind };
   if (runtime.kind === 'node-stdio') {
     const entry = packagePath(runtime.entry);
@@ -33,6 +38,18 @@ export function validatePlugin(input) {
     normalizedRuntime.entry = entry;
   } else if (runtime.kind === 'remote-mcp') {
     const connector = validateConnector({ ...runtime, id, name: name.en, description: description.en });
+    if (connector.auth.type === 'oauth2') {
+      const urls = [
+        [connector.auth.authorizationUrl, 'OAuth authorizationUrl'],
+        [connector.auth.tokenUrl, 'OAuth tokenUrl'],
+        [connector.auth.issuer, 'OAuth issuer'],
+        [connector.auth.resource, 'OAuth resource'],
+      ];
+      if (!connector.auth.clientId) urls.unshift([connector.url, 'remote MCP URL']);
+      for (const [value, label] of urls) {
+        if (value) assertPublicHttpsLiteral(value, label);
+      }
+    }
     normalizedRuntime = { kind: runtime.kind, url: connector.url, transport: connector.transport, auth: connector.auth };
     check(!runtime.auth?.clientSecret, 400, 'Plugin packages must not contain credentials');
   }

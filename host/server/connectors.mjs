@@ -3,6 +3,7 @@ export { mobileConnectorMethods } from "./connectors-mobile.mjs";
 import { ConnectorStore, numericId } from "./connectors-store.mjs";
 import { ConnectorOAuth } from "./connectors-oauth.mjs";
 import { ConnectorMcp } from "./connectors-mcp.mjs";
+import { probeRemoteMcp } from "./connectors-discovery.mjs";
 import { check } from "./security.mjs";
 
 export const connectorApiMethods = new Set([
@@ -25,11 +26,26 @@ const identifier = (row) => `host-${row.id}`;
 export class Connectors {
   constructor(dataDir, options = {}) {
     this.store = new ConnectorStore(dataDir);
+    this.resolveDns = options.resolveDns;
+    this.discoveryFetch = options.discoveryFetch;
     this.oauth = new ConnectorOAuth(this.store, {
       ...options,
       changed: (id) => this.mcp.close(id),
     });
     this.mcp = new ConnectorMcp(this.store, this.oauth);
+  }
+  probe(input = {}) {
+    check(
+      input && typeof input === "object" && !Array.isArray(input),
+      400,
+      "探测参数无效",
+    );
+    return probeRemoteMcp({
+      url: input.url,
+      transport: input.transport ?? "streamable-http",
+      resolveDns: this.resolveDns,
+      fetchFn: this.discoveryFetch,
+    });
   }
   async load() {
     await this.store.load();

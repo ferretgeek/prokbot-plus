@@ -174,6 +174,7 @@ export async function createSelfHostServer(options = {}) {
   const connectors = await new Connectors(dataDir, {
     actorActive: actor => actor?.kind === "device" ? Boolean(auth.device(actor.id)) :
       actor?.kind === "admin" && auth.store.value.sessions.some(item => item.hash === actor.hash && item.expiresAt > Date.now()),
+    ...options.connectorOptions,
   }).load();
   const federation = await new Federation(dataDir, { profile, network, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const push = await new PushService(dataDir, auth, { ...options.pushOptions, enabled: () => federation.role() === "primary" }).load();
@@ -382,7 +383,9 @@ export async function createSelfHostServer(options = {}) {
       return response.end(wav);
     }
     if (await tailcatAdmin(request, response, path, network)) return;
-    if (await applicationsAdmin(request, response, path, applications, origin, { kind: 'admin', hash: hash(cookie(request, adminCookie)) })) return;
+    if (await applicationsAdmin(request, response, path, applications, origin, { kind: 'admin', hash: hash(cookie(request, adminCookie)) }, {
+      checkProbeLimit: () => limiter.check(`apps-probe:${request.socket.remoteAddress}`, 30),
+    })) return;
     if (await adminExtensions(request, response, path, { harness, skills, executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
     if (method === 'GET' && path === '/admin/api/speech')
       return sendJson(response, 200, speech.publicConfig());
