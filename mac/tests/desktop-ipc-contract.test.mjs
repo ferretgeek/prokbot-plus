@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createGateway } from '../clients/desktop/gateway.mjs';
-import { createLocalServices, desktopEdges, experiments, probeLocalMethod } from '../clients/desktop/local-services.mjs';
+import { OFFICIAL_CHANGELOG_URL, createLocalServices, desktopEdges, experiments, probeLocalMethod } from '../clients/desktop/local-services.mjs';
 import { subscribe } from '../clients/desktop/streams.mjs';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -92,6 +92,11 @@ test('desktop IPC probes require a trusted window, a declaration and an installe
   // 1.7.0 reads: no team IP allowlist and no Okta Bot creation without a team.
   assert.deepEqual(await call('getTeamNetworkAccess'), { kind: 'admitted' });
   assert.deepEqual(await call('getOktaBotCreateAvailability'), { kind: 'unavailable' });
+  // 1.9.0 reads: no proxy in front of this computer, no team marketplaces and no tailnet.
+  assert.deepEqual(await call('getComputerProxyAccess'), { kind: 'reachable' });
+  assert.deepEqual(await call('getMcpTeamCatalog'), []);
+  assert.deepEqual(await call('getTeamTailnet'), { teams: [] });
+  assert.deepEqual(await call('getPersonalTailnetExitNode'), { available: false, exitNodes: [] });
   const mirror = await call('getVoiceCallHostMirror');
   assert.deepEqual(mirror, { elapsedMs: 0, snapshot: { phase: 'idle', agentId: null, callId: null, startedAtMs: null,
     isMuted: false, isMicrophoneMissing: false, activity: 'quiet', turns: [], nudges: [], failure: null, fault: null } });
@@ -101,13 +106,26 @@ test('desktop IPC probes require a trusted window, a declaration and an installe
   assert.equal(experiments.featureGates.sand_desktop_spotlight, false);
   // Cloud-only actions stay unimplemented so the renderer shows its own failure. 1.6.0 adds
   // redeploying a published cloud app, which needs an app the cloud service published; 1.7.0
-  // adds cloud agent live previews, team vault credential moves and Okta Bot creation.
+  // adds cloud agent live previews, team vault credential moves and Okta Bot creation; 1.9.0 adds
+  // meeting accounts, team placement of vault secrets and payments, and the personal tailnet exit node.
   for (const cloud of ['openGrokBotAddToX', 'uploadPluginZip', 'startPluginMcpConnectorSignIn', 'setGrokBotAutomationPurchase',
     'addGrokBotToX', 'deleteTeamBotAutomation', 'dismissGrokBotAgentSharedSection', 'dialVoiceCallHost', 'commandVoiceCallHost',
     'watchVoiceCallHostLevels', 'redeployCloudAgentPublishApp', 'getCloudAgentPublishStatus',
     'openCloudAgentLivePreview', 'closeCloudAgentLivePreview', 'assignGrokBotVaultCredentialTeam', 'moveGrokBotVaultCredentialTeam',
-    'copyGrokBotVaultCredentialTeam', 'createOktaBot', 'findOktaCreatedBot'])
+    'copyGrokBotVaultCredentialTeam', 'createOktaBot', 'findOktaCreatedBot', 'listGrokBotMeetingAccounts',
+    'issueGrokBotMeetingLinkCode', 'assignGrokBotVaultSecretTeam', 'assignGrokBotPaymentsTeam', 'setPersonalTailnetExitNode',
+    'addGrokBotAgentReferenceLink'])
     await assert.rejects(call(cloud, {}), /does not implement/, cloud);
+});
+
+test('the 1.9.0 account menu opens the official release notes in the browser', async t => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-ipc-fixture-'));
+  t.after(() => rmdir(profile));
+  const opened = [];
+  const call = await createLocalServices(profile, {}, { openExternal: async url => { opened.push(url); } });
+  assert.equal(await call('openChangelog'), null);
+  assert.deepEqual(opened, [OFFICIAL_CHANGELOG_URL]);
+  assert.equal(new URL(OFFICIAL_CHANGELOG_URL).protocol, 'https:');
 });
 
 test('1.6.0 Spotlight additions stay on the Spotlight edge, which this client never opens', () => {

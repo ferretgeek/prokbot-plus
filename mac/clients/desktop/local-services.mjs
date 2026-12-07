@@ -50,6 +50,8 @@ export const boot = {
   rosterPhotos: null,
   computerUseHelperName: "Grok Bot Computer Use",
 };
+// The public release notes the official desktop client opens from its account menu.
+export const OFFICIAL_CHANGELOG_URL = 'https://grok.com/product/bot/changelog';
 const access = {
   state: "granted",
   reason: "none",
@@ -171,6 +173,15 @@ export async function createLocalServices(profile, window, { command, request, a
     // and an account without a team cannot create Okta Bots.
     getTeamNetworkAccess: () => ({ kind: 'admitted' }),
     getOktaBotCreateAvailability: () => ({ kind: 'unavailable' }),
+    // 1.9.0 reads the computer proxy check next to the team allowlist on start. No proxy sits in
+    // front of this computer, which is the renderer's own starting value.
+    getComputerProxyAccess: () => ({ kind: 'reachable' }),
+    // Settings > Computer reads the team tailnet and the personal exit node; these are the official
+    // answers when the cloud service has no tailnet for the account.
+    getTeamTailnet: () => ({ teams: [] }),
+    getPersonalTailnetExitNode: () => ({ available: false, exitNodes: [] }),
+    // The 1.9.0 account menu links to the release notes; the official client opens this page.
+    openChangelog: async () => { await openExternal(OFFICIAL_CHANGELOG_URL); return null; },
     getGrokBotInviteByEmailEligibility: () => "unknown",
     getCursorAvatar: () => null,
     getSandAccess: () => access,

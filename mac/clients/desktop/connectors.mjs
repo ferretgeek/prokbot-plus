@@ -26,6 +26,8 @@ export function createConnectorHandlers({ command, openExternal }) {
       ]),
     ),
     getMcpTeamPopularity: () => [],
+    // 1.9.0 merges the team marketplaces into the catalog; without a team the official list is empty.
+    getMcpTeamCatalog: () => [],
     // 1.3.0: no Bitbucket Data Center hosts to link; the official empty answer.
     getMcpMarketplaceLinkNeeds: () => ({ bitbucketServerHostIds: [] }),
     authenticateMcpServer: async (args) => {
