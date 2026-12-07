@@ -4,6 +4,10 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
+## 未发布 / Unreleased
+
+- **依赖 / Dependencies**：Mac 补丁工具附带的 `minimatch` 升级到 11.0.10，修复 GitHub 依赖提醒指出的匹配缓存问题（[GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w)，低危）。补丁工具不会把外部输入当作匹配选项传给它，生成的客户端不变。The `minimatch` bundled with the Mac patch tools is updated to 11.0.10 for the matcher cache issue flagged by GitHub ([GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w), low severity). The patch tools never pass outside input to it as match options, and generated clients are unchanged.
+
 ## ProkBot Plus 1.25.6 (2026-12-07)
 
 网页版和 Android 客户端也能预览 HTML 附件了。只有网页版和 Android 需要更新：用新的网页版包重新生成界面包并上传到 Host，或用新的 Android 包重新生成 APK；Host、Windows、Mac、Linux 和 iOS 不变，Host 与 1.25.4 相同。网页版用 1.1.0 和 0.71.2 两种界面包在 Chromium、Firefox 和 WebKit 里实际测过（连测试用 Host，从添加附件、发送到点开预览）；Android 和网页版用的是同一份代码，但还没有在手机或模拟器上实际运行。Web and Android clients can now preview HTML attachments too. Only the web client and Android need updating: rebuild the web bundle with the new web package and upload it to the Host, or rebuild the APK with the new Android package. The Host, Windows, Mac, Linux and iOS are unchanged, and the Host is the same as in 1.25.4. The web client was tested with both the 1.1.0 and 0.71.2 bundles in Chromium, Firefox and WebKit against a test Host, from adding an attachment and sending it to opening the preview; Android uses the same code but has not been run on a phone or emulator yet.

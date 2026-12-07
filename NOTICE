@@ -659,6 +659,9 @@ Third-party components
 
 Third-party components keep their own licenses. See host/THIRD_PARTY,
 mac/THIRD_PARTY, ios/THIRD_PARTY and mac/patchers/desktop/node_modules.
+The packages bundled in mac/patchers/desktop/node_modules and the locked
+dependencies in host/server/package-lock.json are newer than upstream's where
+GitHub security advisories called for updates.
 ios/tools/hbc98/opcodes-v98.json derives its Hermes bytecode v98 opcode table
 from Meta's facebook/hermes (include/hermes/BCGen/HBC/BytecodeList.def, MIT
 License) using the JSON layout popularized by hbctool (MIT License); both
