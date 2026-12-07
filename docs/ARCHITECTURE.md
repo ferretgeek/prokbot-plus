@@ -261,6 +261,8 @@ Bot 和技能发布到自己的 Host，或在管理页「分享」导出、导�
 
 开发时用一个 `grokbot-app` JSON 声明代码、远程 MCP 或技能，在管理页导入和授权。代码应用在执行电脑上运行，沿用该用户的文件和网络权限。完整格式与 OAuth 示例在 `host/server/application-guide.md`，这也是 Bot 写应用时读取的指南。
 
+远端 MCP 的自动探测与 OAuth 动态客户端注册（DCR）由 `host/server/connectors-net.mjs`、`host/server/connectors-discovery.mjs` 和 `ConnectorOAuth` 实现。`POST /admin/api/apps/probe` 只返回填表所需的探测结果：保留管理员填写的 MCP 地址原有 HTTP/HTTPS 行为，对远端返回的元数据地址（`resource_metadata`、`authorization_servers` 及各 OAuth 端点）通过 `@modelcontextprotocol/sdk` 1.32.1 执行 RFC 9728 / RFC 8414 发现，校验 RFC 9728 §3.3 `resource`、RFC 8414 §3.3 `issuer` 和 PKCE `S256` 支持，并在连接时做 DNS 重绑定校验（禁用重定向、限制响应大小与超时；公网 MCP 的元数据与 OAuth 端点强制 `public-only` HTTPS，仅当管理员填写的 MCP 地址全部解析为局域网/回环时放宽，`grokbot-app` / `submit_application` 的 OAuth 应用始终强制 `public-only` HTTPS）。`ConnectorOAuth` 在 `begin()` 按需运行 RFC 7591 DCR，将密封后的注册结果按授权服务器与 `redirectUri` 单独存入 `catalog.json`，写入时传 `{ configuration: false }` 以保持 `updatedAt` 不变并保证导出包不含凭据；换取和刷新 token 均通过受保护的网络层发送，支持 `client_secret_basic`、`client_secret_post` 和 `none`，并原样保留 RFC 9207 `issuer`（仅当元数据声明 `authorization_response_iss_parameter_supported` 为 `true` 时在发现阶段记录）。
+
 ## 目录与关键文件
 
 | 路径 | 内容 |

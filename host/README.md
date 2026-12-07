@@ -165,12 +165,41 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
 管理页的「应用」统一管理远程 MCP 服务、带代码的应用和附带的技能。一个应用就是一个 `grokbot-app` JSON 包，旧版插件 JSON 也能导入。
 
 - 内置的「编写应用」提供开发指南、格式校验和提交工具。Bot 提交后，用户在客户端的「连接应用」里添加并授权。
-- 导入、导出都是单个 JSON，包含代码、图标、说明和技能；已保存的配置和授权凭证不会导出。
+- 远端 MCP 应用支持在管理页自动探测元数据，并支持 OAuth 2.0 动态客户端注册（DCR），无需预先填写 Client ID（包括通过 `grokbot-app` 和「编写应用」提交的应用）。
+- 导入、导出都是单个 JSON，包含代码、图标、说明和技能；已保存的配置、授权凭证和 DCR 注册信息不会导出。
 - 代码应用通过执行电脑上的 MCP 进程运行，不额外部署容器，和这台电脑上的其他任务共享用户权限、文件和网络。
-- OAuth 支持 PKCE、一次性 state 和过期刷新。开发者声明授权地址、Token 地址和 scopes；用户填写 Client ID/Secret，再从客户端打开授权页。
+- OAuth 支持 PKCE、一次性 state 和过期刷新。开发者声明授权地址、Token 地址和 scopes（支持 DCR 的远端 MCP 可省略 Client ID 与相关端点）；用户填写 Client ID/Secret 或由 DCR 自动注册，再从客户端打开授权页。
 - 应用版本不可覆盖，升级后可以恢复到上一个版本。
 
 完整的包格式、可运行示例和 OAuth 示例见 [server/application-guide.md](server/application-guide.md)（英文，Bot 写应用时读的就是这份）。
+
+<a id="common-remote-mcp-urls"></a>
+### 常见服务的远端 MCP 地址
+
+以下地址均来自各服务商官方文档，仅作参考。如服务商调整地址，请以各服务商官方文档为准。
+
+| 服务 | 远端 MCP 地址 | 认证方式 |
+| --- | --- | --- |
+| Context7 | `https://mcp.context7.com/mcp` | 无认证 |
+| DeepWiki | `https://mcp.deepwiki.com/mcp` | 无认证 |
+| Cloudflare Docs | `https://docs.mcp.cloudflare.com/mcp` | 无认证 |
+| Exa | `https://mcp.exa.ai/mcp` | 无认证 |
+| Hugging Face | `https://huggingface.co/mcp` | 无认证 |
+| Notion | `https://mcp.notion.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Linear | `https://mcp.linear.app/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Figma | `https://mcp.figma.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Stripe | `https://mcp.stripe.com` | OAuth 2.0（DCR，留空 Client ID） |
+| Sentry | `https://mcp.sentry.dev/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Supabase | `https://mcp.supabase.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Vercel | `https://mcp.vercel.com` | OAuth 2.0（DCR，留空 Client ID） |
+| Atlassian | `https://mcp.atlassian.com/v1/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Intercom | `https://mcp.intercom.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| PayPal | `https://mcp.paypal.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Cloudflare Observability | `https://observability.mcp.cloudflare.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Slack | `https://mcp.slack.com/mcp` | OAuth 2.0（手动填写 Client ID） |
+| GitHub | `https://api.githubcopilot.com/mcp/` | Bearer Token / PAT |
+
+> **DCR 回调地址要求**：许多 OAuth 授权服务器会在动态客户端注册时拒绝非 HTTPS 且非回环的 `redirect_uri`（例如通过 `http://<局域网 IP>` 打开 Host 时）。使用 DCR 请配置 HTTPS 的 `GROKBOT_PUBLIC_URL`，或通过 `localhost` / `127.0.0.1` 访问 Host。
 
 ## 许可
 

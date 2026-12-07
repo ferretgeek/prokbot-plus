@@ -32,7 +32,7 @@ Configuration: `[{"key":"API_KEY","name":{"en":"API key","zh-CN":"API 密钥"},"
 
 ## OAuth and Gmail-style applications
 
-For code apps set top-level `auth` to `{ "type":"oauth2", "authorizationUrl":"https://accounts.google.com/o/oauth2/v2/auth", "tokenUrl":"https://oauth2.googleapis.com/token", "scopes":["https://www.googleapis.com/auth/gmail.readonly"] }`. Use only scopes needed for the user request. A remote MCP app puts auth under `runtime.auth` and includes its provider's Client ID.
+For code apps set top-level `auth` to `{ "type":"oauth2", "authorizationUrl":"https://accounts.google.com/o/oauth2/v2/auth", "tokenUrl":"https://oauth2.googleapis.com/token", "scopes":["https://www.googleapis.com/auth/gmail.readonly"] }`. Use only scopes needed for the user request. A `remote-mcp` app puts OAuth 2.0 auth under `runtime.auth`: omit `clientId` (and optionally omit `authorizationUrl` and `tokenUrl`) when the service supports Dynamic Client Registration (DCR), or include `clientId` when it does not. Remote MCP DCR apps require public HTTPS URLs. Never embed any credentials or secrets in a package.
 
 Host adds `OAUTH_CLIENT_ID` and optional secret `OAUTH_CLIENT_SECRET` configuration fields for code apps. The user supplies their OAuth application credentials and registers the exact callback URL shown in Host Applications. Creating a provider application/verification may be required by the provider; submitting code does not perform that registration.
 
