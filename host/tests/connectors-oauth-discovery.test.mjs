@@ -1948,3 +1948,102 @@ test("createSafeFetch turns out-of-range status codes and odd reason phrases int
     }
   }
 });
+
+test("rawConnectorUrl blocks IPv4-mapped and NAT64 cloud metadata addresses including Azure WireServer", () => {
+  for (const blocked of [
+    "http://168.63.129.16/token",
+    "http://[::ffff:168.63.129.16]/token",
+    "http://[::ffff:a83f:8110]/token",
+    "http://[64:ff9b::168.63.129.16]/token",
+    "http://[64:ff9b::169.254.169.254]/token",
+    "http://[64:ff9b::100.100.100.200]/token",
+  ]) {
+    assert.throws(() => rawConnectorUrl(blocked), { status: 400 }, `expected blocked: ${blocked}`);
+  }
+  assert.equal(rawConnectorUrl("http://192.168.1.10:8000/token"), "http://192.168.1.10:8000/token");
+});
+
+test("discoverRemoteMcpOAuth rejects root issuer with userinfo while tolerating a single trailing slash", { skip: !dependencies }, async (t) => {
+  const userinfoIssuerSrv = await startMockOAuthMcpServer(t, {
+    asIssuerFromBase: (base) => base.replace(/^http:\/\//, "http://user:pass@"),
+  });
+  await assert.rejects(
+    () => discoverRemoteMcpOAuth(userinfoIssuerSrv.mcpUrl, { policy: "allow-lan" }),
+    (error) => error instanceof HttpError && error.status === 502,
+  );
+
+  const slashIssuerSrv = await startMockOAuthMcpServer(t, {
+    asIssuerFromBase: (base) => `${base}/`,
+  });
+  const ok = await discoverRemoteMcpOAuth(slashIssuerSrv.mcpUrl, { policy: "allow-lan" });
+  assert.equal(ok.authorizationServer, `${new URL(slashIssuerSrv.mcpUrl).origin}/`);
+});
+
+test("DCR token endpoint keeps registration on 401 invalid_grant and drops it on invalid_client or bare 401", { skip: !dependencies }, async (t) => {
+  let nextReply = { status: 401, body: JSON.stringify({ error: "invalid_grant" }) };
+  const tokenSrv = await startServer(t, async (req, res) => {
+    await readBody(req);
+    res.writeHead(nextReply.status, { "content-type": "application/json" });
+    res.end(nextReply.body);
+  });
+
+  const dir = await tempDir(t);
+  const store = await new ConnectorStore(dir).load();
+  await store.save({
+    id: "dcr-err",
+    name: "DCR Err",
+    url: `${tokenSrv.origin}/mcp`,
+    auth: { type: "oauth2" },
+  });
+  const row = store.find("dcr-err");
+  const authServer = tokenSrv.origin;
+  const redirectUri = "http://127.0.0.1:18080/connectors/oauth/callback";
+  const oauth = new ConnectorOAuth(store);
+
+  const seedRegistration = async (clientId) => {
+    await store.saveRegistration({
+      authorizationServer: authServer,
+      redirectUri,
+      clientId,
+      clientSecret: store.seal("secret-val"),
+      tokenEndpointAuthMethod: "client_secret_basic",
+      createdAt: Date.now(),
+    });
+    return {
+      dcr: true,
+      tokenUrl: `${tokenSrv.origin}/token`,
+      clientId,
+      clientSecret: "secret-val",
+      authorizationServer: authServer,
+      redirectUri,
+      tokenEndpointAuthMethod: "client_secret_basic",
+      policy: "allow-lan",
+    };
+  };
+
+  // 1. 401 invalid_grant must NOT drop a valid shared DCR registration.
+  const runtime1 = await seedRegistration("cid-keep");
+  nextReply = { status: 401, body: JSON.stringify({ error: "invalid_grant" }) };
+  await assert.rejects(
+    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-1" }, runtime1),
+    { status: 502 },
+  );
+  assert.equal(store.findRegistration(authServer, redirectUri)?.clientId, "cid-keep");
+
+  // 2. 400 invalid_client must drop the registration.
+  nextReply = { status: 400, body: JSON.stringify({ error: "invalid_client" }) };
+  await assert.rejects(
+    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-1" }, runtime1),
+    { status: 502 },
+  );
+  assert.equal(store.findRegistration(authServer, redirectUri), null);
+
+  // 3. Bare 401 without an OAuth error code must also drop the registration.
+  const runtime2 = await seedRegistration("cid-bare-401");
+  nextReply = { status: 401, body: "Unauthorized" };
+  await assert.rejects(
+    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-2" }, runtime2),
+    { status: 502 },
+  );
+  assert.equal(store.findRegistration(authServer, redirectUri), null);
+});
