@@ -2046,4 +2046,22 @@ test("DCR token endpoint keeps registration on 401 invalid_grant and drops it on
     { status: 502 },
   );
   assert.equal(store.findRegistration(authServer, redirectUri), null);
+
+  // 4. A 401 whose "error" is not an OAuth error code string (non-standard object) counts as bare.
+  const runtime3 = await seedRegistration("cid-object-401");
+  nextReply = { status: 401, body: JSON.stringify({ error: { code: 401, message: "Unauthorized" } }) };
+  await assert.rejects(
+    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-3" }, runtime3),
+    { status: 502 },
+  );
+  assert.equal(store.findRegistration(authServer, redirectUri), null);
+
+  // 5. Other 400 errors keep the registration.
+  const runtime4 = await seedRegistration("cid-keep-400");
+  nextReply = { status: 400, body: JSON.stringify({ error: "invalid_grant" }) };
+  await assert.rejects(
+    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-4" }, runtime4),
+    { status: 502 },
+  );
+  assert.equal(store.findRegistration(authServer, redirectUri)?.clientId, "cid-keep-400");
 });

@@ -316,10 +316,13 @@ export class ConnectorOAuth {
     if (!response.ok && isDcr) {
       // An authorization server that no longer knows our registered client (restart, cleanup,
       // revocation) answers invalid_client; forget it so the next authorization registers again.
+      // A 401 with another OAuth error code (invalid_grant on an expired refresh token) keeps the
+      // registration shared by sibling connectors; a 401 without a string code still drops it.
       let error;
       try {
         error = JSON.parse((await response.text()).slice(0, 64_000))?.error;
       } catch {}
+      if (typeof error !== "string") error = "";
       if (error === "invalid_client" || (response.status === 401 && !error)) {
         await this.store.forgetRegistration(runtime.authorizationServer, runtime.redirectUri, clientId);
       }
