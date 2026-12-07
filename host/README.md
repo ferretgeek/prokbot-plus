@@ -176,7 +176,7 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
 <a id="common-remote-mcp-urls"></a>
 ### 常见服务的远端 MCP 地址
 
-以下地址均来自各服务商官方文档，仅作参考。如服务商调整地址，请以各服务商官方文档为准。
+以下地址均来自各服务商官方文档，仅作参考，以各服务商官方文档为准。Figma、Vercel 等服务虽然提供动态注册，但只接受它们审核过的客户端，所以没有列出。
 
 | 服务 | 远端 MCP 地址 | 认证方式 |
 | --- | --- | --- |
@@ -187,17 +187,15 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
 | Hugging Face | `https://huggingface.co/mcp` | 无认证 |
 | Notion | `https://mcp.notion.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
 | Linear | `https://mcp.linear.app/mcp` | OAuth 2.0（DCR，留空 Client ID） |
-| Figma | `https://mcp.figma.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
 | Stripe | `https://mcp.stripe.com` | OAuth 2.0（DCR，留空 Client ID） |
 | Sentry | `https://mcp.sentry.dev/mcp` | OAuth 2.0（DCR，留空 Client ID） |
 | Supabase | `https://mcp.supabase.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
-| Vercel | `https://mcp.vercel.com` | OAuth 2.0（DCR，留空 Client ID） |
-| Atlassian | `https://mcp.atlassian.com/v1/mcp` | OAuth 2.0（DCR，留空 Client ID） |
+| Atlassian | `https://mcp.atlassian.com/v2/mcp` | OAuth 2.0（DCR，留空 Client ID；组织管理员需在 Atlassian 后台允许 Host 的域名） |
 | Intercom | `https://mcp.intercom.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
 | PayPal | `https://mcp.paypal.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
 | Cloudflare Observability | `https://observability.mcp.cloudflare.com/mcp` | OAuth 2.0（DCR，留空 Client ID） |
-| Slack | `https://mcp.slack.com/mcp` | OAuth 2.0（手动填写 Client ID） |
-| GitHub | `https://api.githubcopilot.com/mcp/` | Bearer Token / PAT |
+| Slack | `https://mcp.slack.com/mcp` | OAuth 2.0（不支持 DCR，需自建 Slack 应用后手动填写 Client ID 和 Secret） |
+| GitHub | `https://api.githubcopilot.com/mcp/` | Bearer Token（个人访问令牌） |
 
 > **DCR 回调地址要求**：许多 OAuth 授权服务器会在动态客户端注册时拒绝非 HTTPS 且非回环的 `redirect_uri`（例如通过 `http://<局域网 IP>` 打开 Host 时）。使用 DCR 请配置 HTTPS 的 `GROKBOT_PUBLIC_URL`，或通过 `localhost` / `127.0.0.1` 访问 Host。
 

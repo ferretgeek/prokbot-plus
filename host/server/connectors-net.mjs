@@ -6,6 +6,7 @@ import { check, HttpError } from "./security.mjs";
 
 const METADATA_HOSTS = new Set([
   "169.254.169.254",
+  "168.63.129.16",
   "100.100.100.200",
   "metadata.google.internal",
   "metadata.goog",
@@ -13,6 +14,13 @@ const METADATA_HOSTS = new Set([
 ]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/** A redirect is never followed; `redirectStatus` lets discovery treat it like the SDK does. */
+export function redirectRejected(status) {
+  const error = new HttpError(502, "远端服务返回了重定向，出于安全限制已拒绝跟随");
+  error.redirectStatus = status;
+  return error;
+}
 
 function stripHost(hostname) {
   return String(hostname ?? "")
@@ -77,7 +85,8 @@ function classifyIpv4(octets) {
   // are checked before CGNAT / link-local so they are always blocked under every policy.
   if (
     (a === 169 && b === 254 && c === 169 && d === 254) ||
-    (a === 100 && b === 100 && c === 100 && d === 200)
+    (a === 100 && b === 100 && c === 100 && d === 200) ||
+    (a === 168 && b === 63 && c === 129 && d === 16) // Azure WireServer
   ) {
     return "blocked";
   }
@@ -87,12 +96,13 @@ function classifyIpv4(octets) {
   if (
     (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24
     (a === 192 && b === 0 && c === 2) || // 192.0.2.0/24
-    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15
     (a === 198 && b === 51 && c === 100) || // 198.51.100.0/24
     (a === 203 && b === 0 && c === 113) // 203.0.113.0/24
   ) {
     return "blocked";
   }
+  // 198.18.0.0/15 is a benchmarking range, but "fake-ip" proxies (Clash / mihomo, common on
+  // home routers) answer every DNS query with it and forward by name, so it is treated as public.
   if (
     a === 10 || // 10.0.0.0/8
     (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 (CGNAT / Tailscale)
@@ -150,14 +160,15 @@ function classifyIpv6(g) {
     ]);
     return inner === "lan" ? "lan" : "blocked";
   }
-  // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-  if (
-    g[0] === 0x0064 &&
-    g[1] === 0xff9b &&
-    ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 0x0001)
-  ) {
-    return "blocked";
+  // NAT64 well-known prefix 64:ff9b::/96 (DNS64 on IPv6-only networks): judge the embedded
+  // IPv4 address, allowing only public ones. Local-use 64:ff9b:1::/48 stays blocked.
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    const inner = classifyIpv4([(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff]);
+    return inner === "public" ? "public" : "blocked";
   }
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return "blocked";
+  // 6to4 2002::/16 and Teredo 2001::/32 tunnel to an embedded IPv4 address.
+  if (g[0] === 0x2002 || (g[0] === 0x2001 && g[1] === 0)) return "blocked";
   if ((g[0] & 0xffc0) === 0xfe80) return "blocked"; // link-local fe80::/10
   if ((g[0] & 0xff00) === 0xff00) return "blocked"; // multicast ff00::/8
   if ((g[0] & 0xfe00) === 0xfc00) return "lan"; // ULA fc00::/7
@@ -499,7 +510,8 @@ function encodeRequestBody(body, headers) {
 
 function buildWebResponse(url, res, req, { maxBytes, signal }) {
   const status = res.statusCode ?? 502;
-  const statusText = res.statusMessage ?? "";
+  // The reason phrase is never used and undici rejects some bytes a server may send there.
+  const statusText = "";
   const headers = new Headers();
   for (const [key, value] of Object.entries(res.headers)) {
     if (value === undefined) continue;
@@ -678,7 +690,15 @@ export function createSafeFetch({
           if (REDIRECT_STATUSES.has(status)) {
             res.destroy();
             req.destroy();
-            fail(new HttpError(502, "远端服务返回了重定向，出于安全限制已拒绝跟随"));
+            fail(redirectRejected(status));
+            return;
+          }
+          // new Response() only takes 200-599; anything else (101, 600+) would throw inside this
+          // http callback and take the whole Host process down.
+          if (!(status >= 200 && status <= 599)) {
+            res.destroy();
+            req.destroy();
+            fail(new HttpError(502, `远端服务返回了无效的 HTTP 状态 ${status}`));
             return;
           }
           const declaredLength = Number(res.headers["content-length"]);
@@ -688,8 +708,17 @@ export function createSafeFetch({
             fail(new HttpError(502, "远端服务响应过大"));
             return;
           }
+          let response;
+          try {
+            response = buildWebResponse(url, res, req, { maxBytes, signal });
+          } catch {
+            res.destroy();
+            req.destroy();
+            fail(new HttpError(502, "远端服务的响应格式无效"));
+            return;
+          }
           settled = true;
-          resolve(buildWebResponse(url, res, req, { maxBytes, signal }));
+          resolve(response);
         },
       );
       req.once("error", (error) => {

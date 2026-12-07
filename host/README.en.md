@@ -176,7 +176,7 @@ The full package format, runnable examples and OAuth examples are in [server/app
 <a id="common-remote-mcp-urls"></a>
 ### Common remote MCP URLs
 
-These URLs come from each provider's official documentation and are listed for convenience. If an address changes, refer to each provider's official documentation.
+These URLs come from each provider's official documentation and are listed for convenience; the provider's documentation always takes precedence. Services such as Figma and Vercel offer dynamic registration but only accept clients they have approved, so they are not listed.
 
 | Service | Remote MCP URL | Auth |
 | --- | --- | --- |
@@ -187,17 +187,15 @@ These URLs come from each provider's official documentation and are listed for c
 | Hugging Face | `https://huggingface.co/mcp` | None |
 | Notion | `https://mcp.notion.com/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
 | Linear | `https://mcp.linear.app/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
-| Figma | `https://mcp.figma.com/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
 | Stripe | `https://mcp.stripe.com` | OAuth 2.0 (DCR, leave Client ID blank) |
 | Sentry | `https://mcp.sentry.dev/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
 | Supabase | `https://mcp.supabase.com/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
-| Vercel | `https://mcp.vercel.com` | OAuth 2.0 (DCR, leave Client ID blank) |
-| Atlassian | `https://mcp.atlassian.com/v1/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
+| Atlassian | `https://mcp.atlassian.com/v2/mcp` | OAuth 2.0 (DCR, leave Client ID blank; an organization admin must allow the Host's domain in Atlassian Administration) |
 | Intercom | `https://mcp.intercom.com/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
 | PayPal | `https://mcp.paypal.com/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
 | Cloudflare Observability | `https://observability.mcp.cloudflare.com/mcp` | OAuth 2.0 (DCR, leave Client ID blank) |
-| Slack | `https://mcp.slack.com/mcp` | OAuth 2.0 (manual Client ID) |
-| GitHub | `https://api.githubcopilot.com/mcp/` | Bearer Token / PAT |
+| Slack | `https://mcp.slack.com/mcp` | OAuth 2.0 (no DCR; create your own Slack app and enter its Client ID and Secret) |
+| GitHub | `https://api.githubcopilot.com/mcp/` | Bearer Token (personal access token) |
 
 > **DCR redirect URI requirement**: Many OAuth authorization servers reject non-HTTPS and non-loopback `redirect_uri` values during Dynamic Client Registration (for example when opening the Host via `http://<LAN-IP>`). Configure an HTTPS `GROKBOT_PUBLIC_URL` or access the Host via `localhost` / `127.0.0.1` for DCR.
 

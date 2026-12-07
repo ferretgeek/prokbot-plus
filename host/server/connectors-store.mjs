@@ -292,7 +292,12 @@ export class ConnectorStore {
         const now = Date.now();
         const activeKeys = new Set();
         for (const row of data.connectors ?? []) {
-          const cred = this.unseal(row.credential);
+          let cred = null;
+          try {
+            cred = this.unseal(row.credential);
+          } catch {
+            // One unreadable credential must not stop every registration from being saved.
+          }
           if (cred?.dcr && cred.authorizationServer && cred.redirectUri) {
             activeKeys.add(JSON.stringify([cred.authorizationServer, cred.redirectUri]));
           }
@@ -329,6 +334,19 @@ export class ConnectorStore {
           ];
         }
         return record;
+      },
+      { configuration: false },
+    );
+  }
+  forgetRegistration(authorizationServer, redirectUri, clientId) {
+    const matches = (item) =>
+      item.authorizationServer === authorizationServer &&
+      item.redirectUri === redirectUri &&
+      item.clientId === clientId;
+    if (!(this.data.registrations ?? []).some(matches)) return Promise.resolve();
+    return this.mutate(
+      (data) => {
+        data.registrations = (data.registrations ?? []).filter((item) => !matches(item));
       },
       { configuration: false },
     );

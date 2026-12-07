@@ -273,25 +273,27 @@ export class ConnectorOAuth {
     }
     if (resource) body.set("resource", resource);
 
-    const useSafeFetch =
-      this.fetch === fetch && (!isDcr || !this.discoveryFetch);
-    let fetchFn;
-    if (useSafeFetch) {
-      const effectivePolicy =
-        runtime?.policy ??
-        (await resolvePolicyForMcpUrl(row.url, {
-          forcePublicOnly: Boolean(row.pluginId),
+    // Discovered (DCR) endpoints come from remote metadata, so they go through the guarded
+    // fetch with connection-time address checks. Manually configured endpoints keep the
+    // plain fetch they have always used.
+    let fetchFn = this.fetch;
+    if (isDcr) {
+      if (this.discoveryFetch) fetchFn = this.discoveryFetch;
+      else if (this.fetch === fetch) {
+        const effectivePolicy =
+          runtime.policy ??
+          (await resolvePolicyForMcpUrl(row.url, {
+            forcePublicOnly: Boolean(row.pluginId),
+            resolveDns: this.resolveDns,
+          }));
+        fetchFn = createSafeFetch({
+          policy: effectivePolicy,
           resolveDns: this.resolveDns,
-        }));
-      fetchFn = createSafeFetch({
-        policy: effectivePolicy,
-        resolveDns: this.resolveDns,
-        timeoutMs: 20_000,
-        maxBytes: 64_000,
-        allowHttp: false,
-      });
-    } else {
-      fetchFn = isDcr ? (this.discoveryFetch ?? this.fetch) : this.fetch;
+          timeoutMs: 20_000,
+          maxBytes: 64_000,
+          allowHttp: false,
+        });
+      }
     }
 
     let response;
@@ -311,6 +313,18 @@ export class ConnectorOAuth {
       await response.body?.cancel?.().catch(() => {});
       throw new HttpError(502, "远端服务返回了重定向，出于安全限制已拒绝跟随");
     }
+    if (!response.ok && isDcr) {
+      // An authorization server that no longer knows our registered client (restart, cleanup,
+      // revocation) answers invalid_client; forget it so the next authorization registers again.
+      let error;
+      try {
+        error = JSON.parse((await response.text()).slice(0, 64_000))?.error;
+      } catch {}
+      if (response.status === 401 || error === "invalid_client") {
+        await this.store.forgetRegistration(runtime.authorizationServer, runtime.redirectUri, clientId);
+      }
+    }
+    if (!response.ok) await response.body?.cancel?.().catch(() => {});
     check(response.ok, 502, `授权服务返回 HTTP ${response.status}`);
     const raw = await response.text();
     check(raw.length <= 64_000, 502, "授权响应过大");

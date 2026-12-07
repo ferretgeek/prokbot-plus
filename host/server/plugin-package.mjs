@@ -38,15 +38,16 @@ export function validatePlugin(input) {
     normalizedRuntime.entry = entry;
   } else if (runtime.kind === 'remote-mcp') {
     const connector = validateConnector({ ...runtime, id, name: name.en, description: description.en });
-    if (connector.auth.type === 'oauth2') {
-      const urls = [
+    // Without a Client ID the Host registers itself (DCR) against whatever the package points at,
+    // so those packages must name public HTTPS addresses. Packages with a Client ID keep the old rules.
+    if (connector.auth.type === 'oauth2' && !connector.auth.clientId) {
+      for (const [value, label] of [
+        [connector.url, 'remote MCP URL'],
         [connector.auth.authorizationUrl, 'OAuth authorizationUrl'],
         [connector.auth.tokenUrl, 'OAuth tokenUrl'],
         [connector.auth.issuer, 'OAuth issuer'],
         [connector.auth.resource, 'OAuth resource'],
-      ];
-      if (!connector.auth.clientId) urls.unshift([connector.url, 'remote MCP URL']);
-      for (const [value, label] of urls) {
+      ]) {
         if (value) assertPublicHttpsLiteral(value, label);
       }
     }

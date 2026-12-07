@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -139,7 +140,7 @@ async function startMockOAuthMcpServer(t, options = {}) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          resource: options.prmResource ?? `${origin}${mcpPath}`,
+          resource: options.prmResourceFromOrigin?.(origin) ?? options.prmResource ?? `${origin}${mcpPath}`,
           authorization_servers: options.prmAuthServers ?? [issuerBase],
           ...(options.prmScopes ? { scopes_supported: options.prmScopes } : {}),
         }),
@@ -150,7 +151,7 @@ async function startMockOAuthMcpServer(t, options = {}) {
     if (path === asPath && options.serveAs !== false) {
       const authMethods = options.tokenEndpointAuthMethods ?? ["none"];
       const payload = {
-        issuer: options.asIssuer ?? issuerBase,
+        issuer: options.asIssuerFromBase?.(issuerBase) ?? options.asIssuer ?? issuerBase,
         authorization_endpoint: options.authorizationEndpoint ?? `${origin}/authorize`,
         token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
         response_types_supported: options.responseTypesSupported ?? ["code"],
@@ -279,6 +280,12 @@ async function startMockOAuthMcpServer(t, options = {}) {
         }
       }
 
+      if (options.rejectUnknownClients && !state.registeredClients.has(form.get("client_id"))) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_client" }));
+        return;
+      }
+
       const seq = state.tokenCalls.length;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
@@ -320,6 +327,11 @@ test("IP classification handles all IPv4, IPv6, IPv4-mapped, NAT64, link-local, 
     "172.32.0.1",
     "2606:4700:4700::1111",
     "2001:4860:4860::8888",
+    // fake-ip proxies (Clash / mihomo) answer DNS from 198.18.0.0/15 and forward by name.
+    "198.18.0.1",
+    "198.19.255.254",
+    // DNS64 on IPv6-only networks wraps public IPv4 addresses.
+    "64:ff9b::93.184.216.34",
   ];
   for (const ip of publicIps) {
     assert.equal(isPublicIp(ip), true, `expected public: ${ip}`);
@@ -360,8 +372,6 @@ test("IP classification handles all IPv4, IPv6, IPv4-mapped, NAT64, link-local, 
     "100.100.100.200",
     "192.0.0.1",
     "192.0.2.1",
-    "198.18.0.1",
-    "198.19.255.254",
     "198.51.100.1",
     "203.0.113.1",
     "224.0.0.1",
@@ -379,8 +389,11 @@ test("IP classification handles all IPv4, IPv6, IPv4-mapped, NAT64, link-local, 
     "::ffff:100.100.100.200",
     "::ffff:93.184.216.34",
     "64:ff9b::127.0.0.1",
-    "64:ff9b::93.184.216.34",
     "64:ff9b:1::1",
+    "64:ff9b::10.0.0.1",
+    "168.63.129.16",
+    "2002:c0a8:101::1",
+    "2001:0:4136:e378::1",
   ];
   for (const ip of alwaysBlockedIps) {
     assert.equal(isPublicIp(ip), false, `expected blocked public: ${ip}`);
@@ -808,6 +821,23 @@ test("discoverRemoteMcpOAuth rejects mismatched resource, mismatched issuer, mis
     { status: 502 },
   );
 
+  // Same-origin path prefix is accepted like the MCP SDK (Slack publishes the bare origin for /mcp)...
+  const prefixSrv = await startMockOAuthMcpServer(t, {
+    mcpPath: "/mcp",
+    prmResourceFromOrigin: (origin) => origin,
+  });
+  const prefixDiscovery = await discoverRemoteMcpOAuth(prefixSrv.mcpUrl, { policy: "allow-lan" });
+  assert.equal(prefixDiscovery.resource, new URL(prefixSrv.mcpUrl).origin);
+  // ...but a same-origin sibling path is not.
+  const siblingSrv = await startMockOAuthMcpServer(t, {
+    mcpPath: "/mcp",
+    prmResourceFromOrigin: (origin) => `${origin}/other`,
+  });
+  await assert.rejects(
+    () => discoverRemoteMcpOAuth(siblingSrv.mcpUrl, { policy: "allow-lan" }),
+    { status: 502 },
+  );
+
   // RFC 8414 §3.3 issuer mismatch
   const badIssuerSrv = await startMockOAuthMcpServer(t, {
     asIssuer: "https://evil-issuer.example.test",
@@ -817,6 +847,16 @@ test("discoverRemoteMcpOAuth rejects mismatched resource, mismatched issuer, mis
       discoverRemoteMcpOAuth(badIssuerSrv.mcpUrl, {
         policy: "allow-lan",
       }),
+    { status: 502 },
+  );
+
+  // A root issuer may differ only by its trailing slash; any path difference is still rejected.
+  const slashIssuerSrv = await startMockOAuthMcpServer(t, { asIssuerFromBase: (base) => `${base}/` });
+  const slashDiscovery = await discoverRemoteMcpOAuth(slashIssuerSrv.mcpUrl, { policy: "allow-lan" });
+  assert.match(slashDiscovery.authorizationServer, /\/$/);
+  const pathIssuerSrv = await startMockOAuthMcpServer(t, { asIssuerFromBase: (base) => `${base}/tenant` });
+  await assert.rejects(
+    () => discoverRemoteMcpOAuth(pathIssuerSrv.mcpUrl, { policy: "allow-lan" }),
     { status: 502 },
   );
 
@@ -840,7 +880,8 @@ test("discoverRemoteMcpOAuth rejects mismatched resource, mismatched issuer, mis
     { status: 502 },
   );
 
-  // 3xx redirect on PRM or AS metadata must be rejected (and NOT swallowed by SDK!)
+  // 3xx on the resource_metadata URL the server named is rejected; a redirected AS metadata
+  // guess is never followed, and with no other candidate left discovery fails closed.
   const redirectPrmSrv = await startMockOAuthMcpServer(t, {
     redirectPath: "/.well-known/oauth-protected-resource/mcp",
   });
@@ -926,10 +967,11 @@ test("discoverRemoteMcpOAuth rejects mismatched resource, mismatched issuer, mis
 
 test("ConnectorOAuth.begin runs on-demand DCR, reuses per redirectUri, preserves updatedAt/revision, and completes without 409", { skip: !dependencies }, async (t) => {
   const dir = await tempDir(t);
-  const srv = await startMockOAuthMcpServer(t, {
+  const srvOptions = {
     tokenEndpointAuthMethods: ["none"],
     requireTokenAuthMethod: "none",
-  });
+  };
+  const srv = await startMockOAuthMcpServer(t, srvOptions);
   const store = await new ConnectorStore(dir).load();
   await store.save({
     id: "dcr-local",
@@ -981,6 +1023,24 @@ test("ConnectorOAuth.begin runs on-demand DCR, reuses per redirectUri, preserves
     authorization: "Bearer access-tok-1",
   });
 
+  // An authorization server that forgot client 1 answers invalid_client: the token exchange
+  // fails, the dead registration is dropped, and the next begin() registers a new client.
+  srv.state.registeredClients.delete(clientId1);
+  const revBeforeRenew = store.data.revision;
+  const forgotten = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
+  srvOptions.rejectUnknownClients = true;
+  await assert.rejects(
+    () => oauth.complete(new URLSearchParams({ state: forgotten.stateId, code: "auth-code-x" })),
+    { status: 502 },
+  );
+  assert.equal(store.findRegistration(new URL(srv.mcpUrl).origin, "http://127.0.0.1:18080/connectors/oauth/callback"), null);
+  const renewed = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
+  assert.equal(srv.state.registerCalls, 3);
+  const clientId3 = new URL(renewed.authorizationUrl).searchParams.get("client_id");
+  assert.equal(clientId3, "dcr-client-3");
+  assert.equal(store.data.revision, revBeforeRenew);
+  assert.equal(row.updatedAt, updatedBefore);
+
   // Reloading store from disk keeps registrations and reuses client 1.
   const reloadedStore = await new ConnectorStore(dir).load();
   const reloadedOAuth = new ConnectorOAuth(reloadedStore);
@@ -990,8 +1050,8 @@ test("ConnectorOAuth.begin runs on-demand DCR, reuses per redirectUri, preserves
     actor,
     "admin",
   );
-  assert.equal(srv.state.registerCalls, 2);
-  assert.equal(new URL(afterReload.authorizationUrl).searchParams.get("client_id"), clientId1);
+  assert.equal(srv.state.registerCalls, 3);
+  assert.equal(new URL(afterReload.authorizationUrl).searchParams.get("client_id"), clientId3);
 });
 
 // ============================================================================
@@ -1560,7 +1620,7 @@ test("POST /admin/api/apps/probe enforces admin auth + CSRF, returns discovery f
   assert.match(errBody.error, /HTTP 404/);
 });
 
-test("review hardening: mixed DNS stays public-only, DNS timeout aborts, manual OAuth plugin enforces HTTPS, and active registrations survive 200-entry pruning", async (t) => {
+test("review hardening: mixed DNS stays public-only, DNS timeout aborts, manual OAuth packages keep LAN endpoints while DCR packages need public HTTPS, and active registrations survive 200-entry pruning", async (t) => {
   // Mixed public + LAN DNS must NOT relax to allow-lan.
   assert.equal(
     await resolvePolicyForMcpUrl("https://mixed.example.test/mcp", {
@@ -1593,31 +1653,30 @@ test("review hardening: mixed DNS stays public-only, DNS timeout aborts, manual 
     (err) => err instanceof HttpError && err.status === 502 && /超时/.test(err.message),
   );
 
-  // Manual OAuth grokbot-app remote-mcp also enforces public HTTPS on OAuth URLs.
-  assert.throws(
-    () =>
-      validatePlugin({
-        schemaVersion: 1,
-        kind: "grokbot-app",
-        id: "manual-http-oauth",
-        version: "1.0.0",
-        name: "Manual HTTP OAuth",
-        description: "desc",
-        runtime: {
-          kind: "remote-mcp",
-          url: "https://mcp.example.test/mcp",
-          transport: "streamable-http",
-          auth: {
-            type: "oauth2",
-            clientId: "manual-cid",
-            authorizationUrl: "http://auth.example.test/authorize",
-            tokenUrl: "https://auth.example.test/token",
-          },
-        },
-        files: [],
-      }),
-    { status: 400 },
-  );
+  // Packages with a Client ID keep the old address rules (admin connectors on a LAN IdP must
+  // still export), while the same package without a Client ID (DCR) must use public HTTPS.
+  const manualPackage = (clientId) => ({
+    schemaVersion: 1,
+    kind: "grokbot-app",
+    id: "manual-http-oauth",
+    version: "1.0.0",
+    name: "Manual HTTP OAuth",
+    description: "desc",
+    runtime: {
+      kind: "remote-mcp",
+      url: "http://192.168.1.10:8000/mcp",
+      transport: "streamable-http",
+      auth: {
+        type: "oauth2",
+        ...(clientId ? { clientId } : {}),
+        authorizationUrl: "http://192.168.1.10:8000/authorize",
+        tokenUrl: "http://192.168.1.10:8000/token",
+      },
+    },
+    files: [],
+  });
+  assert.equal(validatePlugin(manualPackage("manual-cid")).runtime.auth.clientId, "manual-cid");
+  assert.throws(() => validatePlugin(manualPackage()), { status: 400 });
 
   // 200-entry pruning never evicts a registration referenced by an active connector credential.
   const dir = await tempDir(t);
@@ -1670,7 +1729,7 @@ test("review hardening: mixed DNS stays public-only, DNS timeout aborts, manual 
   assert.equal(store.findRegistration(activeAs, activeRedirect)?.clientId, "active-cid");
 });
 
-test("review hardening: malformed PRM 200 fails closed, OIDC preserves iss support, DCR falls back to client_secret_basic, and manual exchange enforces DNS policy", { skip: !dependencies }, async (t) => {
+test("review hardening: malformed PRM 200 fails closed, OIDC preserves iss support, DCR falls back to client_secret_basic, and manual exchange keeps its configured fetcher", { skip: !dependencies }, async (t) => {
   // 1. Malformed PRM returning 200 OK must reject rather than silently falling back.
   const badPrm = await startServer(t, (req, res) => {
     if (req.url === "/.well-known/oauth-protected-resource/mcp") {
@@ -1775,7 +1834,15 @@ test("review hardening: malformed PRM 200 fails closed, OIDC preserves iss suppo
   assert.equal(regResult.clientId, "basic-fallback-cid");
   assert.equal(regResult.tokenEndpointAuthMethod, "client_secret_basic");
 
-  // 4. Manual-mode OAuth exchange() still enforces connection-time DNS policy (blocks rebinding to loopback under public-only).
+  // 4. Manual-mode OAuth exchange() keeps the plain fetch with the admin's own endpoints
+  //    (no discovery, no address policy), exactly as before DCR support: a public MCP whose
+  //    manually configured token endpoint is plain HTTP on this machine still works.
+  const manualCalls = [];
+  const manualToken = await startServer(t, async (req, res) => {
+    manualCalls.push({ url: req.url, body: await readBody(req) });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ access_token: "manual-at", token_type: "Bearer" }));
+  });
   const dir = await tempDir(t);
   const store = await new ConnectorStore(dir).load();
   await store.save({
@@ -1786,23 +1853,98 @@ test("review hardening: malformed PRM 200 fails closed, OIDC preserves iss suppo
       type: "oauth2",
       clientId: "cid",
       authorizationUrl: "https://auth.public.test/authorize",
-      tokenUrl: "https://auth.public.test/token",
+      tokenUrl: `${manualToken.origin}/token`,
     },
   });
   const manualOAuth = new ConnectorOAuth(store, {
-    resolveDns: async (host) =>
-      host === "mcp.public.test"
-        ? [{ address: "93.184.216.34", family: 4 }]
-        : [{ address: "127.0.0.1", family: 4 }],
+    resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
   });
-  await assert.rejects(
-    () =>
-      manualOAuth.exchange(store.find("manual-pub"), {
-        grant_type: "authorization_code",
-        code: "c",
-        redirect_uri: "https://host.example.test/connectors/oauth/callback",
-        code_verifier: "v",
-      }),
-    (err) => err instanceof HttpError && err.status === 502 && /不允许访问的网络地址/.test(err.message),
-  );
+  const manualTokens = await manualOAuth.exchange(store.find("manual-pub"), {
+    grant_type: "authorization_code",
+    code: "c",
+    redirect_uri: "https://host.example.test/connectors/oauth/callback",
+    code_verifier: "v",
+  });
+  assert.equal(manualTokens.accessToken, "manual-at");
+  assert.equal(manualCalls.length, 1);
+  assert.equal(manualCalls[0].url, "/token");
+  assert.match(manualCalls[0].body, /client_id=cid/);
+});
+
+test("discovery skips redirected well-known guesses like the SDK, but an explicit resource_metadata redirect still fails", { skip: !dependencies }, async (t) => {
+  let explicitHeader = false;
+  const srv = await startServer(t, (req, res) => {
+    const origin = `http://127.0.0.1:${srv.port}`;
+    const path = new URL(req.url, origin).pathname;
+    if (path === "/mcp") {
+      res.writeHead(401, {
+        "www-authenticate": explicitHeader
+          ? `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`
+          : "Bearer",
+      });
+      return res.end();
+    }
+    if (path === "/.well-known/oauth-protected-resource/mcp" || path === "/.well-known/oauth-authorization-server") {
+      res.writeHead(302, { location: "/login" });
+      return res.end();
+    }
+    const json = (body) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (path === "/.well-known/oauth-protected-resource") {
+      return json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+    }
+    if (path === "/.well-known/openid-configuration") {
+      return json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        jwks_uri: `${origin}/jwks`,
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["RS256"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const probed = await probeRemoteMcp({ url: `${srv.origin}/mcp` });
+  assert.equal(probed.auth.type, "oauth2");
+  assert.equal(probed.auth.tokenUrl, `${srv.origin}/token`);
+
+  explicitHeader = true;
+  await assert.rejects(() => probeRemoteMcp({ url: `${srv.origin}/mcp` }), (error) =>
+    error instanceof HttpError && error.status === 502 && /重定向/.test(error.message));
+});
+
+test("createSafeFetch turns out-of-range status codes and odd reason phrases into errors instead of crashing the Host", async (t) => {
+  for (const [statusLine, expectOk] of [
+    ["HTTP/1.1 600 Weird", false],
+    ["HTTP/1.1 999 Weird", false],
+    ["HTTP/1.1 101 Switching", false],
+    ["HTTP/1.1 200 OK\x7f", true],
+    ["HTTP/1.1 200 O\x01K", true],
+  ]) {
+    const server = net.createServer((socket) => {
+      socket.once("data", () =>
+        socket.end(Buffer.concat([
+          Buffer.from(statusLine, "latin1"),
+          Buffer.from("\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"),
+        ])),
+      );
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const safeFetch = createSafeFetch({ policy: "allow-lan" });
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    if (expectOk) {
+      const res = await safeFetch(url);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), {});
+    } else {
+      await assert.rejects(() => safeFetch(url), (error) => error instanceof HttpError && error.status === 502);
+    }
+  }
 });

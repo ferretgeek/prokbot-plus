@@ -215,7 +215,13 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-07)
      host/server/plugin-package.mjs, host/server/connectors-store.mjs,
      host/server/connectors.mjs, host/server/index.mjs and
      host/server/public/ allow omitted Client IDs for remote-mcp OAuth apps
-     and grokbot-app packages.
+     and grokbot-app packages. Only DCR apps use the guarded fetch for token
+     requests (manual Client ID apps and code apps keep their configured
+     endpoints), out-of-range HTTP statuses are rejected instead of crashing
+     the process, redirected well-known guesses fall through to the next
+     candidate, the PRM resource may be a same-origin path prefix,
+     registrations are dropped on invalid_client, and 198.18.0.0/15 (fake-ip
+     proxies) and DNS64 addresses of public hosts count as public.
    - Admin API support for connector customInstructions: POST/PUT on
      /admin/api/connectors and /admin/api/apps accept optional
      customInstructions (preserving existing values when omitted, matching the

@@ -4,6 +4,7 @@ import {
   registerClient,
   selectClientAuthMethod,
 } from "@modelcontextprotocol/sdk/client/auth.js";
+import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import { check, HttpError } from "./security.mjs";
 import { connectorUrl } from "./connectors-store.mjs";
 import {
@@ -11,6 +12,7 @@ import {
   createSafeFetch,
   isLoopbackHost,
   isMetadataHostname,
+  redirectRejected,
   resolvePolicyForMcpUrl,
 } from "./connectors-net.mjs";
 
@@ -72,7 +74,7 @@ function buildGuardedFetch({
     const res = await fetchFn(input, { ...init, redirect: "manual" });
     if (REDIRECT_STATUSES.has(res.status)) {
       await res.body?.cancel?.().catch(() => {});
-      throw new HttpError(502, "远端服务返回了重定向，出于安全限制已拒绝跟随");
+      throw redirectRejected(res.status);
     }
     return res;
   };
@@ -112,18 +114,34 @@ function validateResourceIdentifier(value, mcpUrl) {
     "Protected Resource Metadata 的 resource 格式无效",
   );
   const parsedMcp = new URL(mcpUrl);
-  // RFC 9728 §3.3 requires exact match against the resource server URL; only allow
-  // the root-origin slash difference introduced by connectorUrl() when pathname is "/".
+  // Same rule as the MCP SDK (checkResourceAllowed): the resource must be the MCP URL itself
+  // or a same-origin path prefix of it. Some providers (Slack) publish the bare origin as the
+  // resource for https://host/mcp; a different origin is never accepted.
   const exactMatch =
     trimmed === mcpUrl ||
     (parsedMcp.pathname === "/" &&
       (trimmed === parsedMcp.origin || trimmed === parsedMcp.href));
   check(
-    exactMatch,
+    exactMatch ||
+      checkResourceAllowed({ requestedResource: parsedMcp, configuredResource: parsedResource }),
     502,
     "Protected Resource Metadata 的 resource 与目标服务地址不匹配",
   );
   return trimmed;
+}
+
+// RFC 8414 §3.3: the issuer must equal the identifier the well-known URL was built from.
+// For a root issuer "https://as.example" and "https://as.example/" build the same URL, so
+// only that trailing slash is tolerated; any other difference is rejected.
+const ROOT_ISSUER = /^https?:\/\/[^/?#]+\/?$/;
+function sameIssuer(issuer, expected) {
+  if (issuer === expected) return true;
+  try {
+    return ROOT_ISSUER.test(issuer) && ROOT_ISSUER.test(expected) &&
+      new URL(issuer).origin === new URL(expected).origin;
+  } catch {
+    return false;
+  }
 }
 
 function isProtectedResourceMetadataRequest(rawUrl, resourceMetadataUrl) {
@@ -133,6 +151,16 @@ function isProtectedResourceMetadataRequest(rawUrl, resourceMetadataUrl) {
       return true;
     }
     return parsed.pathname.includes("/.well-known/oauth-protected-resource");
+  } catch {
+    return false;
+  }
+}
+
+function isExplicitMetadataRequest(rawUrl, resourceMetadataUrl) {
+  if (!resourceMetadataUrl) return false;
+  try {
+    const parsed = new URL(typeof rawUrl === "string" || rawUrl instanceof URL ? rawUrl : rawUrl?.url);
+    return parsed.href === new URL(resourceMetadataUrl).href;
   } catch {
     return false;
   }
@@ -203,6 +231,13 @@ export async function discoverRemoteMcpOAuth(
       }
       return response;
     } catch (error) {
+      // The SDK tries several well-known candidates and moves on from any 4xx "or a redirect
+      // that was not followed". Hand it the bare status for those guesses (still never followed);
+      // a resource_metadata URL the server named explicitly must not redirect.
+      if (error?.redirectStatus && !isExplicitMetadataRequest(input, resourceMetadataUrl) &&
+        (isProtectedResourceMetadataRequest(input, resourceMetadataUrl) || isAuthServerMetadataRequest(input))) {
+        return new Response(null, { status: error.redirectStatus });
+      }
       if (error instanceof HttpError && !securityError) {
         securityError = error;
       }
@@ -248,6 +283,9 @@ export async function discoverRemoteMcpOAuth(
     }
   }
 
+  // A resource that names its authorization server is an OAuth resource even when that
+  // server's metadata cannot be found; do not report it as a plain Bearer service.
+  check(asMetadata || !prmAuthServer, 502, "未能获取授权服务的 OAuth 元数据");
   if (!asMetadata) return null;
 
   check(
@@ -257,14 +295,14 @@ export async function discoverRemoteMcpOAuth(
   );
   if (prmAuthServer) {
     check(
-      asMetadata.issuer === prmAuthServer,
+      sameIssuer(asMetadata.issuer, prmAuthServer),
       502,
       "授权服务元数据中的 issuer 与发现地址不匹配",
     );
   } else {
     const origin = new URL(mcpUrl).origin;
     check(
-      asMetadata.issuer === origin,
+      sameIssuer(asMetadata.issuer, origin),
       502,
       "授权服务元数据中的 issuer 与目标服务不匹配",
     );
