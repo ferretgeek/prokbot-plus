@@ -1,5 +1,5 @@
 
-// Appended to the original 1.7.0 app module. Z, Q, VWt, b0 and zp are its React,
+// Appended to the original 1.9.0 app module. Z, Q, ozt, FQ and Ud are its React,
 // JSX runtime, single-line and multi-line Bot fields and dialog parts.
 const GrokLibraryFiles = Z.lazy(() => import(new URL(GROK_LIBRARY_CHUNK, import.meta.url).href)
   .then(module => ({ default: module.GrokLibraryFiles })));
@@ -17,16 +17,16 @@ function GrokLocalSettings({ agent }) {
   const filesLabel = grokText('资料库文件', 'Library files');
   return Q.jsxs('div', { className: 'sand-agent-settings', style: { display: 'grid', gap: 12, marginTop: 20 }, children: [
     label(grokText('标题', 'Title')),
-    Q.jsx(VWt, { ariaLabel: grokText('Bot 标题', 'Bot title'), initialValue: agent.title ?? '', placeholder: grokText('简短描述这个 Bot', 'Short description'), onCommit: title => save({ title }) }),
+    Q.jsx(ozt, { ariaLabel: grokText('Bot 标题', 'Bot title'), initialValue: agent.title ?? '', placeholder: grokText('简短描述这个 Bot', 'Short description'), onCommit: title => save({ title }) }),
     label(grokText('指令', 'Instructions')),
-    Q.jsx(b0, { ariaLabel: grokText('Bot 指令', 'Bot instructions'), isEditable: true, kind: 'description', value: agent.description ?? '', placeholder: grokText('这个 Bot 应遵循的指令', 'Instructions for this Bot'), onCommit: description => save({ description }) }),
+    Q.jsx(FQ, { ariaLabel: grokText('Bot 指令', 'Bot instructions'), isEditable: true, kind: 'description', value: agent.description ?? '', placeholder: grokText('这个 Bot 应遵循的指令', 'Instructions for this Bot'), onCommit: description => save({ description }) }),
     Q.jsx('button', { type: 'button', onClick: () => setFilesOpen(true), style: { border: '1px solid currentColor', borderRadius: 8, padding: '10px 12px', background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' }, children: filesLabel }),
     saving ? Q.jsx('p', { role: 'status', children: grokText('正在保存…', 'Saving…') }) : null,
     error ? Q.jsx('p', { role: 'alert', style: { color: '#f09b94' }, children: error }) : null,
-    filesOpen ? Q.jsxs(zp.Root, { open: true, onOpenChange: setFilesOpen, size: 'lg', 'aria-label': filesLabel, children: [
-      Q.jsx(zp.Header, { children: Q.jsx(zp.Title, { children: filesLabel }) }),
-      Q.jsx(zp.CloseButton, {}),
-      Q.jsx(zp.Body, { children: Q.jsx(Z.Suspense, {
+    filesOpen ? Q.jsxs(Ud.Root, { open: true, onOpenChange: setFilesOpen, size: 'lg', 'aria-label': filesLabel, children: [
+      Q.jsx(Ud.Header, { children: Q.jsx(Ud.Title, { children: filesLabel }) }),
+      Q.jsx(Ud.CloseButton, {}),
+      Q.jsx(Ud.Body, { children: Q.jsx(Z.Suspense, {
         fallback: Q.jsx('p', { role: 'status', children: grokText('正在读取资料库…', 'Loading library…') }),
         children: Q.jsx(GrokLibraryFiles, { agent }) }) }),
     ] }) : null,

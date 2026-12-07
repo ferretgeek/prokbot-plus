@@ -62,17 +62,21 @@ test('every extension source is carried verbatim by a recipe', async () => {
     }
   }
   const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*E\.jsx\)\(x,\s*\{/, '1.7.0 update-view must render inside settings section x, not focus wrapper i');
+  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.9.0 update-view must render inside the imported settings section, not focus wrapper t');
   const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.7.0 computer-view must preserve official bot-computer anchorId');
-  const computerSpec = SPEC.find(entry => entry.path.includes('chunk-view-BK1Iwxgj.js'));
-  assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[i,a,o,(0,Q.jsx)(GrokRemoteDesktop,{})]')),
-    '1.7.0 Settings > Computer must keep official section order (Your computer at top, Bot computer at bottom)');
-  const connectedAppsSpec = SPEC.find(entry => entry.path.includes('chunk-view-Df5RaDC4.js'));
+  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.9.0 computer-view must preserve official bot-computer anchorId');
+  const computerSpec = SPEC.find(entry => entry.path.includes('chunk-view-YauLVbJr.js'));
+  assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[p,_,v,(0,h.jsx)(GrokRemoteDesktop,{})]')),
+    '1.9.0 Settings > Computer must keep official section order (Your computer at top, Bot computer at bottom)');
+  const connectedAppsSpec = SPEC.find(entry => entry.path.includes('chunk-view-C8008QSK.js'));
   assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
-    '1.7.0 Connected Apps must hide the unimplemented This Mac device-tool section');
-  assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var Ua=[`messages`,`mail`') && edit.text === 'var Ua=[]'),
-    '1.7.0 Connected Apps must omit unserved local device tools');
+    '1.9.0 Connected Apps must hide the unimplemented This Mac device-tool section');
+  assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var co=[`messages`,`mail`') && edit.text === 'var co=[]'),
+    '1.9.0 Connected Apps must omit unserved local device tools');
+  // 1.9.0 moves the account card into its own module; the connection dialog replaces the add-account button there.
+  const accountSpec = SPEC.find(entry => entry.path.includes('chunk-account-section-DhRKHWwd.js'));
+  assert.ok(accountSpec?.edits.some(edit => edit.text === '(le=(0,$.jsx)(GrokHostConnection,{}),'),
+    '1.9.0 account card must offer the Host connection instead of adding a cloud account');
 });
 
 test('a replacement copies the original bytes it shares at either end', () => {

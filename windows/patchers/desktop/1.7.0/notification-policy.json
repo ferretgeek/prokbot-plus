@@ -1,0 +1,8 @@
+{
+  "source": "dist/electron-main/main-app.cjs",
+  "sourceSha256": "e48dd233a5adde839d778a12f093961d925debe3f489f78611885dad25a0da9c",
+  "sha256": "b7bb06e3d9123a96d47f55c4db5558a1aec8869728a415164235b7c914c57831",
+  "byteOffset": 3608620,
+  "byteLength": 4522,
+  "exportName": "SL"
+}

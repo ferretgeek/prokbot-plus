@@ -1,18 +1,18 @@
 {
-  "version": "1.7.0",
+  "version": "1.9.0",
   "architecture": "x64",
   "archive": {
-    "url": "https://downloads.cursor.com/grokbot/stable/win32-x64/1.7.0/Grok_Bot_1.7.0_Setup.exe",
-    "bytes": 129380208,
-    "sha256": "731ccbc68698c620ac89db8513d7b1a385a8fe3521978b03092050241e79f314"
+    "url": "https://downloads.cursor.com/grokbot/stable/win32-x64/1.9.0/Grok_Bot_1.9.0_Setup.exe",
+    "bytes": 129865328,
+    "sha256": "7d0d7fc94135c980cd5512617e997667c2e0058ed8025c7a6965febdc5e06b5a"
   },
   "payload": {
     "name": "app-64.7z",
-    "bytes": 128455155,
-    "sha256": "e63b1d6e1af4f004f87b613f90fb2182cb581160c4cd663661bc42068a88ee19"
+    "bytes": 128940273,
+    "sha256": "fcb0b66bd6ceb6aedc6b657f71eaf5ed92e702ff6a5491e74b5a028674137f80"
   },
-  "exeSha256": "bd21f1608b89c8c2e1e9e756f20a93debf0aaea512d9da18cb7a5c4991b5fdf0",
-  "asarSha256": "9111147c28d47a1bb83672fc2dca22224d9d144f3ee763648aa57a5d240a9f5f",
-  "asarHeaderSha256": "da1bc449a89c94951562bb585a512a2f9aedfaf7ea221f8a0d4eff0874cd60ed",
-  "preloadSha256": "05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf"
+  "exeSha256": "4162186caf4a57217fc454471228ed19ad2a9281fbcb5073572fef781007b51a",
+  "asarSha256": "89206ee2f1a22cb42f91b953990c448cdd91b288889c181f3665561923cab005",
+  "asarHeaderSha256": "d69188feb07e0eeb8fc7fee4b69e0dc7de2d3197971faed383b281bbe9243e16",
+  "preloadSha256": "a34f14d801033d86fd720e3fab6c964cc77e2185a93e53d30a81440e6c09bce8"
 }

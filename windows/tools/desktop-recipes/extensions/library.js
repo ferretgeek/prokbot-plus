@@ -1,8 +1,8 @@
 
-// Appended to the original 1.7.0 Bot library module; O and V are its React and JSX
+// Appended to the original 1.9.0 Bot library module; j and V are its React and JSX
 // runtime. The original adds files by dropping them; this button feeds the same intake.
 function GrokLibraryUpload({ upload, disabled }) {
-  const input = O.useRef(null);
+  const input = j.useRef(null);
   return (0, V.jsxs)('div', { style: { display: 'flex', justifyContent: 'flex-end' }, children: [
     (0, V.jsx)('input', { ref: input, type: 'file', multiple: true, hidden: true, onChange: event => {
       const files = Array.from(event.currentTarget.files ?? []);
