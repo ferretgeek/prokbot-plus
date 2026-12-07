@@ -896,4 +896,11 @@ export default {
   "web-bundle.json 缺少文件清单": "web-bundle.json has no file list",
   "网页版界面包的文件与清单不一致": "The files of the web client bundle do not match its list",
   "启用状态无效": "Invalid enabled state",
+  "自动探测": "Auto-probe",
+  "常见服务地址": "Common service URLs",
+  "探测完成：无需认证，确认信息后保存即可。": "Probe complete: no authentication required. Review and save.",
+  "探测完成：需要 Bearer Token，保存后在授权时填写。": "Probe complete: Bearer Token required. Save first, then enter it when authorizing.",
+  "探测完成：已填入 OAuth 信息，支持动态注册（Client ID 可留空）。": "Probe complete: OAuth details filled. Dynamic registration is supported (Client ID can be left blank).",
+  "探测完成：已填入 OAuth 信息，此服务不支持动态注册，请手动填写 Client ID。": "Probe complete: OAuth details filled. Dynamic registration is not supported; enter a Client ID manually.",
+  "支持动态注册的服务可留空；不支持时请手动填写": "Leave blank if the service supports dynamic registration; otherwise enter manually",
 };
