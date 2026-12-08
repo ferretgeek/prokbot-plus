@@ -4,6 +4,10 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
+## 未发布 / Unreleased
+
+- **缓冲工具参数流不再误触首字超时 / Buffered tool-call argument streaming no longer trips the first-token timeout**：三种模型接口为防止断流重放而把工具调用缓存到流结束再交付；若本轮首个输出是较长的工具调用且没有前置正文或推理摘要，`fullStream` 在完成前无事件，可能触发 150 秒首字停滞超时。现在已识别工具调用的非空白参数增量会经流结果上的私有回调重新计时（最多每秒一次），不提前发布工具、不改变 `streamOutputProduced` 或主/备切换判断；心跳、空元数据、纯空白增量、未识别或重复起始帧、沉默与流中停滞仍照常超时。All three model adapters buffer tool calls until the terminal marker to prevent partial execution or duplicate side effects; when a turn's first output is a long tool call without earlier text or reasoning summaries, `fullStream` stays quiet until completion and could trip the 150-second first-token stall timeout. Non-whitespace argument deltas for identified tool calls now re-arm the turn deadline via a private callback on the stream result (at most once per second) without releasing tools early or changing `streamOutputProduced` or fallback eligibility; heartbeats, empty metadata, whitespace-only deltas, unidentified or duplicate start frames, silence and mid-stream stalls still time out as before.
+
 ## ProkBot Plus 1.27.1 (2026-12-08)
 
 修复 Bot 回复后被多催一次、后台任务派出后被反复催促，以及主模型只输出了思考就断线时不切换备用模型的问题。只有 Host 需要更新，要重新构建镜像；各客户端与 1.27.0 相同。改动通过了单元测试，并对照固定的官方 Host 库核对过所依赖的代码；还没有在运行中的 Host 上用真实模型试过。Fixes an extra nudge after the Bot has replied, repeated nudges after it hands work to a background subagent, and the fallback model being skipped when the main model drops after only thinking. Only the Host needs updating, and its image has to be rebuilt; every client is the same as 1.27.0. The changes passed unit tests and were checked against the code they rely on in the pinned official Host library; they have not yet been tried with a real model on a running Host.

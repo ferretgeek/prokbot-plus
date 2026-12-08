@@ -27,6 +27,7 @@ import {
   wrapResolveNamedActivityHold,
   wrapRunLifecycle,
   wrapTurnRuntime,
+  withBufferedToolStreamProgress,
   withSummaryStreamProgress,
 } from '../runtime/turn-continuity.mjs';
 import { createHarnessModelErrorMapper } from '../runtime/model-errors.mjs';
@@ -992,10 +993,10 @@ for (const format of API_FORMATS) {
     const callId = `alive-${format}`;
     let finishedWriting = false;
     const { baseUrl } = await startSseServer(t, async res => {
-      await writeChunkedToolStream(res, format, { id: callId, chunks, initialDelayMs: 110, chunkGapMs: 30, finish: true });
+      await writeChunkedToolStream(res, format, { id: callId, chunks, initialDelayMs: 90, chunkGapMs: 45, finish: true });
       finishedWriting = true;
     });
-    const watchdog = createDeadlineWatchdog(180);
+    const watchdog = createDeadlineWatchdog(220);
     t.after(() => watchdog.stop());
     const session = withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: format, baseUrl }));
     const agent = wireAgentTurnSession(session, watchdog);
@@ -1078,7 +1079,7 @@ for (const format of API_FORMATS) {
     }
   });
 
-  test(`${format}: stalling after initial tool progress still times out, and mid-stream EOF still falls back once without duplicate tools`, async t => {
+  test(`${format}: stalling after initial tool progress still times out, mid-stream socket reset falls back once, and premature EOF rejects without leaking tools`, async t => {
     // 1. Mid-stream stall after real progress still hits FirstTokenStallError and leaks nothing.
     const { baseUrl: stallUrl } = await startSseServer(t, async res => {
       await writeChunkedToolStream(res, format, {
@@ -1158,6 +1159,31 @@ for (const format of API_FORMATS) {
     assert.equal(fallbackHits, 1);
     assert.deepEqual(calls.map(part => [part.toolCallId, part.args]), [[fallbackId, fallbackArgs]]);
     assert.equal((await result.response).modelId, 'fixture');
+
+    // 3. Clean premature EOF mid-tool-arguments rejects cleanly without leaking partial tools.
+    const { baseUrl: eofUrl } = await startSseServer(t, async res => {
+      await writeChunkedToolStream(res, format, {
+        id: `eof-${format}`,
+        chunks: ['{"type":"text","content":"truncated'],
+        finish: false,
+      });
+    });
+    const eofWatchdog = fakeWatchdog();
+    const eofAgent = wireAgentTurnSession(
+      withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: format, baseUrl: eofUrl })),
+      eofWatchdog,
+    );
+    const eofLeaked = [];
+    await assert.rejects(
+      async () => {
+        for await (const part of eofAgent.getExecutor(toolCallHistory).stream(library_context(), 'premature-eof', sendToUserTools).fullStream) {
+          eofLeaked.push(part.type);
+        }
+      },
+      /before a completion marker/,
+    );
+    assert.equal(eofWatchdog.resets, 1);
+    assert.deepEqual(eofLeaked, []);
   });
 }
 
@@ -1200,6 +1226,322 @@ test('buffered tool progress respects streamOutputProduced, cancellation, untrac
   for (const call of calls) (await awaitToolCallTurn(call.toolCallId))();
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args, args);
+});
+
+test('withBufferedToolStreamProgress throttles resets, sustains multi-interval streaming, ignores duplicate snapshots, and preserves incomplete/length integrity', async t => {
+  const args = { type: 'text', content: 'Long streamed tool reply across multiple watchdog intervals.' };
+  const raw = JSON.stringify(args);
+  const tenChunks = Array.from({ length: 10 }, (_, idx) => {
+    const start = Math.floor((idx * raw.length) / 10);
+    const end = Math.floor(((idx + 1) * raw.length) / 10);
+    return raw.slice(start, end);
+  });
+
+  // 1. Multi-interval sustained tool-call streaming survives past 2.5x firstTokenDeadlineMs.
+  const multiId = 'multi-interval-call';
+  const { baseUrl: multiUrl } = await startSseServer(t, async res => {
+    await writeChunkedToolStream(res, 'openai-responses', {
+      id: multiId,
+      chunks: tenChunks,
+      initialDelayMs: 60,
+      chunkGapMs: 28,
+      finish: true,
+    });
+  });
+  const multiWatchdog = createDeadlineWatchdog(120);
+  t.after(() => multiWatchdog.stop());
+  const multiSession = withBufferedToolStreamProgress(
+    withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl: multiUrl })),
+    multiWatchdog,
+    { intervalMs: 25 },
+  );
+  let multiParts;
+  try {
+    multiParts = await Array.fromAsync(
+      multiSession.getExecutor(toolCallHistory).stream({ canceled: false, signal: multiWatchdog.signal }, 'multi', sendToUserTools).fullStream,
+    );
+  } finally {
+    (await awaitToolCallTurn(multiId))();
+  }
+  assert.deepEqual(multiParts.filter(p => p.type === 'tool-call').map(p => p.args), [args]);
+  assert.ok(multiWatchdog.resets >= 3, `expected >=3 resets across intervals, got ${multiWatchdog.resets}`);
+  assert.equal(multiWatchdog.getStreamOutputProduced(), false);
+
+  // 2. Deterministic throttling + unthrottled verification that duplicate output_item.done snapshot adds 0 resets.
+  let clock = 0;
+  const throttleId = 'throttle-call';
+  const unthrottledId = 'unthrottled-call';
+  let snapshotHits = 0;
+  const { baseUrl: throttleUrl } = await startSseServer(t, async res => {
+    snapshotHits += 1;
+    await writeChunkedToolStream(res, 'openai-responses', {
+      id: snapshotHits === 1 ? throttleId : unthrottledId,
+      chunks: ['{"type":', '"text",', '"content":', '"a', 'b"}'],
+      finish: true,
+    });
+  });
+  const throttledWatchdog = fakeWatchdog();
+  const throttled = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl: throttleUrl }),
+    throttledWatchdog,
+    { now: () => (clock += 400), intervalMs: 1000 },
+  );
+  try {
+    await Array.fromAsync(throttled.getExecutor(toolCallHistory).stream(library_context(), 'throttled', sendToUserTools).fullStream);
+  } finally {
+    (await awaitToolCallTurn(throttleId))();
+  }
+  // 5 non-whitespace deltas at clock=400,800,1200,1600,2000 -> resets at 400 and 1600 only.
+  assert.equal(throttledWatchdog.resets, 2);
+
+  const unthrottledWatchdog = fakeWatchdog();
+  const unthrottled = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl: throttleUrl }),
+    unthrottledWatchdog,
+    { intervalMs: 0 },
+  );
+  try {
+    await Array.fromAsync(unthrottled.getExecutor(toolCallHistory).stream(library_context(), 'unthrottled', sendToUserTools).fullStream);
+  } finally {
+    (await awaitToolCallTurn(unthrottledId))();
+  }
+  // With intervalMs=0, exactly 5 deltas fire resets and identical output_item.done adds 0.
+  assert.equal(unthrottledWatchdog.resets, 5);
+
+  // 3. Responses incomplete (max_output_tokens) after buffered progress still rejects with code 'length' and leaks 0 tools.
+  const { baseUrl: incompleteUrl } = await startSseServer(t, async res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sseFrame({ type: 'response.created', response: { id: 'inc', model: 'fixture', status: 'in_progress' } }));
+    res.write(sseFrame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_inc', call_id: 'inc-call', name: 'SendToUser', arguments: '' } }));
+    res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_inc', delta: '{"type":"text","content":"cut' }));
+    res.write(sseFrame({ type: 'response.incomplete', response: { id: 'inc', model: 'fixture', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }));
+    res.end();
+  });
+  const incWatchdog = fakeWatchdog();
+  const incSession = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl: incompleteUrl }),
+    incWatchdog,
+    { intervalMs: 0 },
+  );
+  const incLeaked = [];
+  await assert.rejects(
+    async () => {
+      for await (const part of incSession.getExecutor(toolCallHistory).stream(library_context(), 'inc', sendToUserTools).fullStream) {
+        incLeaked.push(part.type);
+      }
+    },
+    error => error?.code === 'length',
+  );
+  assert.equal(incWatchdog.resets, 1);
+  assert.deepEqual(incLeaked, []);
+
+  // 4. Unusable session or watchdog passes through untouched.
+  const dummy = { getModelId: () => 'm', getExecutor: () => ({ stream: () => ({}) }) };
+  assert.equal(withBufferedToolStreamProgress(dummy, undefined), dummy);
+  assert.equal(withBufferedToolStreamProgress(dummy, { resetDeadline() {} }), dummy);
+  assert.equal(withBufferedToolStreamProgress(undefined, throttledWatchdog), undefined);
+  const noExec = { getModelId: () => 'm' };
+  assert.equal(withBufferedToolStreamProgress(noExec, throttledWatchdog), noExec);
+});
+
+test('buffered tool progress rejects unidentified/duplicate/malformed frames and survives executor reuse and fullStream wrapping', async t => {
+  // 1. Anthropic: content_block_start (even with non-empty input) never resets; duplicate index rejects; unidentified delta never resets.
+  const { baseUrl: anthDupUrl } = await startSseServer(t, async res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sseFrame({ type: 'message_start', message: { id: 'm1', model: 'fixture', usage: { input_tokens: 10 } } }));
+    res.write(sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'a1', name: 'SendToUser', input: { '': '' } } }));
+    res.write(sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'a1', name: 'SendToUser', input: { a: '  ' } } }));
+    res.end();
+  });
+  const anthDupWatchdog = fakeWatchdog();
+  const anthDupSession = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'anthropic', baseUrl: anthDupUrl }),
+    anthDupWatchdog,
+    { intervalMs: 0 },
+  );
+  await assert.rejects(
+    async () => Array.fromAsync(anthDupSession.getExecutor(toolCallHistory).stream(library_context(), 'anth-dup', sendToUserTools).fullStream),
+    /Duplicate model content block/,
+  );
+  assert.equal(anthDupWatchdog.resets, 0);
+
+  const { baseUrl: anthNoIdUrl } = await startSseServer(t, async res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sseFrame({ type: 'message_start', message: { id: 'm2', model: 'fixture', usage: { input_tokens: 10 } } }));
+    res.write(sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: '', name: 'SendToUser', input: { k: 'v' } } }));
+    res.write(sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"type":"text"}' } }));
+    res.write(sseFrame({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: {}, name: 42, input: {} } }));
+    res.write(sseFrame({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"type":"text"}' } }));
+    res.write(sseFrame({ type: 'content_block_stop', index: 0 }));
+    res.write(sseFrame({ type: 'content_block_stop', index: 1 }));
+    res.write(sseFrame({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } }));
+    res.write(sseFrame({ type: 'message_stop' }));
+    res.end();
+  });
+  const anthNoIdWatchdog = fakeWatchdog();
+  const anthNoIdSession = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'anthropic', baseUrl: anthNoIdUrl }),
+    anthNoIdWatchdog,
+    { intervalMs: 0 },
+  );
+  await assert.rejects(
+    async () => Array.fromAsync(anthNoIdSession.getExecutor(toolCallHistory).stream(library_context(), 'anth-noid', sendToUserTools).fullStream),
+    /Incomplete model tool call identity/,
+  );
+  assert.equal(anthNoIdWatchdog.resets, 0);
+
+  // 2. OpenAI Chat: unidentified tool_calls deltas (missing/non-string id or name, or overlong name) produce 0 resets.
+  const { baseUrl: chatNoIdUrl } = await startSseServer(t, async res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sseFrame({ id: 'c1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"x":1}' } }] }, finish_reason: null }] }));
+    res.write(sseFrame({ id: 'c1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'call_bad', function: { name: 'x'.repeat(129), arguments: '{"x":2}' } }] }, finish_reason: null }] }));
+    res.write(sseFrame({ id: 'c1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: {}, function: { name: 42, arguments: '{"x":3}' } }] }, finish_reason: null }] }));
+    res.write(sseFrame({ id: 'c1', model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }));
+    res.write(sseFrame('[DONE]'));
+    res.end();
+  });
+  const chatNoIdWatchdog = fakeWatchdog();
+  const chatNoIdSession = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'openai', baseUrl: chatNoIdUrl }),
+    chatNoIdWatchdog,
+    { intervalMs: 0 },
+  );
+  await assert.rejects(
+    async () => Array.fromAsync(chatNoIdSession.getExecutor(toolCallHistory).stream(library_context(), 'chat-noid', sendToUserTools).fullStream),
+    /invalid function name/,
+  );
+  assert.equal(chatNoIdWatchdog.resets, 0);
+
+  // 3. OpenAI Responses: orphan delta before .added, .added repeating prior prefix, and missing/non-string identity produce 0 resets.
+  const { baseUrl: respEdgeUrl } = await startSseServer(t, async res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sseFrame({ type: 'response.created', response: { id: 'r1', model: 'fixture', status: 'in_progress' } }));
+    // Orphan delta with no prior output_item.added -> 0 resets; then .added repeating same prefix -> 0 resets.
+    res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_0', delta: '{"a":1}' }));
+    res.write(sseFrame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_0', call_id: 'resp-edge-call', name: 'SendToUser', arguments: '{"a":1}' } }));
+    // Unidentified output_item.added (missing call_id, and non-string call_id) + deltas -> 0 resets.
+    res.write(sseFrame({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', name: 'SendToUser', arguments: '' } }));
+    res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'fc_1', delta: '{"b":2}' }));
+    res.write(sseFrame({ type: 'response.output_item.added', output_index: 2, item: { type: 'function_call', id: 'fc_2', call_id: {}, name: 'SendToUser', arguments: '' } }));
+    res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 2, item_id: 'fc_2', delta: '{"c":3}' }));
+    res.write(sseFrame({ type: 'response.completed', response: { id: 'r1', model: 'fixture', status: 'completed', usage: { input_tokens: 5, output_tokens: 5 } } }));
+    res.end();
+  });
+  const respEdgeWatchdog = fakeWatchdog();
+  const respEdgeSession = withBufferedToolStreamProgress(
+    createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl: respEdgeUrl }),
+    respEdgeWatchdog,
+    { intervalMs: 0 },
+  );
+  await assert.rejects(
+    async () => Array.fromAsync(respEdgeSession.getExecutor(toolCallHistory).stream(library_context(), 'resp-edge', sendToUserTools).fullStream),
+    /invalid function name/,
+  );
+  assert.equal(respEdgeWatchdog.resets, 0);
+
+  // 3b. Across all three formats, a non-string tool argument delta after valid JSON arguments rejects and never delivers a tool call.
+  for (const format of API_FORMATS) {
+    const { baseUrl: malformedUrl } = await startSseServer(t, async res => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (format === 'openai') {
+        res.write(sseFrame({ id: 'm1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `mal-${format}`, function: { name: 'SendToUser', arguments: '{"type":"text","content":"ok"}' } }] }, finish_reason: null }] }));
+        res.write(sseFrame({ id: 'm1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: { bad: true } } }] }, finish_reason: null }] }));
+        res.write(sseFrame({ id: 'm1', model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }));
+        res.write(sseFrame('[DONE]'));
+      } else if (format === 'openai-responses') {
+        res.write(sseFrame({ type: 'response.created', response: { id: 'm1', model: 'fixture', status: 'in_progress' } }));
+        res.write(sseFrame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_m', call_id: `mal-${format}`, name: 'SendToUser', arguments: '' } }));
+        res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_m', delta: '{"type":"text","content":"ok"}' }));
+        res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_m', delta: { bad: true } }));
+        res.write(sseFrame({ type: 'response.completed', response: { id: 'm1', model: 'fixture', status: 'completed', usage: { input_tokens: 5, output_tokens: 5 } } }));
+      } else {
+        res.write(sseFrame({ type: 'message_start', message: { id: 'm1', model: 'fixture', usage: { input_tokens: 10 } } }));
+        res.write(sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `mal-${format}`, name: 'SendToUser', input: {} } }));
+        res.write(sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"type":"text","content":"ok"}' } }));
+        res.write(sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: { bad: true } } }));
+        res.write(sseFrame({ type: 'content_block_stop', index: 0 }));
+        res.write(sseFrame({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } }));
+        res.write(sseFrame({ type: 'message_stop' }));
+      }
+      res.end();
+    });
+    const malWatchdog = fakeWatchdog();
+    const malSession = withBufferedToolStreamProgress(
+      createModelSession({ model: 'fixture', apiFormat: format, baseUrl: malformedUrl }),
+      malWatchdog,
+      { intervalMs: 0 },
+    );
+    const leaked = [];
+    await assert.rejects(
+      async () => {
+        for await (const part of malSession.getExecutor(toolCallHistory).stream(library_context(), `mal-${format}`, sendToUserTools).fullStream) {
+          leaked.push(part.type);
+        }
+      },
+      /Invalid model tool arguments/,
+    );
+    assert.deepEqual(leaked, [], `${format}: malformed non-string argument delta must never deliver a tool call`);
+  }
+
+  // 4. Shared/reused executor never cross-wires watchdogs across turns, and wrapping fullStream preserves the hook.
+  const args = { type: 'text', content: 'Isolated across reused executor and wrapped stream.' };
+  const raw = JSON.stringify(args);
+  let reuseHits = 0;
+  const { baseUrl: reuseUrl } = await startSseServer(t, async res => {
+    reuseHits += 1;
+    await writeChunkedToolStream(res, 'openai-responses', {
+      id: `reuse-call-${reuseHits}`,
+      chunks: [raw.slice(0, 15), raw.slice(15)],
+      finish: true,
+    });
+  });
+  const baseSession = createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl: reuseUrl });
+  const sharedExecutor = baseSession.getExecutor(toolCallHistory);
+  const fullStreamWrappingSession = {
+    getExecutor() {
+      return {
+        stream(...streamArgs) {
+          const result = sharedExecutor.stream(...streamArgs);
+          const original = result.fullStream;
+          return {
+            ...result,
+            fullStream: (async function* () { yield* original; })(),
+          };
+        },
+      };
+    },
+  };
+  const reusedExecutorSession = { getExecutor: () => sharedExecutor };
+
+  const w1 = fakeWatchdog();
+  const w2 = fakeWatchdog();
+  const s1 = withBufferedToolStreamProgress(reusedExecutorSession, w1, { intervalMs: 0 });
+  const s2 = withBufferedToolStreamProgress(reusedExecutorSession, w2, { intervalMs: 0 });
+  const e1 = s1.getExecutor(toolCallHistory);
+  const e2 = s2.getExecutor(toolCallHistory);
+  try {
+    await Array.fromAsync(e1.stream(library_context(), 'reuse-1', sendToUserTools).fullStream);
+  } finally {
+    (await awaitToolCallTurn('reuse-call-1'))();
+  }
+  assert.equal(w1.resets, 2);
+  assert.equal(w2.resets, 0);
+  try {
+    await Array.fromAsync(e2.stream(library_context(), 'reuse-2', sendToUserTools).fullStream);
+  } finally {
+    (await awaitToolCallTurn('reuse-call-2'))();
+  }
+  assert.equal(w1.resets, 2);
+  assert.equal(w2.resets, 2);
+
+  const wWrapped = fakeWatchdog();
+  const wrappedSession = withBufferedToolStreamProgress(fullStreamWrappingSession, wWrapped, { intervalMs: 0 });
+  try {
+    await Array.fromAsync(wrappedSession.getExecutor(toolCallHistory).stream(library_context(), 'wrapped-stream', sendToUserTools).fullStream);
+  } finally {
+    (await awaitToolCallTurn('reuse-call-3'))();
+  }
+  assert.equal(wWrapped.resets, 2);
 });
 
 test('wrapCreateTurnSettle and wrapTurnRuntime bound closing nudges, rewrite prompt, and stamp sand.closing_send_nudge', async () => {

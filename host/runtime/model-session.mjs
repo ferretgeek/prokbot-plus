@@ -1,7 +1,7 @@
 // Model session for the original Harness: one streamed turn per call, in the configured
 // API format. Formats share request selection, cancellation, usage and completion.
 import { randomUUID } from 'node:crypto';
-import { ModelRequestError } from './model-common.mjs';
+import { ModelRequestError, REGISTER_BUFFERED_TOOL_PROGRESS } from './model-common.mjs';
 import { isInputTokenLimitError, parseContextLimitDetailsFromError } from './model-errors.mjs';
 import { clampSupportedEffort, summaryThresholdFor } from './model-policy.mjs';
 import { contextEntryKey, persistObservedCeiling, readContextCacheSync, resolveEffectiveContext, resolveEffectiveEfforts } from './model-context-cache.mjs';
@@ -293,6 +293,11 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
       };
       const messages = this.getMessages();
       const trackModel = this.trackModel;
+      let toolProgressListener;
+      const reportToolProgress = () => {
+        if (!toolProgressListener || controller.signal.aborted) return;
+        try { toolProgressListener(); } catch { /* Observers do not control model execution. */ }
+      };
       async function* produce() {
         let notified = false;
         let recordedUsage, reportedModel = model, reportedId, selectedEffort, reportedCandidate;
@@ -387,7 +392,8 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
                 state: adaptations.get(adaptationKey), notifyRequest,
                 providerId: candidate.providerId,
                 onModel: value => { reportedModel = value; }, onId: value => { reportedId = value; },
-                onUsage: value => { recordedUsage = value; } });
+                onUsage: value => { recordedUsage = value; },
+                onToolProgress: () => { if (!attemptSignal.aborted) reportToolProgress(); } });
               activeIterator = iterator;
               while (true) {
                 const next = await iterator.next();
@@ -514,7 +520,13 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
         },
         throw: error => { cancel(error); return iterator.throw(error); },
       };
-      return { fullStream, ...Object.fromEntries(Object.entries(slots).map(([key, slot]) => [key, slot.promise])) };
+      return {
+        fullStream,
+        [REGISTER_BUFFERED_TOOL_PROGRESS](listener) {
+          toolProgressListener = typeof listener === 'function' ? listener : undefined;
+        },
+        ...Object.fromEntries(Object.entries(slots).map(([key, slot]) => [key, slot.promise])),
+      };
     }
   }
   return {

@@ -2,6 +2,16 @@
 // provenance and optional-parameter fallback.
 import { recordToolCallOrder } from './reliability/tool-order.mjs';
 
+// Private registration hook on a model stream result so turn watchdogs can observe
+// buffered tool-call argument progress without changing fullStream output or
+// retry/fallback visibility.
+export const REGISTER_BUFFERED_TOOL_PROGRESS = Symbol.for('prokbot.registerBufferedToolProgress');
+
+/** True only for non-whitespace buffered tool-call argument text (never heartbeats or empty frames). */
+export function hasBufferedToolProgress(text) {
+  return typeof text === 'string' && /\S/.test(text);
+}
+
 export class ModelRequestError extends Error {
   constructor(message, { status, code, retryAfterMs, cause, param } = {}) {
     super(message, { cause });

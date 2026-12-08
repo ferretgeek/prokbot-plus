@@ -1,7 +1,7 @@
 // OpenAI Chat Completions format (OpenAI and compatible services such as DeepSeek).
-import { explicitEffort, fileKind, fileText, mediaUrl, messageParts, ModelRequestError, parseEvent, parseToolArguments,
-  postWithFallback, providerError, readSse, reasoningOrigin, reasoningProviderOptions, rejectedOption, streamToolCalls, textValue, toolSchema,
-  unsupportedFileNote, validFunctionName } from './model-common.mjs';
+import { explicitEffort, fileKind, fileText, hasBufferedToolProgress, mediaUrl, messageParts, ModelRequestError, parseEvent,
+  parseToolArguments, postWithFallback, providerError, readSse, reasoningOrigin, reasoningProviderOptions, rejectedOption, streamToolCalls,
+  textValue, toolSchema, unsupportedFileNote, validFunctionName } from './model-common.mjs';
 
 export const FORMAT = 'openai';
 
@@ -103,7 +103,7 @@ const OPTIONAL = ['stream_options', 'reasoning_effort', 'thinking', 'max_tokens'
 /** One streamed Chat Completions turn; yields Harness stream parts, returns the assembled message. */
 export async function* chatTurn(context) {
   const { fetchImpl, endpoint, apiKey, headers, model, messages, tools, effort, maxTokens, requestOptions, signal, waitForIO, state, providerId,
-    notifyRequest, onModel, onId, onUsage } = context;
+    notifyRequest, onModel, onId, onUsage, onToolProgress } = context;
   const functions = convertChatTools(tools);
   const { http } = await postWithFallback({ fetchImpl, url: endpoint, apiKey, signal, waitForIO, state, optional: OPTIONAL,
     fallbacks: [{ name: 'retry without replayed reasoning', applies: (error, body) => error.status === 400 &&
@@ -149,9 +149,17 @@ export async function* chatTurn(context) {
     for (const part of delta.tool_calls ?? []) {
       const index = part.index ?? 0;
       const call = toolCalls.get(index) ?? { id: '', name: '', arguments: '' };
-      if (part.id) call.id += part.id;
-      if (part.function?.name) call.name += part.function.name;
-      if (part.function?.arguments) call.arguments += part.function.arguments;
+      if (typeof part.id === 'string' && part.id) call.id += part.id;
+      if (typeof part.function?.name === 'string' && part.function.name) call.name += part.function.name;
+      if (part.function?.arguments !== undefined && part.function?.arguments !== null) {
+        if (typeof part.function.arguments !== 'string') throw new ModelRequestError('Invalid model tool arguments');
+        if (part.function.arguments) {
+          call.arguments += part.function.arguments;
+          if (call.id && validFunctionName(call.name) && hasBufferedToolProgress(part.function.arguments)) {
+            onToolProgress?.();
+          }
+        }
+      }
       toolCalls.set(index, call);
     }
   }
