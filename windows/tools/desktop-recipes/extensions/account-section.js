@@ -1,10 +1,11 @@
 
-// Appended to the original 1.9.0 account section module (Settings > General). $, pe, A and v
-// are its JSX runtime, React, button and dialog parts; GrokToggle is imported by the recipe.
+// Appended to the original 1.10.0 account section module (Settings > General). $ and Q are its
+// JSX runtime and React (the same in every build); the recipe imports GrokToggle, GrokButton and
+// GrokDialog by their exported names.
 // The dialogs reuse the original modal parts.
 function GrokAccountHost() {
-  const [host, setHost] = pe.useState('Grok Bot Host');
-  pe.useEffect(() => {
+  const [host, setHost] = Q.useState('Grok Bot Host');
+  Q.useEffect(() => {
     const apply = status => setHost(status.profile?.hostName || 'Grok Bot Host');
     void window.localBot.connectionStatus().then(apply).catch(() => {});
     return window.localBot.onConnectionChanged(apply);
@@ -50,9 +51,9 @@ const grokBlockComposedEnter = composing => event => {
   if (event.key === 'Enter' && (event.nativeEvent.isComposing || composing.current || event.keyCode === 229)) event.preventDefault();
 };
 function GrokAccountName({ className, name, onCommit }) {
-  const [open, setOpen] = pe.useState(false), [value, setValue] = pe.useState(name);
-  const [busy, setBusy] = pe.useState(false), [error, setError] = pe.useState('');
-  const input = pe.useRef(null), composing = pe.useRef(false), submitting = pe.useRef(false);
+  const [open, setOpen] = Q.useState(false), [value, setValue] = Q.useState(name);
+  const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState('');
+  const input = Q.useRef(null), composing = Q.useRef(false), submitting = Q.useRef(false);
   const edit = () => { setValue(name); setError(''); setOpen(true); };
   const save = async event => {
     event.preventDefault();
@@ -68,11 +69,11 @@ function GrokAccountName({ className, name, onCommit }) {
       'aria-label': grokText('修改账户名称', 'Edit account name'), children: [$.jsx('span', { children: name }),
         $.jsx('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, 'aria-hidden': true,
           children: $.jsx('path', { d: 'm16 3 5 5L8 21H3v-5L16 3Zm-2 2 5 5' }) })] }),
-    open ? $.jsxs(v.Root, { open: true, onOpenChange: setOpen, size: 'sm',
+    open ? $.jsxs(GrokDialog.Root, { open: true, onOpenChange: setOpen, size: 'sm',
       className: 'grok-host-dialog', 'aria-label': grokText('修改账户名称', 'Edit account name'), initialFocus: input, children: [
-      $.jsx(v.CloseButton, {}),
+      $.jsx(GrokDialog.CloseButton, {}),
       $.jsxs('form', { className: 'grok-host-content', onSubmit: save, children: [
-        $.jsx('header', { children: $.jsx(v.Title, { children: grokText('修改账户名称', 'Edit account name') }) }),
+        $.jsx('header', { children: $.jsx(GrokDialog.Title, { children: grokText('修改账户名称', 'Edit account name') }) }),
         $.jsx('div', { className: 'grok-host-fields', children:
           $.jsxs('label', { children: [grokText('账户名称', 'Account name'), $.jsx('input', { ref: input, className: grokInputClass,
             value, maxLength: 80, required: true, disabled: busy, 'aria-label': grokText('账户名称', 'Account name'),
@@ -81,29 +82,29 @@ function GrokAccountName({ className, name, onCommit }) {
             onKeyDown: grokBlockComposedEnter(composing) })] }) }),
         error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
         $.jsxs('div', { className: 'grok-host-actions', children: [
-          $.jsx(v.Action, { type: 'button', variant: 'secondary', onClick: () => setOpen(false), disabled: busy, children: grokText('取消', 'Cancel') }),
-          $.jsx(v.Action, { type: 'submit', variant: 'primary', disabled: busy || !value.trim(), pending: busy, children: grokText('保存', 'Save') })] })] })] }) : null,
+          $.jsx(GrokDialog.Action, { type: 'button', variant: 'secondary', onClick: () => setOpen(false), disabled: busy, children: grokText('取消', 'Cancel') }),
+          $.jsx(GrokDialog.Action, { type: 'submit', variant: 'primary', disabled: busy || !value.trim(), pending: busy, children: grokText('保存', 'Save') })] })] })] }) : null,
   ] });
 }
 function GrokHostConnection() {
-  const [open, setOpen] = pe.useState(false), [server, setServer] = pe.useState(''), [key, setKey] = pe.useState('');
-  const [editing, setEditing] = pe.useState(false), [tailcat, setTailcat] = pe.useState(false);
-  const [busy, setBusy] = pe.useState(false), [error, setError] = pe.useState(''), [status, setStatus] = pe.useState(null);
-  const input = pe.useRef(null), submitting = pe.useRef(false), composing = pe.useRef(false), editingRef = pe.useRef(false);
+  const [open, setOpen] = Q.useState(false), [server, setServer] = Q.useState(''), [key, setKey] = Q.useState('');
+  const [editing, setEditing] = Q.useState(false), [tailcat, setTailcat] = Q.useState(false);
+  const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
+  const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
   const applyStatus = value => { setStatus(value); if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); } };
   const refresh = () => window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
   const request = () => { window.__grokLocalConnectionRequested = false; setError(''); setKey(''); setEditing(false); setOpen(true); void refresh(); };
-  pe.useEffect(() => {
+  Q.useEffect(() => {
     void refresh();
     return window.localBot.onConnectionChanged(applyStatus);
   }, []);
-  pe.useEffect(() => {
+  Q.useEffect(() => {
     if (!open) return;
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
   }, [open]);
-  pe.useEffect(() => {
+  Q.useEffect(() => {
     // Opening the settings and the nested dialog in one commit hides the dialog from accessibility.
     const pending = window.__grokLocalConnectionRequested ? setTimeout(request, 0) : null;
     window.addEventListener('grokbot-local:connect-request', request);
@@ -124,7 +125,7 @@ function GrokHostConnection() {
     catch (failure) { setError(failure.message); }
     finally { submitting.current = false; setBusy(false); }
   };
-  pe.useEffect(() => { if (open && status && !status.paired) input.current?.focus(); }, [open, status?.paired]);
+  Q.useEffect(() => { if (open && status && !status.paired) input.current?.focus(); }, [open, status?.paired]);
   const retainFocus = event => {
     if (event.key !== 'Tab') return;
     const fields = [...event.currentTarget.querySelectorAll('button:not([disabled]), input:not([disabled])')].filter(element => element.tabIndex >= 0 && element.getClientRects().length);
@@ -143,13 +144,13 @@ function GrokHostConnection() {
   const title = paired ? grokText('连接设置', 'Connection settings') : grokText('连接你的 Grok Bot', 'Connect your Grok Bot');
   const stateLabel = status?.state === 'online' ? grokText('已连接', 'Connected') : status?.state === 'connecting' ? grokText('正在连接', 'Connecting') : grokText('正在重新连接', 'Reconnecting');
   return $.jsxs($.Fragment, { children: [
-    $.jsx(A, { onClick: request, size: 'md', variant: 'secondary', children: grokText('连接设置', 'Connection settings') }),
-    open ? $.jsxs(v.Root, { 'aria-label': title, open: true, onOpenChange: setOpen, size: 'sm',
+    $.jsx(GrokButton, { onClick: request, size: 'md', variant: 'secondary', children: grokText('连接设置', 'Connection settings') }),
+    open ? $.jsxs(GrokDialog.Root, { 'aria-label': title, open: true, onOpenChange: setOpen, size: 'sm',
       className: 'grok-host-dialog', initialFocus: input, onKeyDown: retainFocus, children: [
-      $.jsx('style', { children: grokConnectionStyles }), $.jsx(v.CloseButton, {}),
+      $.jsx('style', { children: grokConnectionStyles }), $.jsx(GrokDialog.CloseButton, {}),
       !status ? $.jsx('div', { className: 'grok-host-content', role: 'status', children: error || grokText('正在读取连接…', 'Loading connection…') }) : paired && !editing ?
       $.jsxs('section', { className: 'grok-host-content', children: [
-        $.jsx('header', { children: $.jsx(v.Title, { children: title }) }),
+        $.jsx('header', { children: $.jsx(GrokDialog.Title, { children: title }) }),
         $.jsxs('div', { className: 'grok-host-identity', children: [
           person?.avatarDataUrl ? $.jsx('img', { className: 'grok-host-avatar', src: person.avatarDataUrl, alt: '' }) :
             $.jsx('span', { className: 'grok-host-avatar grok-host-avatar-fallback', 'aria-hidden': true, children: Array.from(person?.displayName || 'G')[0] }),
@@ -163,21 +164,21 @@ function GrokHostConnection() {
             $.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + grokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + grokText('直连', 'Direct') : '') : grokText('直接连接', 'Direct') })] })] }),
         error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
         $.jsxs('div', { className: 'grok-host-actions grok-host-paired-actions', children: [
-          $.jsx(v.Action, { type: 'button', onClick: disconnect, disabled: busy, pending: busy, variant: 'secondary', children: busy ? grokText('正在退出…', 'Disconnecting…') : grokText('退出连接', 'Disconnect') }),
-          $.jsx(v.Action, { type: 'button', onClick: () => setEditing(true), variant: 'secondary', children: grokText('编辑连接', 'Edit connection') }),
-          $.jsx(v.Action, { type: 'button', onClick: () => setOpen(false), variant: 'primary', children: grokText('完成', 'Done') })] })] }) :
+          $.jsx(GrokDialog.Action, { type: 'button', onClick: disconnect, disabled: busy, pending: busy, variant: 'secondary', children: busy ? grokText('正在退出…', 'Disconnecting…') : grokText('退出连接', 'Disconnect') }),
+          $.jsx(GrokDialog.Action, { type: 'button', onClick: () => setEditing(true), variant: 'secondary', children: grokText('编辑连接', 'Edit connection') }),
+          $.jsx(GrokDialog.Action, { type: 'button', onClick: () => setOpen(false), variant: 'primary', children: grokText('完成', 'Done') })] })] }) :
       $.jsxs('form', { className: 'grok-host-content', onSubmit: connect, children: [
         $.jsxs('header', { children: [
           $.jsx('div', { className: 'grok-host-brand', children: $.jsx('img', { src: new URL('../../../local-client/icon.png', import.meta.url).href, alt: 'Grok Bot' }) }),
-          $.jsx(v.Title, { children: grokText('连接你的 Grok Bot', 'Connect your Grok Bot') })] }),
+          $.jsx(GrokDialog.Title, { children: grokText('连接你的 Grok Bot', 'Connect your Grok Bot') })] }),
         $.jsxs('div', { className: 'grok-host-fields', children: [
           $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: 'Tailcat' }), $.jsx(GrokToggle, { isChecked: tailcat, isDisabled: busy, label: 'Tailcat', onToggle: () => setTailcat(!tailcat), size: 'md' })] }),
           field(tailcat ? grokText('连接链接', 'Connection link') : grokText('Host 地址', 'Host address'), server, setServer, 'url', tailcat ? 'tailcat://connect/…' : 'https://bot.example.com', input),
           !editing && field(grokText('配对码', 'Pairing code'), key, value => setKey(value.toUpperCase()), 'text', grokText('输入新的配对码', 'Pairing code')),
           error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null] }),
         $.jsxs('div', { className: 'grok-host-actions', children: [
-          $.jsx(v.Action, { type: 'button', onClick: () => setOpen(false), variant: 'secondary', children: grokText('取消', 'Cancel') }),
-          $.jsx(v.Action, { type: 'submit', disabled: busy || !server.trim() || (!editing && !key.trim()), pending: busy,
+          $.jsx(GrokDialog.Action, { type: 'button', onClick: () => setOpen(false), variant: 'secondary', children: grokText('取消', 'Cancel') }),
+          $.jsx(GrokDialog.Action, { type: 'submit', disabled: busy || !server.trim() || (!editing && !key.trim()), pending: busy,
             variant: 'primary', children: busy ? grokText('正在连接…', 'Connecting…') : editing ? grokText('保存', 'Save') : grokText('连接', 'Connect') })] })] })] }) : null,
   ] });
 }

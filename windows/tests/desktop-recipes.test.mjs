@@ -6,7 +6,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { gunzipSync } from 'node:zlib';
 import { applyByteRecipe } from '../../mac/patchers/desktop/release-recipes.mjs';
 import { buildRecipe } from '../tools/desktop-recipes/build.mjs';
-import { SPEC } from '../tools/desktop-recipes/spec.mjs';
+import { PLATFORM_CHUNKS, SPEC, buildSpec } from '../tools/desktop-recipes/spec.mjs';
 
 const desktop = new URL('../patchers/desktop/', import.meta.url);
 const extensions = new URL('../tools/desktop-recipes/extensions/', import.meta.url);
@@ -62,21 +62,29 @@ test('every extension source is carried verbatim by a recipe', async () => {
     }
   }
   const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.9.0 update-view must render inside the imported settings section, not focus wrapper t');
+  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.10.0 update-view must render inside the imported settings section, not focus wrapper t');
   const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.9.0 computer-view must preserve official bot-computer anchorId');
-  const computerSpec = SPEC.find(entry => entry.path.includes('chunk-view-YauLVbJr.js'));
-  assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[p,_,v,(0,h.jsx)(GrokRemoteDesktop,{})]')),
-    '1.9.0 Settings > Computer must keep official section order (Your computer at top, Bot computer at bottom)');
-  const connectedAppsSpec = SPEC.find(entry => entry.path.includes('chunk-view-C8008QSK.js'));
-  assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
-    '1.9.0 Connected Apps must hide the unimplemented This Mac device-tool section');
-  assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var co=[`messages`,`mail`') && edit.text === 'var co=[]'),
-    '1.9.0 Connected Apps must omit unserved local device tools');
-  // 1.9.0 moves the account card into its own module; the connection dialog replaces the add-account button there.
-  const accountSpec = SPEC.find(entry => entry.path.includes('chunk-account-section-DhRKHWwd.js'));
-  assert.ok(accountSpec?.edits.some(edit => edit.text === '(le=(0,$.jsx)(GrokHostConnection,{}),'),
-    '1.9.0 account card must offer the Host connection instead of adding a cloud account');
+  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.10.0 computer-view must preserve official bot-computer anchorId');
+  for (const target of ['windows', 'mac-arm64']) {
+    const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
+    const computerSpec = spec.find(entry => entry.path.endsWith(chunks.computerView));
+    assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[p,_,v,(0,h.jsx)(GrokRemoteDesktop,{})]')),
+      `${target}: Settings > Computer must keep official section order (Your computer at top, Bot computer at bottom)`);
+    const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
+      `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var _o=[`messages`,`mail`') && edit.text === 'var _o=[]'),
+      `${target}: Connected Apps must omit unserved local device tools`);
+    // The account card offers the Host connection instead of adding a cloud account.
+    const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountSection));
+    assert.ok(accountSpec?.edits.some(edit => /^\((de|ue)=\(0,\$\.jsx\)\(GrokHostConnection,\{\}\),$/.test(edit.text ?? '')),
+      `${target}: account card must offer the Host connection instead of adding a cloud account`);
+    // Imports by exported name must come from the build's own shared module: the macOS arm64
+    // renderer of 1.10.0 exports other names (vv is its DEV marker, not the dialog).
+    const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
+    const expected = target === 'mac-arm64' ? ['hy as GrokButton', 'Jh as GrokToggle', 'Ev as GrokDialog', 'Hy as GrokType'] : ['sy as GrokButton', 'Bh as GrokToggle', 'vv as GrokDialog', 'Py as GrokType'];
+    for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
+  }
 });
 
 test('a replacement copies the original bytes it shares at either end', () => {

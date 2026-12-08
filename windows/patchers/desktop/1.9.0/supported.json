@@ -1,0 +1,18 @@
+{
+  "version": "1.9.0",
+  "architecture": "x64",
+  "archive": {
+    "url": "https://downloads.cursor.com/grokbot/stable/win32-x64/1.9.0/Grok_Bot_1.9.0_Setup.exe",
+    "bytes": 129865328,
+    "sha256": "7d0d7fc94135c980cd5512617e997667c2e0058ed8025c7a6965febdc5e06b5a"
+  },
+  "payload": {
+    "name": "app-64.7z",
+    "bytes": 128940273,
+    "sha256": "fcb0b66bd6ceb6aedc6b657f71eaf5ed92e702ff6a5491e74b5a028674137f80"
+  },
+  "exeSha256": "4162186caf4a57217fc454471228ed19ad2a9281fbcb5073572fef781007b51a",
+  "asarSha256": "89206ee2f1a22cb42f91b953990c448cdd91b288889c181f3665561923cab005",
+  "asarHeaderSha256": "d69188feb07e0eeb8fc7fee4b69e0dc7de2d3197971faed383b281bbe9243e16",
+  "preloadSha256": "a34f14d801033d86fd720e3fab6c964cc77e2185a93e53d30a81440e6c09bce8"
+}

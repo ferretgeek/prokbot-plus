@@ -1,6 +1,6 @@
 
-// Appended to the original 1.9.0 General settings module. Q, Z, k, J and Y are its JSX runtime,
-// React, toggle, section and row.
+// Appended to the original 1.10.0 General settings module. Q, Z, J and Y are its JSX runtime,
+// React, section and row (the same in every build); the recipe imports GrokToggle.
 function GrokRealtimeVoiceSettings() {
   const [enabled, setEnabled] = Z.useState(false), [busy, setBusy] = Z.useState(true), [error, setError] = Z.useState('');
   Z.useEffect(() => {
@@ -19,6 +19,6 @@ function GrokRealtimeVoiceSettings() {
   const label = grokText('实时语音（实验性）', 'Realtime voice (Experimental)');
   return Q.jsx(J, { anchorId: 'outside-settings', title: grokText('语音', 'Voice'), children: Q.jsx(Y, {
     anchorId: null, label, error: error || null, variant: 'card',
-    children: Q.jsx(k, { isChecked: enabled, isDisabled: busy, label, onToggle: toggle, size: 'md' }),
+    children: Q.jsx(GrokToggle, { isChecked: enabled, isDisabled: busy, label, onToggle: toggle, size: 'md' }),
   }) });
 }

@@ -1,7 +1,7 @@
 {
-  "checkedOn": "2026-12-08",
-  "windows": { "version": "1.9.0", "build": "fd3906fbeb1f383346b9c167b2b22d40422251d0", "archiveBytes": 129865328, "observedArchiveSha256": "7d0d7fc94135c980cd5512617e997667c2e0058ed8025c7a6965febdc5e06b5a", "observedAsarSha256": "89206ee2f1a22cb42f91b953990c448cdd91b288889c181f3665561923cab005" },
-  "mac": { "version": "1.9.0", "build": "fd3906fbeb1f383346b9c167b2b22d40422251d0", "archiveBytes": 163532663, "observedArchiveSha256": "783863e55ca21a5e1cb690f6b58ed31b48817513e26c7ff0772d998559f6d55f" },
-  "linux": { "version": "1.9.0", "build": "fd3906fbeb1f383346b9c167b2b22d40422251d0", "archiveBytes": 119703952, "observedArchiveSha256": "2bfd728e4c40b85e7fcc214a29063266cf944e20efbb950bcac75e7875bc9224", "observedAsarSha256": "a16c01ed15c234340643afca7076eb9509580f8b48d7035b20fe62b721bf00ed" },
+  "checkedOn": "2026-12-09",
+  "windows": { "version": "1.10.0", "build": "35a0afd23683a14e237975c9d255c531d79ef423", "archiveBytes": 130309928, "observedArchiveSha256": "1f5841864f865212933d0043ecc3a5b2afbd6eeb04cbf4920973c70ec549845c", "observedAsarSha256": "e85b3d80b4eb4401cf4654a2877abbddbc373e0d461d7381974281f75f408578" },
+  "mac": { "version": "1.10.0", "build": "35a0afd23683a14e237975c9d255c531d79ef423", "archiveBytes": 164273587, "observedArchiveSha256": "577ba62e26ca2ac52817f083eb4b49d81e1fbae98e776bd5e5bf19da958e9e82" },
+  "linux": { "version": "1.10.0", "build": "35a0afd23683a14e237975c9d255c531d79ef423", "archiveBytes": 120178264, "observedArchiveSha256": "9d6f651251b3e289679d896e6f73203a6718ba38251d16129312fa280fa7a6ab", "observedAsarSha256": "2c5f9c0ab740cf3c46b3864f654a9e116f063dce38e090c5daacb149525b0628" },
   "ios": { "version": "1.30.0", "store": "us", "trackId": 6794501026 }
 }
