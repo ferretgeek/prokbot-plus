@@ -15,20 +15,21 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-08)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-09)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
    - windows/: patcher, recipes, per-user installer source (Go), prebuilt
      grokbot-tailcat.exe and installer stub, tests. The patcher builds from
-     the official Windows 1.9.0 installer by default and from 1.7.0 / 1.6.0 /
-     1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks; inputs.mjs
-     recognizes an input by size and SHA-256.
+     the official Windows 1.10.0 installer by default and from 1.9.0 /
+     1.7.0 / 1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks;
+     inputs.mjs recognizes an input by size and SHA-256.
    - windows/tools/desktop-recipes/: generator, anchored edit list and the
-     project code appended to original modules, producing the 1.9.0 recipes
+     project code appended to original modules, producing the 1.10.0 recipes
      for Windows x64, macOS ARM64, macOS Intel, Linux x64 and Linux ARM64
-     from the user's own original package. The 1.7.0 recipes come from the
-     same tool at commit ede6e47, the 1.6.0 recipes at commit 5a1d168, the
+     from the user's own original package. The 1.9.0 recipes come from the
+     same tool at commit a324a22, the 1.7.0 recipes at commit ede6e47, the
+     1.6.0 recipes at commit 5a1d168, the
      1.4.0 recipes at commit f3d604b, the 1.3.0 recipes at commit e31358d,
      the 1.2.3 recipes at commit 41c836b and the 1.1.0 recipes at commit
      8c1fcd1; the 0.71.2 recipes were ported from the earlier macOS 0.71.2
@@ -677,6 +678,38 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-08)
     - linux/patchers/desktop/patch.mjs help text, ci/release-packages.py
       (requires the 1.7.0 fallback files) and ci/official-snapshot.json
       (records the official 1.9.0 channels).
+
+36. Desktop 1.10.0 (Windows x64, macOS ARM64 / Intel, Linux x64 / ARM64).
+    - windows/tools/desktop-recipes/spec.mjs and extensions/ re-anchor every
+      edit on the official 1.10.0 modules with the same behavior as for
+      1.9.0. The macOS ARM64 renderer of 1.10.0 is minified separately, so
+      spec.mjs gives its anchors with by(main, macArm64); the appended code
+      imports the button, toggle, dialog and type styles by each build's
+      exported names, and the library extension receives its module's React
+      and JSX runtime as GrokReact and GrokJsx. The Bot library limits now
+      live in index.eager-platform and the call settings in the new call
+      popover module. build.mjs generates the 1.10.0 recipes and
+      notification policies of all five targets from the user's own
+      original packages.
+    - windows/patchers/desktop/ pins the official 1.10.0 by default and keeps
+      1.9.0 (windows/patchers/desktop/1.9.0/, recipes generated at commit
+      a324a22), 1.7.0, 1.6.0, 1.4.0, 1.3.0, 1.2.3, 1.1.0 and 0.71.2 as
+      fallbacks. The Mac and Linux patchers pin the official 1.10.0;
+      native-helper.mjs accepts the 1.10.0 universal CUGrokBotService helper
+      at its new Team ID offsets.
+    - mac/clients/desktop/local-services.mjs answers wireCall, which 1.10.0
+      uses instead of about 35 named main-edge methods: the Bot library list
+      and delete go to the Host, the per-user store, Bot page, meetings, app
+      secrets and team list get the official empty answers, and every other
+      route is unserved. The local account reports an accountGeneration,
+      which 1.10.0 requires before it sends any wire call;
+      referenceWirePhotos and relayDesktopEdgeFailure get no-op answers.
+      mac/tests/desktop-ipc-contract.test.mjs covers them, and
+      mac/tests/desktop-inputs.test.mjs compares the two Mac recipe sets
+      apart from minified names.
+    - linux/patchers/desktop/patch.mjs help text, ci/release-packages.py
+      (requires the 1.9.0 fallback files) and ci/official-snapshot.json
+      (records the official 1.10.0 channels).
 
 Upstream ProkBot changes incorporated
 -------------------------------------
