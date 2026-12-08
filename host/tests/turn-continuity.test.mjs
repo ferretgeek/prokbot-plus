@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   BACKGROUND_TASK_RESULT_PREFIXES,
   CLOSING_SEND_NUDGE_PROMPT,
@@ -28,7 +30,8 @@ import {
   withSummaryStreamProgress,
 } from '../runtime/turn-continuity.mjs';
 import { createHarnessModelErrorMapper } from '../runtime/model-errors.mjs';
-import { ModelRequestError } from '../runtime/model-session.mjs';
+import { API_FORMATS, ModelRequestError, createModelSession } from '../runtime/model-session.mjs';
+import { awaitToolCallTurn } from '../runtime/reliability/tool-order.mjs';
 import { constructRecoveredHostFlow } from '../runtime/recovered-host-flow.mjs';
 import { constructRecoveredEngine } from '../runtime/recovered-engine.mjs';
 import { constructRecoveredHarness } from '../runtime/recovered-harness.mjs';
@@ -820,6 +823,383 @@ test('wrapCreateTurnAgentComposition gives the turn agent a summary session wire
   const sessions = { agent: agentSession, summarization };
   composition.buildAgentForRun(sessions, {}, {});
   assert.equal(received, sessions);
+});
+
+const sseFrame = value => `data: ${typeof value === 'string' ? value : JSON.stringify(value)}\n\n`;
+const toolCallHistory = [{ role: 'user', content: 'Send a tool reply.' }];
+const sendToUserTools = [{
+  name: 'SendToUser',
+  parameters: {
+    type: 'object',
+    properties: { type: { type: 'string' }, content: { type: 'string' } },
+    required: ['type', 'content'],
+  },
+}];
+
+// Mirrors the Host usage middleware wrapping createModelSession above the adapter.
+function withUsageMiddleware(session) {
+  const derive = promise => {
+    const next = promise.then(value => value);
+    next.catch(() => {});
+    return next;
+  };
+  const wrap = executor => ({
+    appendMessages: messages => executor.appendMessages(messages),
+    getMessages: () => executor.getMessages(),
+    stream(...args) {
+      const result = executor.stream(...args);
+      return {
+        ...result,
+        response: derive(result.response),
+        usage: derive(result.usage),
+        extendedUsage: derive(result.extendedUsage),
+      };
+    },
+  });
+  return {
+    getModelId: () => session.getModelId(),
+    getExecutor: (...args) => wrap(session.getExecutor(...args)),
+    getExecutorWithoutResolvedModelTracking: (...args) => wrap(session.getExecutorWithoutResolvedModelTracking(...args)),
+  };
+}
+
+function createDeadlineWatchdog(deadlineMs) {
+  const controller = new AbortController();
+  let produced = false;
+  let timer;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      controller.abort(Object.assign(new Error(`The model provider did not start responding within ${deadlineMs}ms.`), {
+        name: 'FirstTokenStallError',
+      }));
+    }, deadlineMs);
+  };
+  arm();
+  return {
+    resets: 0,
+    signal: controller.signal,
+    resetDeadline() {
+      this.resets += 1;
+      arm();
+    },
+    getStreamOutputProduced: () => produced,
+    setStreamOutputProduced(value) {
+      produced = value;
+      if (value) clearTimeout(timer);
+    },
+    stop() { clearTimeout(timer); },
+  };
+}
+
+async function startSseServer(t, handler) {
+  let requests = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain request body */ }
+    requests += 1;
+    await handler(res, requests);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    getRequests: () => requests,
+  };
+}
+
+function wireAgentTurnSession(session, watchdog) {
+  let received;
+  const createComposition = wrapCreateTurnAgentComposition(() => ({
+    buildAgentForRun(sessions) { received = sessions; return { config: {} }; },
+  }));
+  createComposition({ isSubagentRunner: false }).buildAgentForRun(
+    { agent: session, summarization: undefined, canUseSelfSummary: () => false },
+    {},
+    { streamWatchdog: watchdog },
+  );
+  return received.agent;
+}
+
+async function writeChunkedToolStream(res, format, { id, chunks, initialDelayMs = 0, chunkGapMs = 0, finish = true }) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const write = payload => {
+    if (res.writableEnded || res.destroyed) return false;
+    res.write(payload);
+    return true;
+  };
+  if (format === 'openai-responses') {
+    write(sseFrame({ type: 'response.created', response: { id: `resp_${id}`, model: 'fixture', status: 'in_progress' } }));
+    if (initialDelayMs) await delay(initialDelayMs);
+    if (!write(sseFrame({
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { type: 'function_call', id: `fc_${id}`, call_id: id, name: 'SendToUser', arguments: '' },
+    }))) return;
+    for (const delta of chunks) {
+      if (!write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: `fc_${id}`, delta }))) return;
+      if (chunkGapMs) await delay(chunkGapMs);
+    }
+    if (!finish) { res.end(); return; }
+    write(sseFrame({
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: { type: 'function_call', id: `fc_${id}`, call_id: id, name: 'SendToUser', arguments: chunks.join(''), status: 'completed' },
+    }));
+    write(sseFrame({
+      type: 'response.completed',
+      response: { id: `resp_${id}`, model: 'fixture', status: 'completed', usage: { input_tokens: 10, output_tokens: 20 } },
+    }));
+    res.end();
+    return;
+  }
+  if (format === 'openai') {
+    if (initialDelayMs) await delay(initialDelayMs);
+    for (let index = 0; index < chunks.length; index++) {
+      const part = index === 0
+        ? { index: 0, id, function: { name: 'SendToUser', arguments: chunks[index] } }
+        : { index: 0, function: { arguments: chunks[index] } };
+      if (!write(sseFrame({ id: `chat_${id}`, model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [part] }, finish_reason: null }] }))) return;
+      if (chunkGapMs) await delay(chunkGapMs);
+    }
+    if (!finish) { res.end(); return; }
+    write(sseFrame({ id: `chat_${id}`, model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }));
+    write(sseFrame('[DONE]'));
+    res.end();
+    return;
+  }
+  write(sseFrame({ type: 'message_start', message: { id: `msg_${id}`, model: 'fixture', usage: { input_tokens: 10 } } }));
+  if (initialDelayMs) await delay(initialDelayMs);
+  if (!write(sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name: 'SendToUser', input: {} } }))) return;
+  for (const partial_json of chunks) {
+    if (!write(sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json } }))) return;
+    if (chunkGapMs) await delay(chunkGapMs);
+  }
+  if (!finish) { res.end(); return; }
+  write(sseFrame({ type: 'content_block_stop', index: 0 }));
+  write(sseFrame({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } }));
+  write(sseFrame({ type: 'message_stop' }));
+  res.end();
+}
+
+for (const format of API_FORMATS) {
+  test(`${format}: active buffered tool-call streaming keeps the first-token watchdog alive across middleware`, async t => {
+    const args = { type: 'text', content: 'Streamed tool reply kept alive without premature handoff.' };
+    const raw = JSON.stringify(args);
+    const chunks = [raw.slice(0, 18), raw.slice(18, 38), raw.slice(38, 58), raw.slice(58)];
+    const callId = `alive-${format}`;
+    let finishedWriting = false;
+    const { baseUrl } = await startSseServer(t, async res => {
+      await writeChunkedToolStream(res, format, { id: callId, chunks, initialDelayMs: 110, chunkGapMs: 30, finish: true });
+      finishedWriting = true;
+    });
+    const watchdog = createDeadlineWatchdog(180);
+    t.after(() => watchdog.stop());
+    const session = withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: format, baseUrl }));
+    const agent = wireAgentTurnSession(session, watchdog);
+    const result = agent.getExecutor(toolCallHistory).stream({ canceled: false, signal: watchdog.signal }, 'turn-alive', sendToUserTools);
+
+    const emitted = [];
+    let toolCallBeforeTerminal = false;
+    try {
+      for await (const part of result.fullStream) {
+        if (part.type.startsWith('tool-call') && !finishedWriting) toolCallBeforeTerminal = true;
+        emitted.push(part);
+      }
+    } finally {
+      (await awaitToolCallTurn(callId))();
+    }
+
+    const calls = emitted.filter(part => part.type === 'tool-call');
+    assert.equal(toolCallBeforeTerminal, false, 'tool calls must still wait for the terminal marker');
+    assert.deepEqual(calls.map(part => [part.toolCallId, part.toolName, part.args]), [[callId, 'SendToUser', args]]);
+    assert.ok(watchdog.resets >= 1, `expected watchdog reset during buffered tool streaming, got ${watchdog.resets}`);
+    assert.equal(watchdog.getStreamOutputProduced(), false, 'buffered progress must not mark streamOutputProduced');
+  });
+
+  test(`${format}: silence, heartbeats, metadata, and whitespace-only tool deltas still trip the first-token watchdog`, async t => {
+    const cases = [
+      ['true silence', async res => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (format === 'openai-responses') res.write(sseFrame({ type: 'response.created', response: { id: 'silent', model: 'fixture', status: 'in_progress' } }));
+        if (format === 'anthropic') res.write(sseFrame({ type: 'message_start', message: { id: 'silent', model: 'fixture', usage: { input_tokens: 10 } } }));
+        await delay(260);
+        res.end();
+      }],
+      ['heartbeats and empty metadata', async res => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (let step = 0; step < 7; step++) {
+          if (res.writableEnded || res.destroyed) return;
+          res.write(': keep-alive\n\n');
+          if (format === 'openai-responses') {
+            res.write(sseFrame({ type: step % 2 ? 'response.in_progress' : 'response.queued', response: { id: 'hb', model: 'fixture', status: 'in_progress' } }));
+          } else if (format === 'openai') {
+            res.write(sseFrame({ id: 'hb', model: 'fixture', choices: step % 2 ? [] : [{ index: 0, delta: {}, finish_reason: null }] }));
+          } else {
+            res.write(sseFrame({ type: 'ping' }));
+          }
+          await delay(35);
+        }
+        res.end();
+      }],
+      ['empty and whitespace-only tool argument deltas', async res => {
+        await writeChunkedToolStream(res, format, {
+          id: `ws-${format}`,
+          chunks: ['', ' ', '   ', '\n\t', '  ', '\r\n', ' '],
+          initialDelayMs: 25,
+          chunkGapMs: 35,
+          finish: false,
+        });
+      }],
+    ];
+
+    for (const [label, handler] of cases) {
+      const { baseUrl } = await startSseServer(t, handler);
+      const watchdog = createDeadlineWatchdog(150);
+      try {
+        const session = withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: format, baseUrl }));
+        const agent = wireAgentTurnSession(session, watchdog);
+        const result = agent.getExecutor(toolCallHistory).stream({ canceled: false, signal: watchdog.signal }, `stall-${label}`, sendToUserTools);
+        const leaked = [];
+        await assert.rejects(
+          async () => {
+            for await (const part of result.fullStream) leaked.push(part.type);
+          },
+          error => error?.name === 'FirstTokenStallError',
+          `${format} ${label} must time out`,
+        );
+        assert.equal(watchdog.resets, 0, `${format} ${label} must not reset watchdog`);
+        assert.deepEqual(leaked, [], `${format} ${label} must not leak stream parts`);
+      } finally {
+        watchdog.stop();
+      }
+    }
+  });
+
+  test(`${format}: stalling after initial tool progress still times out, and mid-stream EOF still falls back once without duplicate tools`, async t => {
+    // 1. Mid-stream stall after real progress still hits FirstTokenStallError and leaks nothing.
+    const { baseUrl: stallUrl } = await startSseServer(t, async res => {
+      await writeChunkedToolStream(res, format, {
+        id: `mid-stall-${format}`,
+        chunks: ['{"type":"text",'],
+        initialDelayMs: 40,
+        chunkGapMs: 240,
+        finish: false,
+      });
+    });
+    const stallWatchdog = createDeadlineWatchdog(140);
+    try {
+      const session = withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: format, baseUrl: stallUrl }));
+      const agent = wireAgentTurnSession(session, stallWatchdog);
+      const result = agent.getExecutor(toolCallHistory).stream({ canceled: false, signal: stallWatchdog.signal }, 'mid-stall', sendToUserTools);
+      const leaked = [];
+      await assert.rejects(
+        async () => { for await (const part of result.fullStream) leaked.push(part.type); },
+        error => error?.name === 'FirstTokenStallError',
+      );
+      assert.equal(stallWatchdog.resets, 1);
+      assert.deepEqual(leaked, []);
+    } finally {
+      stallWatchdog.stop();
+    }
+
+    // 2. Retryable transport failure mid-tool-arguments leaks 0 tools and cleanly falls back to backup once.
+    const fallbackArgs = { type: 'text', content: 'Delivered cleanly from fallback.' };
+    const fallbackId = `fb-${format}`;
+    let primaryHits = 0;
+    let fallbackHits = 0;
+    const primarySrv = await startSseServer(t, async res => {
+      primaryHits += 1;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (format === 'openai-responses') {
+        res.write(sseFrame({ type: 'response.created', response: { id: 'p1', model: 'primary', status: 'in_progress' } }));
+        res.write(sseFrame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_p', call_id: 'primary-call', name: 'SendToUser', arguments: '' } }));
+        res.write(sseFrame({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_p', delta: '{"type":"text","content":"partial' }));
+      } else if (format === 'openai') {
+        res.write(sseFrame({ id: 'p1', model: 'primary', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'primary-call', function: { name: 'SendToUser', arguments: '{"type":"text","content":"partial' } }] }, finish_reason: null }] }));
+      } else {
+        res.write(sseFrame({ type: 'message_start', message: { id: 'p1', model: 'primary', usage: { input_tokens: 10 } } }));
+        res.write(sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'primary-call', name: 'SendToUser', input: {} } }));
+        res.write(sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"type":"text","content":"partial' } }));
+      }
+      await delay(20);
+      res.socket.destroy();
+    });
+    const fallbackSrv = await startSseServer(t, async res => {
+      fallbackHits += 1;
+      const raw = JSON.stringify(fallbackArgs);
+      await writeChunkedToolStream(res, format, { id: fallbackId, chunks: [raw.slice(0, 20), raw.slice(20)], finish: true });
+    });
+
+    const fbWatchdog = fakeWatchdog();
+    const session = withUsageMiddleware(createModelSession({
+      model: 'primary',
+      apiFormat: format,
+      baseUrl: primarySrv.baseUrl,
+      selectRequest: async () => ({
+        model: 'primary',
+        apiFormat: format,
+        baseUrl: primarySrv.baseUrl,
+        fallbacks: [{ model: 'backup', apiFormat: format, baseUrl: fallbackSrv.baseUrl }],
+      }),
+    }));
+    const agent = wireAgentTurnSession(session, fbWatchdog);
+    const result = agent.getExecutor(toolCallHistory).stream(library_context(), 'fallback-after-tool-delta', sendToUserTools);
+    let parts;
+    try {
+      parts = await Array.fromAsync(result.fullStream);
+    } finally {
+      (await awaitToolCallTurn(fallbackId))();
+    }
+    const calls = parts.filter(part => part.type === 'tool-call');
+    assert.equal(primaryHits, 1);
+    assert.equal(fallbackHits, 1);
+    assert.deepEqual(calls.map(part => [part.toolCallId, part.args]), [[fallbackId, fallbackArgs]]);
+    assert.equal((await result.response).modelId, 'fixture');
+  });
+}
+
+test('buffered tool progress respects streamOutputProduced, cancellation, untracked executors, and broken watchdogs', async t => {
+  const args = { type: 'text', content: 'Guardrail check.' };
+  const raw = JSON.stringify(args);
+  const { baseUrl } = await startSseServer(t, async res => {
+    await writeChunkedToolStream(res, 'openai-responses', {
+      id: `guard-${Math.random().toString(36).slice(2)}`,
+      chunks: [raw.slice(0, 12), raw.slice(12)],
+      finish: true,
+    });
+  });
+
+  // 1. Once streamOutputProduced is true, watchdog is untouched.
+  const watchdog = fakeWatchdog();
+  watchdog.setStreamOutputProduced(true);
+  const session = withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl }));
+  const agent = wireAgentTurnSession(session, watchdog);
+  const r1 = await Array.fromAsync(agent.getExecutor(toolCallHistory).stream(library_context(), 't-1', sendToUserTools).fullStream);
+  for (const call of r1.filter(p => p.type === 'tool-call')) (await awaitToolCallTurn(call.toolCallId))();
+  assert.equal(watchdog.resets, 0);
+
+  // 2. Canceled context never extends watchdog.
+  watchdog.setStreamOutputProduced(false);
+  const r2 = await Array.fromAsync(agent.getExecutor(toolCallHistory).stream({ canceled: true }, 't-2', sendToUserTools).fullStream);
+  for (const call of r2.filter(p => p.type === 'tool-call')) (await awaitToolCallTurn(call.toolCallId))();
+  assert.equal(watchdog.resets, 0);
+
+  // 3. Untracked executor also reports progress.
+  const r3 = await Array.fromAsync(agent.getExecutorWithoutResolvedModelTracking(toolCallHistory).stream(library_context(), 't-3', sendToUserTools).fullStream);
+  for (const call of r3.filter(p => p.type === 'tool-call')) (await awaitToolCallTurn(call.toolCallId))();
+  assert.equal(watchdog.resets, 1);
+
+  // 4. Throwing watchdog never breaks the model stream.
+  const broken = { resetDeadline() { throw new Error('watchdog failed'); }, getStreamOutputProduced: () => false };
+  const resilient = wireAgentTurnSession(withUsageMiddleware(createModelSession({ model: 'fixture', apiFormat: 'openai-responses', baseUrl })), broken);
+  const r4 = await Array.fromAsync(resilient.getExecutor(toolCallHistory).stream(library_context(), 't-4', sendToUserTools).fullStream);
+  const calls = r4.filter(p => p.type === 'tool-call');
+  for (const call of calls) (await awaitToolCallTurn(call.toolCallId))();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, args);
 });
 
 test('wrapCreateTurnSettle and wrapTurnRuntime bound closing nudges, rewrite prompt, and stamp sand.closing_send_nudge', async () => {
