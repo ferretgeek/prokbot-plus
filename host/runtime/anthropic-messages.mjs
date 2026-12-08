@@ -265,7 +265,8 @@ export async function* anthropicTurn(context) {
         blocks.set(event.index, { type: 'redacted-reasoning', data: block.data ?? '' });
         if (block.data) yield { type: 'redacted-reasoning', data: block.data, ...reasoningOptions() };
       } else if (block.type === 'tool_use') {
-        if (blocks.has(event.index)) throw new ModelRequestError('Duplicate model content block');
+        // A second start for a pending tool call would silently replace it; other reused indexes keep working as before.
+        if (blocks.get(event.index)?.type === 'tool-use') throw new ModelRequestError('Duplicate model content block');
         blocks.set(event.index, { type: 'tool-use', id: block.id ?? '', name: block.name ?? '', input: block.input, json: '' });
       }
     } else if (event.type === 'content_block_delta') {

@@ -604,10 +604,13 @@ export function withBufferedToolStreamProgress(session, streamWatchdog, { now = 
       },
     });
   };
+  // Only the main step executor. getExecutorWithoutResolvedModelTracking serves self-summary,
+  // which can run in the background beside a silent main stream; its output must not keep
+  // the main attempt alive.
   return new Proxy(session, {
     get(target, key, receiver) {
       const value = Reflect.get(target, key, receiver);
-      if ((key === 'getExecutor' || key === 'getExecutorWithoutResolvedModelTracking') && typeof value === 'function') {
+      if (key === 'getExecutor' && typeof value === 'function') {
         return (...args) => tapExecutor(value.apply(target, args));
       }
       return value;

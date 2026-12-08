@@ -1213,10 +1213,11 @@ test('buffered tool progress respects streamOutputProduced, cancellation, untrac
   for (const call of r2.filter(p => p.type === 'tool-call')) (await awaitToolCallTurn(call.toolCallId))();
   assert.equal(watchdog.resets, 0);
 
-  // 3. Untracked executor also reports progress.
+  // 3. The untracked executor serves self-summary, which can run in the background beside a
+  // silent main stream, so its tool deltas never extend the main attempt's deadline.
   const r3 = await Array.fromAsync(agent.getExecutorWithoutResolvedModelTracking(toolCallHistory).stream(library_context(), 't-3', sendToUserTools).fullStream);
   for (const call of r3.filter(p => p.type === 'tool-call')) (await awaitToolCallTurn(call.toolCallId))();
-  assert.equal(watchdog.resets, 1);
+  assert.equal(watchdog.resets, 0);
 
   // 4. Throwing watchdog never breaks the model stream.
   const broken = { resetDeadline() { throw new Error('watchdog failed'); }, getStreamOutputProduced: () => false };
@@ -1342,6 +1343,56 @@ test('withBufferedToolStreamProgress throttles resets, sustains multi-interval s
   assert.equal(withBufferedToolStreamProgress(undefined, throttledWatchdog), undefined);
   const noExec = { getModelId: () => 'm' };
   assert.equal(withBufferedToolStreamProgress(noExec, throttledWatchdog), noExec);
+});
+
+test('buffered tool progress keeps numeric Chat call IDs and reused Anthropic indexes working, and rejects conflicting Responses arguments', async t => {
+  const args = { type: 'text', content: 'Compatible stream shapes.' };
+  const raw = JSON.stringify(args);
+  async function run(format, frames) {
+    const { baseUrl } = await startSseServer(t, async res => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const frame of frames) res.write(sseFrame(frame));
+      res.end();
+    });
+    const watchdog = fakeWatchdog();
+    const session = withBufferedToolStreamProgress(createModelSession({ model: 'fixture', apiFormat: format, baseUrl }), watchdog, { intervalMs: 0 });
+    const parts = await Array.fromAsync(session.getExecutor(toolCallHistory).stream(library_context(), `compat-${format}`, sendToUserTools).fullStream);
+    const calls = parts.filter(part => part.type === 'tool-call');
+    for (const call of calls) (await awaitToolCallTurn(call.toolCallId))();
+    return { calls: calls.map(call => [call.toolCallId, call.args]), resets: watchdog.resets };
+  }
+
+  // Some OpenAI-compatible services number their call IDs.
+  const chat = await run('openai', [
+    { id: 'n1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 7, function: { name: 'SendToUser', arguments: raw.slice(0, 10) } }] }, finish_reason: null }] },
+    { id: 'n1', model: 'fixture', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: raw.slice(10) } }] }, finish_reason: null }] },
+    { id: 'n1', model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    '[DONE]',
+  ]);
+  assert.deepEqual(chat.calls, [['7', args]]);
+  assert.equal(chat.resets, 2);
+
+  // A gateway that reuses a finished text block's index for the tool call still works.
+  const anthropic = await run('anthropic', [
+    { type: 'message_start', message: { id: 'reuse', model: 'fixture', usage: { input_tokens: 10 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'anth-reuse', name: 'SendToUser', input: {} } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: raw } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+    { type: 'message_stop' },
+  ]);
+  assert.deepEqual(anthropic.calls, [['anth-reuse', args]]);
+  assert.equal(anthropic.resets, 1);
+
+  // Starting arguments that contradict deltas already received are rejected, not overwritten.
+  await assert.rejects(run('openai-responses', [
+    { type: 'response.created', response: { id: 'conflict', model: 'fixture', status: 'in_progress' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_c', delta: '{"type":"text",' },
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_c', call_id: 'conflict-call', name: 'SendToUser', arguments: '{"type":"image",' } },
+    { type: 'response.completed', response: { id: 'conflict', model: 'fixture', status: 'completed', usage: { input_tokens: 5, output_tokens: 5 } } },
+  ]), /Conflicting model tool arguments/);
 });
 
 test('buffered tool progress rejects unidentified/duplicate/malformed frames and survives executor reuse and fullStream wrapping', async t => {
@@ -2176,4 +2227,90 @@ test('pinned d0a4baa stream attempt keeps a streaming summary alive past the fir
   assert.match(drain, /const executor = promptSession\.getExecutor\(\[/);
   assert.match(drain, /const result = executor\.stream\(ctx, void 0, void 0, streamOptions\);/);
   assert.match(drain, /__asyncValues\d*\(result\.fullStream\)/);
+});
+
+test('pinned d0a4baa stream attempt keeps a streaming tool call alive through the official usage wrapper', { skip: !hostSeedDir && 'set PROKBOT_TEST_HOST_SEED to run the generated Host integration check' }, async t => {
+  const require = createRequire(import.meta.url);
+  const relDir = join(hostSeedDir, 'release-reliability');
+  const library = require(join(relDir, 'host-library-reliable.cjs'));
+  const { createStreamAttempt, createStreamWatchdog, sanitizePromptSessionUsage } = library.getHarnessRecoveryBindings();
+  // Scaled down: a 150 ms first-token deadline and a tool call whose arguments stream for ~400 ms.
+  const deadlineMs = 150;
+  const args = { type: 'text', content: 'A long reply whose arguments keep streaming past the first-token deadline.' };
+  const raw = JSON.stringify(args);
+  const chunks = Array.from({ length: 8 }, (_, index) => raw.slice(Math.floor(index * raw.length / 8), Math.floor((index + 1) * raw.length / 8)));
+  let runs = 0;
+  async function runToolTurn(format, { tap, chunks, gapMs }) {
+    const callId = `seed-${format}-${runs += 1}`;
+    const { baseUrl } = await startSseServer(t, res => writeChunkedToolStream(res, format, { id: callId, chunks, chunkGapMs: gapMs, finish: true }));
+    const watchdog = createStreamWatchdog();
+    let starts = 0, producedBeforeToolCall;
+    const calls = [];
+    const attempt = createStreamAttempt({
+      ctx: library.createContext(),
+      streamTuning: { deadlineOverrides: { firstTokenDeadlineMs: deadlineMs },
+        overloadRetry: { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 } },
+      hidden: true,
+      startStream: async attemptCtx => {
+        starts += 1;
+        // Production order: the turn shell wraps our model session with the official usage
+        // wrapper, and buildAgentForRun receives that wrapped session as sessions.agent.
+        const session = sanitizePromptSessionUsage(createModelSession({ model: 'fixture', apiFormat: format, baseUrl }));
+        const agent = tap ? withBufferedToolStreamProgress(session, watchdog, { intervalMs: 10 }) : session;
+        const result = agent.getExecutor(toolCallHistory).stream(attemptCtx, 'seed-tool-turn', sendToUserTools);
+        for (const key of ['response', 'usage', 'extendedUsage', 'providerMetadata', 'invocationId']) result[key]?.catch?.(() => {});
+        try {
+          for await (const part of result.fullStream) {
+            if (part.type !== 'tool-call') continue;
+            producedBeforeToolCall = watchdog.getStreamOutputProduced();
+            calls.push([part.toolCallId, part.args]);
+            watchdog.noteUpdate({ type: 'tool-call', id: part.toolCallId, status: 'pending' });
+          }
+        } finally {
+          (await awaitToolCallTurn(callId))();
+        }
+        return { delivered: calls.length };
+      },
+      persistCheckpoint: async () => {},
+      getStreamOutputProduced: watchdog.getStreamOutputProduced,
+      setStreamOutputProduced: watchdog.setStreamOutputProduced,
+      streamDeadlineConfig: () => ({}),
+      setDeadlineHooks: watchdog.setDeadlineHooks,
+      clearDeadlineHooksIf: watchdog.clearDeadlineHooksIf,
+      setTraceAttributes() {}, reportTurnRetry() {}, emitRetrying() {},
+    });
+    try { return { state: await attempt.run(), starts, calls, producedBeforeToolCall }; }
+    catch (error) { return { error, starts, calls }; }
+  }
+
+  for (const format of API_FORMATS) {
+    // Original behavior: the tool call keeps streaming but is cut as a first-token stall.
+    const original = await runToolTurn(format, { tap: false, chunks, gapMs: 50 });
+    assert.equal(original.error?.name, 'FirstTokenStallError', format);
+    assert.deepEqual(original.calls, [], format);
+
+    // With buffered tool progress the same attempt completes once, the call is still released
+    // only after the terminal marker, and stream-output state is left to the real tool-call update.
+    const fixed = await runToolTurn(format, { tap: true, chunks, gapMs: 50 });
+    assert.equal(fixed.error, undefined, format);
+    assert.deepEqual(fixed.state, { delivered: 1 }, format);
+    assert.equal(fixed.starts, 1, format);
+    assert.equal(fixed.producedBeforeToolCall, false, format);
+    assert.deepEqual(fixed.calls.map(([, value]) => value), [args], format);
+
+    // Arguments that really stop still hit the original deadline.
+    const stalled = await runToolTurn(format, { tap: true, chunks: [raw.slice(0, 20), raw.slice(20)], gapMs: 400 });
+    assert.equal(stalled.error?.name, 'FirstTokenStallError', format);
+    assert.deepEqual(stalled.calls, [], format);
+  }
+
+  // The wrapper relies on these original shapes: the turn shell passes the usage-wrapped main
+  // session as sessions.agent, and the usage wrapper copies the model stream result with a spread.
+  const runShell = await readFile(join(relDir, 'harness-turn-run-shell.mjs'), 'utf8');
+  assert.match(runShell, /const session = sanitizePromptSessionUsage\(\s*await traceSendPhase\(/);
+  const build = runShell.slice(runShell.indexOf('host.turnAgentComposition.buildAgentForRun('));
+  assert.match(build.slice(0, build.indexOf('boxConnection,')), /\{\s*agent: turnSession,/);
+  const reliable = await readFile(join(relDir, 'host-library-reliable.cjs'), 'utf8');
+  const sanitize = reliable.slice(reliable.indexOf('function sanitizeStreamResult('), reliable.indexOf('function createSandResolvedModelTracker('));
+  assert.match(sanitize, /return \{\s*\.\.\.result,\s*fullStream: sanitizeFullStream\(/);
 });

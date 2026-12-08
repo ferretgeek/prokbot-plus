@@ -149,7 +149,8 @@ export async function* chatTurn(context) {
     for (const part of delta.tool_calls ?? []) {
       const index = part.index ?? 0;
       const call = toolCalls.get(index) ?? { id: '', name: '', arguments: '' };
-      if (typeof part.id === 'string' && part.id) call.id += part.id;
+      // Some compatible services number call IDs; keep accepting them as text.
+      if (typeof part.id === 'string' ? part.id : Number.isFinite(part.id)) call.id += String(part.id);
       if (typeof part.function?.name === 'string' && part.function.name) call.name += part.function.name;
       if (part.function?.arguments !== undefined && part.function?.arguments !== null) {
         if (typeof part.function.arguments !== 'string') throw new ModelRequestError('Invalid model tool arguments');
