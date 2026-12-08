@@ -118,6 +118,41 @@ test('desktop IPC probes require a trusted window, a declaration and an installe
     await assert.rejects(call(cloud, {}), /does not implement/, cloud);
 });
 
+test('1.10.0 wire calls reach the Host library and answer the cloud reads it moved off named methods', async t => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-ipc-fixture-'));
+  t.after(() => rmdir(profile));
+  const requests = [];
+  const listing = { files: [{ name: 'a.txt', path: 'a.txt', sizeBytes: 3, contentType: 'text/plain', updatedAtMs: 1, etag: 'e' }], totalBytes: 3, canEdit: true };
+  const request = async (pathname, body, signal, method) => { requests.push([pathname, body, method]); return method === 'GET' ? listing : {}; };
+  const call = await createLocalServices(profile, {}, { request });
+  // The renderer holds every wire call until the signed-in account reports a generation.
+  assert.equal((await call('getCursorAuthStatus')).accountGeneration, 1);
+  assert.equal((await call('listCursorAccounts')).accounts[0].accountGeneration, 1);
+  const route = name => `cursor:aiserver.v1.GrokBotService/${name}`;
+  const wire = (name, body, extra = {}) => call('wireCall', { agentId: 'bot-1', route: name.includes(':') ? name : route(name), body, ...extra });
+  // The renderer reads the Bot library and removes files through these routes.
+  assert.deepEqual(await wire('ListGrokBotAgentFiles', { agentId: 'bot-1', pageToken: '' }, { accountSlot: 's', accountGeneration: 1 }),
+    { kind: 'reply', json: listing });
+  assert.deepEqual(await wire('DeleteGrokBotAgentFile', { agentId: 'bot-1', name: 'a.txt' }), { kind: 'reply', json: {} });
+  assert.deepEqual(requests, [['/local/files?agentId=bot-1', null, 'GET'], ['/local/files', { agentId: 'bot-1', name: 'a.txt' }, 'DELETE']]);
+  // Host Bots keep no per-user store, page, meetings or app secrets: the official empty answers.
+  assert.deepEqual(await wire('ListGrokBotUserStoreFiles', { agentId: 'bot-1' }), { kind: 'reply', json: { files: [] } });
+  assert.deepEqual(await wire('DeleteGrokBotUserStoreFile', { agentId: 'bot-1', path: 'x' }), { kind: 'reply', json: {} });
+  assert.deepEqual(await wire('GetGrokBotAgentPage', { agentId: 'bot-1' }), { kind: 'reply', json: {} });
+  assert.deepEqual(await wire('ListGrokBotAgentMeetings', { agentId: 'bot-1', fresh: true }), { kind: 'reply', json: { visible: false, meetings: [] } });
+  assert.deepEqual(await wire('HasGrokBotAgentPastMeetings', { agentId: 'bot-1' }), { kind: 'reply', json: { hasPastMeetings: false } });
+  assert.deepEqual(await wire('ListGrokBotAgentPastMeetings', { agentId: 'bot-1', pageSize: 20 }), { kind: 'reply', json: { meetings: [] } });
+  assert.deepEqual(await wire('cursor:aiserver.v1.DashboardService/GetTeams', {}), { kind: 'reply', json: { teams: [] } });
+  for (const secrets of ['ListAppSecrets', 'ListAvailableAppSecrets'])
+    assert.deepEqual(await wire(`cursor:aiserver.v1.AppPublishService/${secrets}`, { scope: {} }), { kind: 'reply', json: { secrets: [] } });
+  assert.equal(requests.length, 2, 'only the library routes reach the Host');
+  // Every other route is unserved, including names that only look like routes.
+  for (const unserved of [route('UpdateGrokBotAgent'), 'cursor:aiserver.v1.DashboardService/GetAvailableMcpServers', 'toString', '__proto__', undefined])
+    assert.deepEqual(await call('wireCall', { route: unserved, body: {} }), { kind: 'unserved', route: unserved });
+  assert.deepEqual(await call('referenceWirePhotos', { urls: ['https://example.invalid/a.png'] }), []);
+  assert.equal(await call('relayDesktopEdgeFailure', { edge: 'x' }), null);
+});
+
 test('the 1.9.0 account menu opens the official release notes in the browser', async t => {
   const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-ipc-fixture-'));
   t.after(() => rmdir(profile));

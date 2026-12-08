@@ -12,6 +12,9 @@ export const auth = {
   profileReady: true,
   isAnysphereUser: false,
   freshness: 0,
+  // 1.10.0 holds cloud reads until the signed-in account has a generation; this client has one
+  // account for its whole run.
+  accountGeneration: 1,
 };
 export const theme = {
   preference: "dark",
@@ -298,6 +301,19 @@ export async function createLocalServices(profile, window, { command, request, a
     attachProdBoxStatus: () => ({ enabled: false }),
     getSandMachines: () => ({ machines: [], currentMachineRemoved: false }),
     getFinanceOverview: () => ({ connections: [] }),
+    // 1.10.0 sends reads and writes the cloud service answers through one wire call per route.
+    // The routes below reply with the route's JSON; every other route is unserved, which the
+    // renderer shows as unavailable instead of retrying.
+    wireCall: async ({ route, body } = {}) => {
+      const serve = typeof route === 'string' && Object.hasOwn(wireRoutes, route) ? wireRoutes[route] : null;
+      if (process.env.GROKBOT_LOCAL_DEBUG_PORT) console.log('[wire]', route, serve ? 'reply' : 'unserved');
+      if (!serve) return { kind: 'unserved', route };
+      return { kind: 'reply', json: (await serve(body ?? {})) ?? {} };
+    },
+    // Photos the cloud keeps for avatar addresses; the Host's Bots have none there.
+    referenceWirePhotos: () => [],
+    // The official main process forwards these renderer failures to its crash reporter.
+    relayDesktopEdgeFailure: () => null,
     forceReconnectGateway: async () => { await command("listAgents"); return { connected: true }; },
     openExternal: async ({ url }) => {
       if (url?.startsWith('grokbot-local:')) return null;
@@ -308,6 +324,23 @@ export async function createLocalServices(profile, window, { command, request, a
     },
     getHostSettings: () => command("getHostSettings"),
     setHostSettings: (args) => command("setHostSettings", args),
+  };
+  // Routes 1.10.0 moved off the named methods above. The Bot library lives on the Host; the
+  // rest is what the cloud service answers when it has nothing for the account.
+  const grokBot = name => `cursor:aiserver.v1.GrokBotService/${name}`;
+  const wireRoutes = {
+    [grokBot('ListGrokBotAgentFiles')]: ({ agentId }) => known.listGrokBotAgentFiles({ agentId }),
+    [grokBot('DeleteGrokBotAgentFile')]: async ({ agentId, name }) => { await known.deleteGrokBotAgentFile({ agentId, name }); return {}; },
+    [grokBot('ListGrokBotUserStoreFiles')]: () => ({ files: [] }),
+    [grokBot('DeleteGrokBotUserStoreFile')]: () => ({}),
+    [grokBot('GetGrokBotAgentPage')]: () => ({}),
+    [grokBot('ListGrokBotAgentMeetings')]: () => ({ visible: false, meetings: [] }),
+    [grokBot('HasGrokBotAgentPastMeetings')]: () => ({ hasPastMeetings: false }),
+    [grokBot('ListGrokBotAgentPastMeetings')]: () => ({ meetings: [] }),
+    // Team memberships (1.9.0 read them through listCursorTeamMemberships): no teams.
+    'cursor:aiserver.v1.DashboardService/GetTeams': () => ({ teams: [] }),
+    'cursor:aiserver.v1.AppPublishService/ListAppSecrets': () => ({ secrets: [] }),
+    'cursor:aiserver.v1.AppPublishService/ListAvailableAppSecrets': () => ({ secrets: [] }),
   };
   Object.assign(known, settings);
   const supports = method => typeof method === 'string' && Object.hasOwn(known, method) && typeof known[method] === 'function';
