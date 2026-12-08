@@ -132,6 +132,9 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-08)
      recovered-host-execution.mjs).
    - Host context-cache tests wait for the observed entry to reach disk
      before checking its value and visibility after restart.
+   - A stream that drops after only reasoning, encrypted reasoning or a
+     reasoning signature still moves to the next fallback; once text or a
+     tool call has been produced it never does (model-session.mjs).
 
 6. Auto review, web and image tools
    - Auto review can use a dedicated model profile and reasoning effort
@@ -381,6 +384,15 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-08)
       error; and keep live session activity populated at turn start and across
       mid-turn SendToUser updates so clients consistently display working state.
     - Contributed by @jun9100 (GitHub pull request #18).
+    - When no unreported tool result or failed send follows the turn's last
+      successful SendToUser, the delivery counts for that step although the
+      original sand_send_message_delivery_owed rollout gate is off, so an
+      empty or reasoning-only ending after a reply no longer draws a "Please
+      continue" retry. A Task the tool reports as running in the background
+      (read inside the default spotlight fence) is not unreported work for
+      in-step retries, visibility reminders or closing nudges; synchronous
+      Task output, failed launches and parallel work still are (reported in
+      issues #49 and #50).
 
 21. Model context and reasoning-effort sync with overflow self-healing.
     - host/runtime/model-specs.mjs (new), model-context-cache.mjs (new),

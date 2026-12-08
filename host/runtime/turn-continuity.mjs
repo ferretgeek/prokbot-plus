@@ -130,11 +130,62 @@ function isSubstantiveNonDeliveryTool(name) {
     !NON_SUBSTANTIVE_SILENT_TOOL_NAMES.has(name);
 }
 
+// The Bot's subagent tool. A background run returns at once with one of these notices, and
+// its final result reaches the Bot later in a background-task completion turn, which may
+// end silently. A synchronous run returns the subagent's output instead, and a failed
+// launch returns an error; both still have to be reported.
+export const TASK_TOOL_NAME = 'Task';
+export const BACKGROUND_TASK_RESULT_PREFIXES = Object.freeze([
+  'Subagent is running in the background.',
+  'The user manually backgrounded the subagent.',
+]);
+
+// Under the sand_spotlight gate (on by default) every tool result is fenced as
+// <cursor_untrusted_data_1337 source="<tool>">…</cursor_untrusted_data_1337>.
+const SPOTLIGHT_OPEN = /^<cursor_untrusted_data_1337 source="[^"]*">\s*/;
+
+function toolResultText(part) {
+  const value = part?.result ?? part?.output;
+  if (typeof value === 'string') return value;
+  if (typeof value?.value === 'string') return value.value;
+  const items = Array.isArray(value) ? value : part?.experimental_content;
+  if (!Array.isArray(items)) return undefined;
+  const text = items.filter(item => item?.type === 'text' && typeof item.text === 'string').map(item => item.text).join('\n');
+  return text.length > 0 ? text : undefined;
+}
+
+/** A Task result that only says the subagent is now running in the background. */
+export function isBackgroundTaskDispatch(message, part) {
+  if (part?.type !== 'tool-result' || part.toolName !== TASK_TOOL_NAME) return false;
+  if (isToolMessageError(message, part)) return false;
+  const text = toolResultText(part)?.trimStart().replace(SPOTLIGHT_OPEN, '');
+  return typeof text === 'string' && BACKGROUND_TASK_RESULT_PREFIXES.some(prefix => text.startsWith(prefix));
+}
+
+// A tool result the user still has to hear about.
+function isUnreportedWorkResult(message, part) {
+  return part?.type === 'tool-result' &&
+    isSubstantiveNonDeliveryTool(part.toolName) &&
+    !isBackgroundTaskDispatch(message, part);
+}
+
+function collectToolResults(messages) {
+  const results = new Map();
+  for (const message of messages) {
+    if (!message || message.role !== 'tool' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type === 'tool-result' && typeof part.toolCallId === 'string') results.set(part.toolCallId, { message, part });
+    }
+  }
+  return results;
+}
+
 /**
  * Determine whether the current turn performed substantive tool work after its last
  * successful user-visible delivery (SendToUser / SendMessage / ReactToMessage) without
- * a subsequent delivery. Bookkeeping tools (e.g. update_state, TodoWrite) do not
- * constitute unreported work.
+ * a subsequent delivery. Bookkeeping tools (e.g. update_state, TodoWrite) and a Task
+ * accepted to run in the background (its result arrives in a later completion turn) do
+ * not constitute unreported work.
  *
  * Unlike the pinned upstream helper, this handles:
  * - turns with multiple progress SendToUser messages before silent tool work,
@@ -148,23 +199,42 @@ function isSubstantiveNonDeliveryTool(name) {
  * true if the nudge executed substantive tool calls and still delivered nothing.
  */
 export function detectSilentToolCallEnding(rawMessages, { requirePriorDelivery = true } = {}) {
-  if (!Array.isArray(rawMessages) || rawMessages.length === 0) return false;
-  const messages = rawMessages.map(asCoreMessage);
+  const scan = scanTurnDeliveries(rawMessages);
+  if (!scan?.hasSilentWorkAfterLastDelivery) return false;
+  return requirePriorDelivery ? scan.hasSuccessfulDelivery : true;
+}
 
-  let boundary = -1;
+/**
+ * True when the current turn has delivered something to the user and neither substantive
+ * tool work nor a failed delivery has happened since its last successful delivery.
+ */
+export function hasDeliveredEverything(rawMessages) {
+  const scan = scanTurnDeliveries(rawMessages);
+  return scan?.hasSuccessfulDelivery === true && !scan.hasSilentWorkAfterLastDelivery &&
+    !scan.hasFailedDeliveryAfterLastDelivery;
+}
+
+// Index of the message that opened the current turn: the latest user or system message
+// that is not an injected reminder; -1 when there is none.
+function turnBoundary(messages) {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (!message || isInjectedReminderMessage(message)) continue;
-    if (message.role === 'user' || message.role === 'system') {
-      boundary = index;
-      break;
-    }
+    if (message.role === 'user' || message.role === 'system') return index;
   }
+  return -1;
+}
 
-  const turnMessages = messages.slice(boundary + 1);
+function scanTurnDeliveries(rawMessages) {
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) return undefined;
+  const messages = rawMessages.map(asCoreMessage);
+
+  const turnMessages = messages.slice(turnBoundary(messages) + 1);
   const erroredIds = collectErroredToolResultIds(turnMessages);
+  const results = collectToolResults(turnMessages);
   let hasSuccessfulDelivery = false;
   let hasSilentWorkAfterLastDelivery = false;
+  let hasFailedDeliveryAfterLastDelivery = false;
 
   for (const message of turnMessages) {
     if (!message || message.role !== 'assistant' || !Array.isArray(message.content)) continue;
@@ -174,27 +244,33 @@ export function detectSilentToolCallEnding(rawMessages, { requirePriorDelivery =
     const deliveredHere = toolCalls.some(
       part => DELIVERY_TOOL_NAMES.has(part.toolName) && !erroredIds.has(part.toolCallId),
     );
-    const hasSubstantiveWork = toolCalls.some(part => isSubstantiveNonDeliveryTool(part.toolName));
+    const hasSubstantiveWork = toolCalls.some(part => {
+      if (!isSubstantiveNonDeliveryTool(part.toolName)) return false;
+      const result = results.get(part.toolCallId);
+      return !isBackgroundTaskDispatch(result?.message, result?.part);
+    });
 
     if (deliveredHere) {
       hasSuccessfulDelivery = true;
       // Parallel [SendToUser("working on it..."), CallMcpTool(...)] leaves the tool result unreported,
       // whereas parallel [SendToUser("noted"), update_state(...)] does not.
       hasSilentWorkAfterLastDelivery = hasSubstantiveWork;
-    } else if (hasSubstantiveWork) {
-      hasSilentWorkAfterLastDelivery = true;
+      hasFailedDeliveryAfterLastDelivery = false;
+    } else {
+      if (hasSubstantiveWork) hasSilentWorkAfterLastDelivery = true;
+      if (toolCalls.some(part => DELIVERY_TOOL_NAMES.has(part.toolName))) hasFailedDeliveryAfterLastDelivery = true;
     }
   }
 
-  if (!hasSilentWorkAfterLastDelivery) return false;
-  return requirePriorDelivery ? hasSuccessfulDelivery : true;
+  return { hasSuccessfulDelivery, hasSilentWorkAfterLastDelivery, hasFailedDeliveryAfterLastDelivery };
 }
 
 /**
  * True when the latest tool-result batch waiting on the model includes substantive
  * non-delivery tool output (or a failed delivery tool), ignoring any trailing injected
- * reminder messages. Used so an earlier progress SendToUser does not disable
- * in-loop empty/thinking-only or missing-SendToUser retries after subsequent tool work.
+ * reminder messages. A background Task notice is not such output. Used so an earlier
+ * progress SendToUser does not disable in-loop empty/thinking-only or missing-SendToUser
+ * retries after subsequent tool work.
  */
 export function hasTrailingNonDeliveryToolResult(rawMessages) {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) return false;
@@ -218,7 +294,7 @@ export function hasTrailingNonDeliveryToolResult(rawMessages) {
     if (Array.isArray(message.content)) {
       for (const part of message.content) {
         if (part?.type !== 'tool-result') continue;
-        if (isSubstantiveNonDeliveryTool(part.toolName)) return true;
+        if (isUnreportedWorkResult(message, part)) return true;
         if (DELIVERY_TOOL_NAMES.has(part.toolName) && isToolMessageError(message, part)) return true;
       }
     }
@@ -267,9 +343,7 @@ export function hasVisibilityReminderSinceLastWork(messages, options = {}) {
       break;
     }
     if (message.role === 'tool' && Array.isArray(message.content)) {
-      const hasWorkResult = message.content.some(
-        part => part?.type === 'tool-result' && isSubstantiveNonDeliveryTool(part.toolName),
-      );
+      const hasWorkResult = message.content.some(part => isUnreportedWorkResult(message, part));
       if (hasWorkResult) {
         sawWorkBeforeReminder = true;
         if (remindedSinceLastWork === undefined) remindedSinceLastWork = false;
@@ -553,6 +627,8 @@ function createExhaustedOutputTokensError(sourceError, maxRetries, NonRetriableE
  * Wrap AbstractUserMessageActionHandler so:
  * - an earlier progress SendToUser does not suppress in-loop retries after subsequent
  *   substantive tool results (only inspecting trailing messages when hasSendMessageCall is true),
+ * - a SendToUser with nothing unreported after it ends the turn without an empty-response
+ *   retry, although the delivery-owed rollout gate is off on the local Host,
  * - empty-response / missing-SendToUser retries stay bounded per turn (`maxEmptyResponseRetriesPerTurn`),
  * - `OutputTokensLimitExceededError` (`length`) retries are bounded per step (`maxOutputTokenRetriesPerStep`)
  *   and surface the original truncation error rather than a generic `step-retries` failure.
@@ -605,6 +681,36 @@ export function wrapActionHandler(
     return tail;
   };
 
+  // The current turn's messages, from the latest user or system message on.
+  const readTurnExecutorMessages = rootPromptExecutor => {
+    if (typeof rootPromptExecutor?.innerToolExecutor?.getMessages === 'function') {
+      const plain = rootPromptExecutor.innerToolExecutor.getMessages();
+      return Array.isArray(plain) ? plain : [];
+    }
+    const raw = typeof rootPromptExecutor?.getMessages === 'function' ? rootPromptExecutor.getMessages() : undefined;
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    // A redacted reminder that is not recognized here only shortens the slice, which
+    // can hide an earlier delivery but never earlier work after it.
+    let start = 0;
+    for (let index = raw.length - 1; index >= 0; index--) {
+      const message = asCoreMessage(raw[index]);
+      if (!message || isInjectedReminderMessage(message)) continue;
+      if (message.role === 'user' || message.role === 'system') {
+        start = index;
+        break;
+      }
+    }
+    const slice = raw.slice(start);
+    if (typeof fromRedactedCoreMessages === 'function' && PrivacyCapability?.UNSAFE_ALWAYS_ALLOWED !== undefined) {
+      try {
+        return fromRedactedCoreMessages(slice, PrivacyCapability.UNSAFE_ALWAYS_ALLOWED);
+      } catch {
+        return slice;
+      }
+    }
+    return slice;
+  };
+
   const wrapStepMethod = methodName => {
     const originalMethod = ActionHandler.prototype[methodName];
     ActionHandler.prototype[methodName] = async function wrappedStepMethod(
@@ -613,13 +719,32 @@ export function wrapActionHandler(
       rootPromptExecutor,
       ...rest
     ) {
-      const maskDeliveryForStep =
+      const delivered =
         turn != null &&
         typeof turn.hasSendMessageCall === 'function' &&
-        turn.hasSendMessageCall() === true &&
-        hasTrailingNonDeliveryToolResult(readTrailingExecutorMessages(rootPromptExecutor));
-      if (!maskDeliveryForStep) {
+        turn.hasSendMessageCall() === true;
+      if (!delivered) {
         return originalMethod.call(this, parentCtx, turn, rootPromptExecutor, ...rest);
+      }
+      const maskDeliveryForStep = hasTrailingNonDeliveryToolResult(readTrailingExecutorMessages(rootPromptExecutor));
+      if (!maskDeliveryForStep) {
+        // The original step counts a SendToUser as delivery only under the
+        // sand_send_message_delivery_owed rollout gate, which is off here. With the
+        // empty-response retry on, a reply ending quietly after its SendToUser was then
+        // answered with "Please continue" and one more model request. When nothing in
+        // the turn is left unreported, the delivery counts for this step.
+        const flags = this.config?.featureFlags;
+        if (flags?.enableEmptyResponseRetry !== true || flags.sandSendMessageDeliveryOwed !== false ||
+          !hasDeliveredEverything(readTurnExecutorMessages(rootPromptExecutor))) {
+          return originalMethod.call(this, parentCtx, turn, rootPromptExecutor, ...rest);
+        }
+        const stepFlags = { ...flags, sandSendMessageDeliveryOwed: true };
+        this.config.featureFlags = stepFlags;
+        try {
+          return await originalMethod.call(this, parentCtx, turn, rootPromptExecutor, ...rest);
+        } finally {
+          if (this.config.featureFlags === stepFlags) this.config.featureFlags = flags;
+        }
       }
       const hadOwn = Object.prototype.hasOwnProperty.call(turn, 'hasSendMessageCall');
       const previousDescriptor = hadOwn ? Object.getOwnPropertyDescriptor(turn, 'hasSendMessageCall') : undefined;

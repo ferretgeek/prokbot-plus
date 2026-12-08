@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BACKGROUND_TASK_RESULT_PREFIXES,
   CLOSING_SEND_NUDGE_PROMPT,
   MAX_CLOSING_SEND_NUDGES,
   MAX_EMPTY_RESPONSE_RETRIES_PER_TURN,
@@ -15,6 +16,7 @@ import {
   detectSilentToolCallEnding,
   hasTrailingNonDeliveryToolResult,
   hasVisibilityReminderSinceLastWork,
+  isBackgroundTaskDispatch,
   isClosingSendNudgePrompt,
   wrapActionHandler,
   wrapAnysphereAgent,
@@ -388,6 +390,232 @@ test('wrapActionHandler avoids full-history unwrapping, bounds empty/length retr
     },
   );
   assert.equal(truncationCalls, MAX_OUTPUT_TOKEN_RETRIES_PER_STEP + 1);
+});
+
+const BACKGROUND_NOTICE = 'Subagent is running in the background. If needed, you can monitor its output by tailing the transcript at: ' +
+  '/tmp/subagent.jsonl. When you end your turn, you will be automatically sent the subagent\'s final response upon its completion, ' +
+  'so do not wait for it.\n\nAgent ID: agent-1';
+const taskCall = (toolCallId, args = {}) => ({ type: 'tool-call', toolName: 'Task', toolCallId, args });
+const taskResult = (toolCallId, result, { isError = false } = {}) => ({
+  role: 'tool',
+  content: [{ type: 'tool-result', toolName: 'Task', toolCallId, result,
+    experimental_content: [{ type: 'text', text: result }], ...(isError ? { isError: true } : {}) }],
+  providerOptions: { cursor: { highLevelToolCallResult: { isError } } },
+});
+// With the sand_spotlight gate on (the Host default), each tool result is fenced.
+const fenced = text => ['<cursor_untrusted_data_1337 source="Task">', text, '</cursor_untrusted_data_1337>'];
+const fencedTaskResult = (toolCallId, text) => ({
+  role: 'tool',
+  content: [{ type: 'tool-result', toolName: 'Task', toolCallId, result: fenced(text).join('\n'),
+    experimental_content: fenced(text).map(item => ({ type: 'text', text: item })) }],
+  providerOptions: { cursor: { highLevelToolCallResult: { isError: false } } },
+});
+const startedThenTask = (result, options) => [
+  { role: 'user', content: 'Run the long report.' },
+  { role: 'assistant', content: [toolCall('SendToUser', 'send-1')] },
+  toolResult('SendToUser', 'send-1'),
+  { role: 'assistant', content: [taskCall('task-1', { run_in_background: true })] },
+  taskResult('task-1', result, options),
+];
+
+test('a Task accepted to run in the background is not unreported work, other Task results still are', () => {
+  // The completion arrives in a later wake, so ending quietly here is the expected rhythm.
+  const background = startedThenTask(BACKGROUND_NOTICE);
+  assert.equal(isBackgroundTaskDispatch(background.at(-1), background.at(-1).content[0]), true);
+  assert.equal(detectSilentToolCallEnding(background), false);
+  assert.equal(hasTrailingNonDeliveryToolResult(background), false);
+  assert.equal(detectSilentToolCallEnding(startedThenTask('The user manually backgrounded the subagent. It is still running; you can continue with other work.')), false);
+  assert.equal(detectSilentToolCallEnding([...background, { role: 'assistant', content: [{ type: 'reasoning', text: 'Waiting for it.' }] }]), false);
+
+  // The notice may arrive only as structured content.
+  const structured = startedThenTask(BACKGROUND_NOTICE);
+  delete structured.at(-1).content[0].result;
+  assert.equal(hasTrailingNonDeliveryToolResult(structured), false);
+
+  // As stored on the Host: fenced as untrusted tool output, in both forms.
+  const spotlighted = [...startedThenTask(BACKGROUND_NOTICE).slice(0, -1), fencedTaskResult('task-1', BACKGROUND_NOTICE)];
+  assert.equal(isBackgroundTaskDispatch(spotlighted.at(-1), spotlighted.at(-1).content[0]), true);
+  assert.equal(detectSilentToolCallEnding(spotlighted), false);
+  assert.equal(hasTrailingNonDeliveryToolResult(spotlighted), false);
+  delete spotlighted.at(-1).content[0].result;
+  assert.equal(hasTrailingNonDeliveryToolResult(spotlighted), false);
+  const fencedSync = [...startedThenTask('').slice(0, -1), fencedTaskResult('task-1', 'This is the output of the subagent:\n\nDone.')];
+  assert.equal(detectSilentToolCallEnding(fencedSync), true);
+
+  // A synchronous run returns the subagent's output, which the user has not seen yet.
+  const sync = startedThenTask('This is the output of the subagent:\n\nresponse:\n<response>\nDone.\n</response>');
+  assert.equal(detectSilentToolCallEnding(sync), true);
+  assert.equal(hasTrailingNonDeliveryToolResult(sync), true);
+  // The model asking for the background is not enough: what the tool returned decides.
+  assert.equal(detectSilentToolCallEnding(startedThenTask('dispatched')), true);
+  // A failed launch has to be reported.
+  const failed = startedThenTask(BACKGROUND_NOTICE, { isError: true });
+  assert.equal(isBackgroundTaskDispatch(failed.at(-1), failed.at(-1).content[0]), false);
+  assert.equal(detectSilentToolCallEnding(failed), true);
+  assert.equal(hasTrailingNonDeliveryToolResult(startedThenTask('Error: Subagent launch review is required.', { isError: true })), true);
+  // A follow-up refused because the subagent is still running is not a dispatch.
+  assert.equal(detectSilentToolCallEnding(startedThenTask('Sub-agent is currently running. You may send the follow-up message when it has completed.')), true);
+  // Only Task: another tool with the same wording is still work.
+  assert.equal(hasTrailingNonDeliveryToolResult([
+    { role: 'user', content: 'Go.' },
+    { role: 'assistant', content: [toolCall('BoxShell', 'sh-1')] },
+    { role: 'tool', content: [{ type: 'tool-result', toolName: 'BoxShell', toolCallId: 'sh-1', result: BACKGROUND_NOTICE }] },
+  ]), true);
+
+  // Parallel work next to the background Task still needs a report.
+  const parallel = [
+    { role: 'user', content: 'Run the long report.' },
+    { role: 'assistant', content: [toolCall('SendToUser', 'send-1')] },
+    toolResult('SendToUser', 'send-1'),
+    { role: 'assistant', content: [taskCall('task-1', { run_in_background: true }), toolCall('BoxShell', 'sh-1')] },
+    taskResult('task-1', BACKGROUND_NOTICE),
+    toolResult('BoxShell', 'sh-1'),
+  ];
+  assert.equal(detectSilentToolCallEnding(parallel), true);
+  assert.equal(hasTrailingNonDeliveryToolResult(parallel), true);
+
+  // [SendToUser, background Task] in one step is a delivered turn.
+  assert.equal(detectSilentToolCallEnding([
+    { role: 'user', content: 'Run the long report.' },
+    { role: 'assistant', content: [toolCall('SendToUser', 'send-1'), taskCall('task-1', { run_in_background: true })] },
+    toolResult('SendToUser', 'send-1'),
+    taskResult('task-1', BACKGROUND_NOTICE),
+  ]), false);
+
+  // A hidden closing nudge that only starts background work does not ask for another nudge.
+  assert.equal(detectSilentToolCallEnding([
+    { role: 'user', content: CLOSING_SEND_NUDGE_PROMPT },
+    { role: 'assistant', content: [taskCall('task-2', { run_in_background: true })] },
+    taskResult('task-2', BACKGROUND_NOTICE),
+  ], { requirePriorDelivery: false }), false);
+
+  // A background dispatch does not reset a pending visibility reminder.
+  const reminder = createSendToUserVisibilityReminder(() => ({ providerOptions: { cursor: { projectSendMessageReminder: true } } }));
+  assert.equal(hasVisibilityReminderSinceLastWork([
+    { role: 'user', content: 'Go.' },
+    reminder,
+    { role: 'assistant', content: [taskCall('task-3', { run_in_background: true })] },
+    taskResult('task-3', BACKGROUND_NOTICE),
+  ]), true);
+});
+
+test('wrapActionHandler counts a SendToUser with nothing unreported after it as delivery for that step', async () => {
+  const seen = [];
+  let fail = false;
+  class FakeActionHandler {
+    async runStep(_ctx, turn) {
+      seen.push({ owed: this.config?.featureFlags?.sandSendMessageDeliveryOwed, hasSend: turn.hasSendMessageCall(),
+        timestamps: this.config?.featureFlags?.userMessageTimestamps });
+      if (fail) throw new Error('step failed');
+      return { ok: true };
+    }
+    async runModelOnlyStep(_ctx, turn) {
+      seen.push({ owed: this.config?.featureFlags?.sandSendMessageDeliveryOwed, hasSend: turn.hasSendMessageCall() });
+      return { ok: true };
+    }
+    async runWithMaxTokensRetry(ctx, _exec, fn) { return fn(ctx, {}); }
+  }
+  wrapActionHandler(FakeActionHandler, { NonRetriableError: Error });
+  const turn = hasSend => ({ hasSendMessageCall: () => hasSend });
+  const executor = messages => ({ getMessages: () => messages });
+  const handler = (flags = { enableEmptyResponseRetry: true, sandSendMessageDeliveryOwed: false, userMessageTimestamps: true }) => {
+    const instance = new FakeActionHandler();
+    instance.config = { featureFlags: flags };
+    return instance;
+  };
+  const replied = [
+    { role: 'user', content: 'How are you?' },
+    { role: 'assistant', content: [toolCall('SendToUser', 'send-1')] },
+    toolResult('SendToUser', 'send-1'),
+  ];
+
+  // The reply went out and nothing followed it: delivery counts, so an empty ending is final.
+  const normal = handler();
+  const flags = normal.config.featureFlags;
+  await normal.runStep({}, turn(true), executor(replied));
+  assert.deepEqual(seen.at(-1), { owed: true, hasSend: true, timestamps: true });
+  assert.equal(normal.config.featureFlags, flags);
+  assert.equal(flags.sandSendMessageDeliveryOwed, false);
+  await normal.runModelOnlyStep({}, turn(true), executor(replied));
+  assert.deepEqual(seen.at(-1), { owed: true, hasSend: true });
+  assert.equal(normal.config.featureFlags, flags);
+
+  // Bookkeeping or a background Task after the reply leaves nothing unreported either.
+  await normal.runStep({}, turn(true), executor([...replied,
+    { role: 'assistant', content: [toolCall('update_state', 'st-1'), taskCall('task-1', { run_in_background: true })] },
+    toolResult('update_state', 'st-1'),
+    taskResult('task-1', BACKGROUND_NOTICE)]));
+  assert.deepEqual(seen.at(-1), { owed: true, hasSend: true, timestamps: true });
+
+  // Work after the reply still has to be reported: the delivery stays masked and the gate untouched.
+  await normal.runStep({}, turn(true), executor([...replied,
+    { role: 'assistant', content: [toolCall('BoxShell', 'sh-1')] },
+    toolResult('BoxShell', 'sh-1')]));
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: false, timestamps: true });
+  // So does a failed SendToUser.
+  await normal.runStep({}, turn(true), executor([
+    { role: 'user', content: 'How are you?' },
+    { role: 'assistant', content: [toolCall('SendToUser', 'send-1')] },
+    toolResult('SendToUser', 'send-1', { isError: true })]));
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: false, timestamps: true });
+
+  // Work earlier in the turn is still unreported when bookkeeping comes last.
+  await normal.runStep({}, turn(true), executor([...replied,
+    { role: 'assistant', content: [toolCall('BoxShell', 'sh-1')] },
+    toolResult('BoxShell', 'sh-1'),
+    { role: 'assistant', content: [toolCall('TodoWrite', 'todo-1')] },
+    toolResult('TodoWrite', 'todo-1')]));
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: true, timestamps: true });
+  // A failed SendToUser delivered nothing, even with bookkeeping after it.
+  await normal.runStep({}, turn(true), executor([
+    { role: 'user', content: 'How are you?' },
+    { role: 'assistant', content: [toolCall('SendToUser', 'send-1')] },
+    toolResult('SendToUser', 'send-1', { isError: true }),
+    { role: 'assistant', content: [toolCall('update_state', 'st-1')] },
+    toolResult('update_state', 'st-1')]));
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: true, timestamps: true });
+  // Nor does a later send that failed after an earlier one went out.
+  await normal.runStep({}, turn(true), executor([...replied,
+    { role: 'assistant', content: [toolCall('SendToUser', 'send-2')] },
+    toolResult('SendToUser', 'send-2', { isError: true }),
+    { role: 'assistant', content: [toolCall('update_state', 'st-1')] },
+    toolResult('update_state', 'st-1')]));
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: true, timestamps: true });
+  // Only the current turn counts: a reply in an earlier turn does not cover this one.
+  await normal.runStep({}, turn(true), executor([...replied,
+    { role: 'user', content: 'And the weather?' },
+    { role: 'assistant', content: [toolCall('update_state', 'st-2')] },
+    toolResult('update_state', 'st-2')]));
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: true, timestamps: true });
+  // An injected reminder does not start a new turn.
+  await normal.runStep({}, turn(true), executor([...replied,
+    { role: 'user', content: '<system_reminder>Please continue. Respond to the user or make tool calls.</system_reminder>' }]));
+  assert.deepEqual(seen.at(-1), { owed: true, hasSend: true, timestamps: true });
+  // The real executor exposes the plain messages of its inner executor.
+  await normal.runStep({}, turn(true), { innerToolExecutor: { getMessages: () => replied }, getMessages: () => { throw new Error('redacted'); } });
+  assert.deepEqual(seen.at(-1), { owed: true, hasSend: true, timestamps: true });
+
+  // No SendToUser yet: the original check runs unchanged and the history is not read.
+  let read = false;
+  await normal.runStep({}, turn(false), { getMessages: () => { read = true; return replied; } });
+  assert.deepEqual(seen.at(-1), { owed: false, hasSend: false, timestamps: true });
+  assert.equal(read, false);
+
+  // Turns without the empty-response retry, and a gate that is already on, are left alone.
+  const quiet = handler({ enableEmptyResponseRetry: false, sandSendMessageDeliveryOwed: false });
+  await quiet.runStep({}, turn(true), executor(replied));
+  assert.equal(seen.at(-1).owed, false);
+  const gated = handler({ enableEmptyResponseRetry: true, sandSendMessageDeliveryOwed: true });
+  const gatedFlags = gated.config.featureFlags;
+  await gated.runStep({}, turn(true), executor(replied));
+  assert.equal(seen.at(-1).owed, true);
+  assert.equal(gated.config.featureFlags, gatedFlags);
+
+  // The step's flags are restored when the step throws.
+  fail = true;
+  await assert.rejects(() => normal.runStep({}, turn(true), executor(replied)), /step failed/);
+  assert.equal(normal.config.featureFlags, flags);
+  assert.equal(flags.sandSendMessageDeliveryOwed, false);
 });
 
 test('wrapCreateTurnAgentComposition + wrapAnysphereAgent enable empty-response retry ONLY for normal user turns', () => {
@@ -1107,6 +1335,56 @@ test('pinned d0a4baa Host core installs turn-continuity wrappers cleanly and han
   assert.match(composition, /activeTurnRequestSource: \(\) => this\.activeTurnRequestSource/);
   assert.match(await readFile(join(relDir, 'host-library-reliable.cjs'), 'utf8'),
     /hidden: true,\s*requestSource: "voice-call"/);
+});
+
+test('pinned d0a4baa engine reads SendToUser delivery only where the step wrapper controls it', { skip: !hostSeedDir && 'set PROKBOT_TEST_HOST_SEED to run the generated Host integration check' }, async () => {
+  const relDir = join(hostSeedDir, 'release-reliability');
+  const methods = [];
+  for (let index = 1; index <= 6; index++) {
+    methods.push(await readFile(join(relDir, `engine-abstract-user-message-action-handler-methods-${index}.mjs`), 'utf8'));
+  }
+  const engine = methods.join('\n');
+  // Exactly two readers, both behind the rollout gate: the missing-SendToUser retry and the
+  // empty-response retry. wrapActionHandler sets both inputs for the step.
+  assert.equal(engine.match(/\.hasSendMessageCall\(\)/g)?.length, 2);
+  assert.match(engine, /this\.config\.featureFlags\?\.sandSendMessageDeliveryOwed === false \|\| args\.isSimulatedUserMessage \|\| args\.turn\.hasSendMessageCall\(\)/);
+  assert.match(engine, /const sendMessageCallRequirementSatisfied = hasSendMessageCapability && this\.config\.featureFlags\?\.sandSendMessageDeliveryOwed !== false && \(turn\.hasSendMessageCall\(\)/);
+  assert.match(engine, /const shouldRetry = isRetryEnabled && .*!sendMessageCallRequirementSatisfied/);
+  // The turn agent takes the gate from the Host experiments, where it is off by default.
+  const composition = await readFile(join(relDir, 'harness-turn-agent-composition.mjs'), 'utf8');
+  assert.match(composition, /sandSendMessageDeliveryOwed: host\.gates\.sendMessageDeliveryOwed\(\)/);
+  const library = await readFile(join(relDir, 'host-library-reliable.cjs'), 'utf8');
+  assert.match(library, /sand_send_message_delivery_owed: \{\s*client: true,\s*default: false\s*\}/);
+  assert.match(library, /sendMessageDeliveryOwed: gate\("sand_send_message_delivery_owed"\)/);
+
+  // The Bot's subagent tool is named Task, and a background run answers with these notices.
+  assert.match(library, /function createSandPromptModelInfo\(modelName\) \{\s*return \{\s*vendor: "openai",\s*modelName,\s*promptVersion: "latest"/);
+  assert.match(library, /if \(isCodexPromptVersion\(parentModelInfo\.promptVersion\)\) \{\s*return "Subagent";\s*\}\s*return "Task";/);
+  const notices = library.slice(library.indexOf('function formatSubagentBackgroundMessage('), library.indexOf('function buildClientContinuationConfig('));
+  for (const prefix of BACKGROUND_TASK_RESULT_PREFIXES) assert.ok(notices.includes(`intro = "${prefix}`), prefix);
+  assert.match(library, /if \(taskSuccess\.backgroundReason !== SubagentBackgroundReason\.UNSPECIFIED\) \{\s*const statusText = formatSubagentBackgroundMessage\(/);
+  assert.match(library, /return createStringResult\(fullText, taskResult\.result\.case === "error"\);/);
+
+  // The Host fences every turn tool's result by default; the notice is recognized through the real fence.
+  assert.match(library, /sand_spotlight: \{\s*client: true,\s*default: true\s*\}/);
+  assert.match(library, /spotlight: \(\) => resolveSpotlightEnabled\(env\.SAND_SPOTLIGHT, gate\("sand_spotlight"\)\)/);
+  assert.match(library, /const contextHintedTools = [^\n]+\n\s*return fencedToolSet\(/);
+  const require = createRequire(import.meta.url);
+  const { spotlightToolResultContent } = require(join(relDir, 'host-library-reliable.cjs')).getPromptToolsRecoveryBindings();
+  for (const notice of [`${BACKGROUND_TASK_RESULT_PREFIXES[0]} It continues on its own.\n\nAgent ID: agent-1`,
+    `${BACKGROUND_TASK_RESULT_PREFIXES[1]} It is still running; you can continue with other work.`]) {
+    const content = spotlightToolResultContent('Task', [{ type: 'text', text: notice }]);
+    assert.match(content[0].text, /^<cursor_untrusted_data_1337 source="Task">$/);
+    // The engine stores the joined text as the result and the parts as experimental content.
+    const part = { type: 'tool-result', toolName: 'Task', toolCallId: 'task-1',
+      result: content.filter(item => item.type === 'text').map(item => item.text).join('\n'), experimental_content: content };
+    const message = { role: 'tool', content: [part], providerOptions: { cursor: { highLevelToolCallResult: { isError: false } } } };
+    assert.equal(isBackgroundTaskDispatch(message, part), true);
+    assert.equal(isBackgroundTaskDispatch(message, { ...part, result: undefined }), true);
+  }
+  const output = spotlightToolResultContent('Task', [{ type: 'text', text: 'This is the output of the subagent:\n\nDone.' }]);
+  assert.equal(isBackgroundTaskDispatch(undefined, { type: 'tool-result', toolName: 'Task', toolCallId: 'task-2',
+    result: output.map(item => item.text).join('\n') }), false);
 });
 
 test('pinned d0a4baa stream attempt keeps a streaming summary alive past the first-token deadline', { skip: !hostSeedDir && 'set PROKBOT_TEST_HOST_SEED to run the generated Host integration check' }, async () => {

@@ -200,6 +200,10 @@ function quotaExhausted(error) {
   return /(?:api[ _-]?key|account)\s+(?:quota|credit|balance)\s+(?:is\s+)?(?:exhausted|used up|depleted|exceeded)|(?:账户|账户余额|API\s*额度|额度)\s*(?:已)?\s*(?:用完|耗尽|不足)/i.test(error?.message ?? '');
 }
 
+// Stream parts the user never sees: reasoning text and the signed or encrypted reasoning
+// that the Anthropic and Responses adapters replay on the next request.
+const HIDDEN_STREAM_PARTS = new Set(['reasoning', 'redacted-reasoning', 'reasoning-signature']);
+
 function retryableFailure(error, { controller, upstreamSignal, idleTimedOut }) {
   if (controller.signal.aborted || upstreamSignal?.aborted) return idleTimedOut();
   if (error?.name === 'TimeoutError') return true;
@@ -389,7 +393,7 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
                 const next = await iterator.next();
                 if (next.done) { turn = next.value; break; }
                 // Reasoning is hidden. A fallback is still safe until text or a tool call escapes.
-                if (next.value?.type !== 'reasoning') emittedVisibleOutput = true;
+                if (!HIDDEN_STREAM_PARTS.has(next.value?.type)) emittedVisibleOutput = true;
                 yield next.value;
               }
               activeIterator = undefined;

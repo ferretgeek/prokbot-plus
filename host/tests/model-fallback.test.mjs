@@ -242,3 +242,88 @@ test('a temporary quota 429 still reaches a same-key fallback', async () => {
   await Array.fromAsync(result.fullStream);
   assert.deepEqual(requests, ['primary', 'other']);
 });
+
+const sse = (format, events) => events.map(event => format === 'anthropic'
+  ? `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n` : `data: ${JSON.stringify(event)}\n\n`).join('');
+// The connection resets after the given events, the way undici reports a dropped body.
+function resetAfter(body) {
+  const bytes = new TextEncoder().encode(body);
+  let sent = false;
+  return new Response(new ReadableStream({ pull(controller) {
+    if (!sent) { sent = true; controller.enqueue(bytes); return; }
+    controller.error(Object.assign(new TypeError('terminated'), { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) }));
+  } }), { headers: { 'content-type': 'text/event-stream' } });
+}
+const backupReply = {
+  anthropic: sse('anthropic', [
+    { type: 'message_start', message: { id: 'msg_backup', model: 'backup', usage: { input_tokens: 1, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'recovered' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+    { type: 'message_stop' },
+  ]),
+  'openai-responses': sse('openai-responses', [
+    { type: 'response.created', response: { id: 'resp_backup', model: 'backup' } },
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'msg_1', delta: 'recovered' },
+    { type: 'response.completed', response: { id: 'resp_backup', model: 'backup', status: 'completed',
+      output: [{ type: 'message', id: 'msg_1', status: 'completed', content: [{ type: 'output_text', text: 'recovered' }] }],
+      usage: { input_tokens: 1, output_tokens: 1 } } },
+  ]),
+};
+const anthropicStart = { type: 'message_start', message: { id: 'msg_primary', model: 'primary', usage: { input_tokens: 1, output_tokens: 0 } } };
+const responsesStart = { type: 'response.created', response: { id: 'resp_primary', model: 'primary' } };
+const encryptedReasoning = summary => ({ type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1',
+  status: 'completed', summary: summary ? [{ type: 'summary_text', text: summary }] : [], encrypted_content: 'primary-encrypted' } });
+
+async function dropAfter(format, events) {
+  const requests = [], fallbacks = [];
+  const model = createModelSession({ baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary',
+    apiFormat: format, idleTimeoutMs: 1_000, onFallback: event => fallbacks.push(event),
+    fetchImpl: async url => {
+      requests.push(url);
+      return requests.length === 1 ? resetAfter(sse(format, events)) : new Response(backupReply[format]);
+    },
+    selectRequest: () => ({ model: 'primary', apiFormat: format, fallbacks: [
+      { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: format, model: 'backup' },
+    ] }) });
+  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
+  const parts = [];
+  let error;
+  try { for await (const part of result.fullStream) parts.push(part); } catch (caught) { error = caught; }
+  const response = error ? undefined : await result.response;
+  return { requests: requests.length, fallbacks: fallbacks.length, parts, error, response };
+}
+
+test('signed or encrypted reasoning alone does not stop a dropped stream from reaching the fallback', async () => {
+  for (const [format, events] of [
+    ['anthropic', [anthropicStart, { type: 'content_block_start', index: 0, content_block: { type: 'redacted_thinking', data: 'primary-encrypted' } }]],
+    ['anthropic', [anthropicStart,
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'thinking' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'primary-signature' } },
+      { type: 'content_block_stop', index: 0 }]],
+    ['openai-responses', [responsesStart, encryptedReasoning()]],
+    ['openai-responses', [responsesStart,
+      { type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'rs_1', summary_index: 0, delta: 'thinking' },
+      encryptedReasoning('thinking')]],
+  ]) {
+    const { requests, fallbacks, parts, error, response } = await dropAfter(format, events);
+    assert.equal(error, undefined, format);
+    assert.equal(requests, 2, format);
+    assert.equal(fallbacks, 1, format);
+    assert.ok(parts.some(part => part.type === 'redacted-reasoning' || part.type === 'reasoning-signature'), format);
+    assert.deepEqual(parts.filter(part => part.type === 'text-delta').map(part => part.textDelta), ['recovered'], format);
+    // The reply recorded for the next request holds only the fallback's content.
+    assert.deepEqual(response.messages[0].content, [{ type: 'text', text: 'recovered' }], format);
+  }
+});
+
+test('a stream that already showed text is not replayed on a fallback', async () => {
+  const { requests, fallbacks, error } = await dropAfter('anthropic', [anthropicStart,
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } }]);
+  assert.match(error?.message ?? '', /terminated/);
+  assert.equal(requests, 1);
+  assert.equal(fallbacks, 0);
+});
