@@ -1,7 +1,7 @@
 // Anthropic Messages API format for the configured model.
 // The original Harness speaks AI SDK CoreMessages; this module translates them to
 // POST /v1/messages and back, keeping images, documents, tool results and signed thinking.
-import { explicitEffort, fileKind, fileText, mediaUrl, messageParts, ModelRequestError, parseDataUrl, parseEvent,
+import { explicitEffort, fileKind, fileText, hasBufferedToolProgress, mediaUrl, messageParts, ModelRequestError, parseDataUrl, parseEvent,
   parseToolArguments, postWithFallback, providerError, readSse, reasoningOrigin, reasoningProviderOptions, replayRejected,
   streamToolCalls, textValue, toolSchema, unsupportedFileNote } from './model-common.mjs';
 
@@ -216,7 +216,7 @@ const OPTIONAL = ['fallbacks', 'thinking.display', 'output_config'];
 /** One streamed Messages API turn; yields Harness stream parts and returns the assembled message. */
 export async function* anthropicTurn(context) {
   const { fetchImpl, endpoint, apiKey, headers, model, messages, tools, effort, maxTokens, signal, waitForIO, state,
-    providerId, notifyRequest, onModel, onId, onUsage } = context;
+    providerId, notifyRequest, onModel, onId, onUsage, onToolProgress } = context;
   const anthropicTools = convertAnthropicTools(tools);
   let replayed = false;
   const { http } = await postWithFallback({ fetchImpl, url: endpoint, apiKey, signal, waitForIO, state, optional: OPTIONAL,
@@ -265,6 +265,7 @@ export async function* anthropicTurn(context) {
         blocks.set(event.index, { type: 'redacted-reasoning', data: block.data ?? '' });
         if (block.data) yield { type: 'redacted-reasoning', data: block.data, ...reasoningOptions() };
       } else if (block.type === 'tool_use') {
+        if (blocks.has(event.index)) throw new ModelRequestError('Duplicate model content block');
         blocks.set(event.index, { type: 'tool-use', id: block.id ?? '', name: block.name ?? '', input: block.input, json: '' });
       }
     } else if (event.type === 'content_block_delta') {
@@ -279,7 +280,15 @@ export async function* anthropicTurn(context) {
       } else if (delta.type === 'signature_delta' && block.type === 'reasoning') {
         block.signature += delta.signature ?? '';
       } else if (delta.type === 'input_json_delta' && block.type === 'tool-use') {
-        block.json += delta.partial_json ?? '';
+        if (delta.partial_json !== undefined && delta.partial_json !== null && typeof delta.partial_json !== 'string') {
+          throw new ModelRequestError('Invalid model tool arguments');
+        }
+        const chunk = delta.partial_json ?? '';
+        block.json += chunk;
+        if (typeof block.id === 'string' && block.id.length > 0 && typeof block.name === 'string' && block.name.length > 0 &&
+            hasBufferedToolProgress(chunk)) {
+          onToolProgress?.();
+        }
       }
     } else if (event.type === 'content_block_stop') {
       const block = blocks.get(event.index);

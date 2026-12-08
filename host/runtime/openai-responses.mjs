@@ -1,8 +1,8 @@
 // OpenAI Responses format (POST /v1/responses), used statelessly: store=false, with
 // encrypted reasoning carried in the conversation instead of on the server.
 import { createHash } from 'node:crypto';
-import { explicitEffort, fileKind, fileText, mediaUrl, messageParts, ModelRequestError, parseEvent, parseToolArguments,
-  postWithFallback, providerError, readSse, reasoningOrigin, reasoningProviderOptions, replayRejected, streamToolCalls,
+import { explicitEffort, fileKind, fileText, hasBufferedToolProgress, mediaUrl, messageParts, ModelRequestError, parseEvent,
+  parseToolArguments, postWithFallback, providerError, readSse, reasoningOrigin, reasoningProviderOptions, replayRejected, streamToolCalls,
   textValue, toolSchema, unsupportedFileNote } from './model-common.mjs';
 
 export const FORMAT = 'openai-responses';
@@ -171,7 +171,7 @@ function incomplete(reason) {
 /** One streamed Responses turn; yields Harness stream parts, returns the assembled message. */
 export async function* responsesTurn(context) {
   const { fetchImpl, endpoint, apiKey, headers, model, messages, tools, effort, efforts, maxTokens, signal, waitForIO, state,
-    providerId, notifyRequest, onModel, onId, onUsage } = context;
+    providerId, notifyRequest, onModel, onId, onUsage, onToolProgress } = context;
   const functions = convertResponsesTools(tools);
   let replayed = 0, inlineImages = false;
   const { http } = await postWithFallback({ fetchImpl, url: endpoint, apiKey, signal, waitForIO, state, optional: OPTIONAL,
@@ -219,6 +219,7 @@ export async function* responsesTurn(context) {
   };
   // Both output_item.done and response.completed.output can carry the same full item.
   // Append only previously unseen text; never replace a streamed identity or replay a signature.
+  const hasToolIdentity = entry => typeof entry.callId === 'string' && entry.callId.length > 0 && validFunctionName(entry.name);
   function* finishItem(index, snapshot) {
     if (!snapshot?.type) throw new ModelRequestError('Missing model output item');
     const entry = item(index, snapshot.type, snapshot.id);
@@ -237,7 +238,9 @@ export async function* responsesTurn(context) {
       entry.name ??= snapshot.name; entry.callId ??= snapshot.call_id;
       if (typeof snapshot.arguments === 'string') {
         if (!snapshot.arguments.startsWith(entry.arguments)) throw new ModelRequestError('Conflicting model tool arguments');
+        const suffix = snapshot.arguments.slice(entry.arguments.length);
         entry.arguments = snapshot.arguments;
+        if (hasToolIdentity(entry) && hasBufferedToolProgress(suffix)) onToolProgress?.();
       }
     } else if (entry.type === 'reasoning') {
       const priorSummary = entry.summary.filter(Boolean).join('\n\n'), prior = priorSummary || entry.reasoning;
@@ -268,7 +271,15 @@ export async function* responsesTurn(context) {
         const entry = item(event.output_index, event.item?.type, event.item?.id);
         if (entry.added) throw new ModelRequestError('Duplicate model output item');
         Object.assign(entry, { added: true, name: event.item?.name, callId: event.item?.call_id, phase: event.item?.phase });
-        if (event.item?.arguments) entry.arguments = event.item.arguments;
+        if (event.item?.arguments !== undefined && event.item?.arguments !== null) {
+          if (typeof event.item.arguments !== 'string') throw new ModelRequestError('Invalid model tool arguments');
+          if (event.item.arguments) {
+            if (entry.arguments && !event.item.arguments.startsWith(entry.arguments)) throw new ModelRequestError('Conflicting model tool arguments');
+            const suffix = event.item.arguments.slice(entry.arguments.length);
+            entry.arguments = event.item.arguments;
+            if (entry.type === 'function_call' && hasToolIdentity(entry) && hasBufferedToolProgress(suffix)) onToolProgress?.();
+          }
+        }
         break;
       }
       case 'response.reasoning_summary_text.delta': case 'response.reasoning_text.delta': {
@@ -291,9 +302,16 @@ export async function* responsesTurn(context) {
         yield { type: 'text-delta', textDelta: event.delta };
         break;
       }
-      case 'response.function_call_arguments.delta':
-        item(event.output_index, 'function_call', event.item_id).arguments += event.delta ?? '';
+      case 'response.function_call_arguments.delta': {
+        if (event.delta !== undefined && event.delta !== null && typeof event.delta !== 'string') {
+          throw new ModelRequestError('Invalid model tool arguments');
+        }
+        const entry = item(event.output_index, 'function_call', event.item_id);
+        const delta = event.delta ?? '';
+        entry.arguments += delta;
+        if (entry.added && hasToolIdentity(entry) && hasBufferedToolProgress(delta)) onToolProgress?.();
         break;
+      }
       case 'response.function_call_arguments.done':
         yield* finishItem(event.output_index, { type: 'function_call', id: event.item_id, name: event.name, arguments: event.arguments });
         break;

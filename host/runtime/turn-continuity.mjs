@@ -1,6 +1,7 @@
 // Sustained multi-step turn continuity and working-indicator helpers for the local Host.
 // Prevents premature silent stops after progress updates, tool results, or max-output truncation,
 // and keeps live session activity visible until a turn actually settles.
+import { REGISTER_BUFFERED_TOOL_PROGRESS } from './model-common.mjs';
 
 export const DELIVERY_TOOL_NAMES = new Set([
   'SendToUser',
@@ -483,6 +484,28 @@ export function wrapAnysphereAgent(AnysphereAgent) {
 
 export const SUMMARY_PROGRESS_INTERVAL_MS = 1000;
 
+function isUsableStreamWatchdog(streamWatchdog) {
+  return typeof streamWatchdog?.resetDeadline === 'function' &&
+    typeof streamWatchdog.getStreamOutputProduced === 'function';
+}
+
+function createWatchdogProgressReporter(streamWatchdog, { now = Date.now, intervalMs = SUMMARY_PROGRESS_INTERVAL_MS } = {}) {
+  let lastReset = -Infinity;
+  return ctx => {
+    try {
+      // A canceled attempt's stream must not extend the deadline of its replacement.
+      if (ctx?.canceled === true || ctx?.signal?.aborted === true) return;
+      if (streamWatchdog.getStreamOutputProduced()) return;
+      const at = now();
+      if (at - lastReset < intervalMs) return;
+      lastReset = at;
+      streamWatchdog.resetDeadline();
+    } catch {
+      // The watchdog only bounds the wait; it must never break the stream itself.
+    }
+  };
+}
+
 function isSummaryProgressPart(part) {
   return (part?.type === 'text-delta' || part?.type === 'reasoning') &&
     typeof part.textDelta === 'string' && part.textDelta.length > 0;
@@ -519,25 +542,10 @@ function tapSummaryStream(source, onProgress) {
  * once the attempt has produced output, the original deadline policy applies unchanged.
  */
 export function withSummaryStreamProgress(session, streamWatchdog, { now = Date.now, intervalMs = SUMMARY_PROGRESS_INTERVAL_MS } = {}) {
-  if (!session || typeof session.getExecutor !== 'function' ||
-    typeof streamWatchdog?.resetDeadline !== 'function' ||
-    typeof streamWatchdog.getStreamOutputProduced !== 'function') {
+  if (!session || typeof session.getExecutor !== 'function' || !isUsableStreamWatchdog(streamWatchdog)) {
     return session;
   }
-  let lastReset = -Infinity;
-  const progress = ctx => {
-    try {
-      // A canceled attempt's stream must not extend the deadline of its replacement.
-      if (ctx?.canceled === true || ctx?.signal?.aborted === true) return;
-      if (streamWatchdog.getStreamOutputProduced()) return;
-      const at = now();
-      if (at - lastReset < intervalMs) return;
-      lastReset = at;
-      streamWatchdog.resetDeadline();
-    } catch {
-      // The watchdog only bounds the wait; it must never break the summary itself.
-    }
-  };
+  const progress = createWatchdogProgressReporter(streamWatchdog, { now, intervalMs });
   const tapExecutor = executor => {
     if (!executor || typeof executor.stream !== 'function') return executor;
     const stream = executor.stream;
@@ -560,10 +568,59 @@ export function withSummaryStreamProgress(session, streamWatchdog, { now = Date.
 }
 
 /**
+ * The local model adapters buffer tool-call arguments until the stream's terminal marker
+ * so truncated or failed responses never execute partial tools or duplicate side effects.
+ * On a turn whose first output is a long tool call (such as SendToUser or Write) with no
+ * preceding text or reasoning summary, fullStream stays quiet until completion, so the
+ * Harness 150 s first-token watchdog could abort an actively streaming tool call.
+ *
+ * Non-whitespace buffered tool-argument deltas for identified tool calls now re-arm the turn
+ * deadline via a private callback on the stream result, without emitting early stream parts
+ * or marking stream output as produced. Heartbeats, empty metadata, whitespace-only deltas,
+ * true silence, and mid-stream stalls still time out unchanged; fallback and non-duplication
+ * invariants stay intact.
+ */
+export function withBufferedToolStreamProgress(session, streamWatchdog, { now = Date.now, intervalMs = SUMMARY_PROGRESS_INTERVAL_MS } = {}) {
+  if (!session || typeof session.getExecutor !== 'function' || !isUsableStreamWatchdog(streamWatchdog)) {
+    return session;
+  }
+  const tapExecutor = executor => {
+    if (!executor || typeof executor.stream !== 'function') return executor;
+    return new Proxy(executor, {
+      get(target, key, receiver) {
+        const value = Reflect.get(target, key, receiver);
+        if (key === 'stream' && typeof value === 'function') {
+          return function streamWithBufferedToolProgress(ctx, ...rest) {
+            const result = value.call(target, ctx, ...rest);
+            const register = result?.[REGISTER_BUFFERED_TOOL_PROGRESS];
+            if (typeof register === 'function') {
+              const progress = createWatchdogProgressReporter(streamWatchdog, { now, intervalMs });
+              register(() => progress(ctx));
+            }
+            return result;
+          };
+        }
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  };
+  return new Proxy(session, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver);
+      if ((key === 'getExecutor' || key === 'getExecutorWithoutResolvedModelTracking') && typeof value === 'function') {
+        return (...args) => tapExecutor(value.apply(target, args));
+      }
+      return value;
+    },
+  });
+}
+
+/**
  * Wrap createTurnAgentComposition so `enableEmptyResponseRetry` is enabled only for
  * normal user turns and kept disabled for subagents, `isSilenceAllowed` runs (automations,
- * background wakes, broadcasts), and group-member turns. Each turn's summary session reports streaming
- * progress to that turn's watchdog (withSummaryStreamProgress).
+ * background wakes, broadcasts), and group-member turns. Each turn's summary session and
+ * main agent session report streaming progress (summary deltas and buffered tool-call
+ * argument deltas) to that turn's watchdog.
  */
 export function wrapCreateTurnAgentComposition(originalCreateTurnAgentComposition) {
   if (typeof originalCreateTurnAgentComposition !== 'function') {
@@ -578,9 +635,13 @@ export function wrapCreateTurnAgentComposition(originalCreateTurnAgentCompositio
       ...composition,
       buildAgentForRun(sessions, boxConnection, turnScope, ...extra) {
         const enableEmptyResponseRetry = shouldEnableEmptyResponseRetry(host, turnScope);
+        const agentSession = sessions?.agent;
         const summarization = sessions?.summarization;
+        const tappedAgent = withBufferedToolStreamProgress(agentSession, turnScope?.streamWatchdog);
         const tappedSummarization = withSummaryStreamProgress(summarization, turnScope?.streamWatchdog);
-        const turnSessions = tappedSummarization === summarization ? sessions : { ...sessions, summarization: tappedSummarization };
+        const turnSessions = tappedAgent === agentSession && tappedSummarization === summarization
+          ? sessions
+          : { ...sessions, agent: tappedAgent, summarization: tappedSummarization };
         pendingRetryPolicyStack.push(enableEmptyResponseRetry);
         let agent;
         try {

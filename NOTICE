@@ -195,6 +195,17 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-08)
      so a slow summary that keeps streaming is no longer cut and restarted as
      a first-token stall; nothing reaches the chat and retry state is
      unchanged (withSummaryStreamProgress in turn-continuity.mjs).
+   - Non-whitespace buffered tool-call argument deltas for identified tool
+     calls on the main agent session re-arm the original turn first-token
+     deadline through a private callback on the stream result (at most once per
+     second, before any visible output is produced), so active tool-call
+     streaming across OpenAI Chat, OpenAI Responses and Anthropic Messages is
+     not falsely cut as a first-token stall while tool calls still wait for the
+     terminal marker and heartbeats, empty metadata, whitespace-only deltas,
+     unidentified or duplicate start frames, and real stalls keep timing out
+     unchanged (withBufferedToolStreamProgress in turn-continuity.mjs,
+     model-common.mjs, model-session.mjs, openai-chat.mjs,
+     openai-responses.mjs, anthropic-messages.mjs).
    - Webhook automation sync and rerun guard: read-only /internal/webhooks/state
      (without keys or prompts, polled at startup and every 30 s while idle)
      reconciles disabled and deleted webhooks against Bot-side automations and
