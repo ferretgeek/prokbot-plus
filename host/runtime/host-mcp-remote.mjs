@@ -37,10 +37,14 @@ export async function createRemoteMcp(library) {
       redirect: "error",
       signal: AbortSignal.timeout(method === "call" ? 70_000 : 25_000),
     });
-    if (!response.ok)
-      throw new Error(
+    if (!response.ok) {
+      const error = new Error(
         `Host connector service returned HTTP ${response.status}`,
       );
+      error.status = response.status;
+      await response.body?.cancel();
+      throw error;
+    }
     return response.json();
   };
   const refresh = async () => {
@@ -53,11 +57,22 @@ export async function createRemoteMcp(library) {
   const backend = {
     listTools: (identifiers) => request("list-tools", { identifiers }),
     executeTool: async (_context, args) => {
-      const result = await request("call", {
-        serverIdentifier: args.serverIdentifier,
-        toolName: args.toolName,
-        args: args.args,
-      });
+      let result;
+      try {
+        result = await request("call", {
+          serverIdentifier: args.serverIdentifier,
+          toolName: args.toolName,
+          args: args.args,
+          agentId: args.agentId,
+        });
+      } catch (error) {
+        if (error?.status === 403) {
+          return library.McpResult.fromJson({
+            permissionDenied: { error: "Host denied this connector tool call." },
+          });
+        }
+        throw error;
+      }
       const content = (result.content ?? []).map((item) => {
         if (item.type === "text") return { text: { text: item.text } };
         if (item.type === "image")

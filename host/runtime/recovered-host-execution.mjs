@@ -1,6 +1,7 @@
 import { combineRecoveryPlans, constructRecoveredModules } from './recovered-modules.mjs';
 import { withLocalLibraryRunner } from './host-library-files.mjs';
 import { withCommandHistoryFilter } from './chat-commands.mjs';
+import { withMcpBotAccessRunner } from './mcp-bot-access.mjs';
 import {
   wrapResolveNamedActivityHold,
   wrapRunLifecycle,
@@ -27,7 +28,9 @@ export async function installRecoveredHostExecutionAndSession(library, directory
     throw new TypeError('Missing Host execution dependency: setTurnTraceAttributes');
   }
   const plan = combineRecoveryPlans(plans);
-  original.SandAgentRunner = withLocalLibraryRunner(withCommandHistoryFilter(original.SandAgentRunner), library);
+  original.SandAgentRunner = withMcpBotAccessRunner(
+    withLocalLibraryRunner(withCommandHistoryFilter(original.SandAgentRunner), library),
+  );
   original.resolveNamedActivityHold = wrapResolveNamedActivityHold(
     original.resolveNamedActivityHold,
     original.INITIAL_NAMED_ACTIVITY_HOLD_STATE,

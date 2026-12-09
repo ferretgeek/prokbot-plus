@@ -5,6 +5,7 @@ import { readFile, writeFile, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { decorateNativeMcp } from './native-mcp.mjs';
+import { decorateBotManagement, decorateMcpBotAccess } from './mcp-bot-access.mjs';
 
 const empty = () => ({ mcpServers: {} });
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -155,7 +156,8 @@ export async function startLocalHostMcp(context, library, { nativeEnabled = () =
   if (remote.enabled) {
     const localInstructions = hostMcp.mcp.getCustomInstructions;
     hostMcp.mcp.getCustomInstructions = async () => new Map([
-      ...await localInstructions(), ...Object.entries(await remote.instructions()),
+      ...await localInstructions(), ...Object.entries(await remote.instructions())
+        .filter(([id]) => Object.hasOwn(remote.snapshot().config.mcpServers, id)),
     ]);
   }
   context.onStop(async () => {
@@ -168,10 +170,24 @@ export async function startLocalHostMcp(context, library, { nativeEnabled = () =
     await applications.close();
     await hostMcp.dispose();
   });
+  const nativeMcp = await decorateNativeMcp(hostMcp.mcp, { library, enabled: nativeEnabled, permission });
+  async function readPolicy(agentId) {
+    let denied;
+    try { denied = await remote.request('bot-access', { agentId }); }
+    catch { /* Remote tools stay hidden until the current policy can be read. */ }
+    const local = id => Object.hasOwn(config.mcpServers, id) && !Object.hasOwn(remote.snapshot().config.mcpServers, id);
+    return {
+      server: id => denied
+        ? !denied.servers.includes(id) && (!denied.inactive.includes(id) || local(id))
+        : local(id) || !id?.startsWith('host-'),
+      plugin: id => denied ? !denied.plugins.includes(String(id)) : Object.keys(config.mcpServers).some(key => local(key) && idFor(key) === String(id)),
+    };
+  }
   return {
-    mcp: await decorateNativeMcp(hostMcp.mcp, { library, enabled: nativeEnabled, permission }),
+    mcp: remote.enabled ? decorateMcpBotAccess(nativeMcp, { library, readPolicy }) : nativeMcp,
     applicationRpc: applications.rpc,
-    management: hostMcp.management, plugins: hostMcp.plugins,
+    management: remote.enabled ? decorateBotManagement(hostMcp.management, readPolicy) : hostMcp.management,
+    plugins: hostMcp.plugins,
     listBoxServers: names => hostMcp.listBoxServers(names),
     subscribeToAuthCompletion: () => () => {},
     noteAuthCompletedElsewhere: hostMcp.noteAuthCompletedElsewhere,

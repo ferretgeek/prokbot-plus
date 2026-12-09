@@ -1,5 +1,5 @@
 import { t, html, locale } from './i18n.js';
-import { $, errorText, filePicker } from './ui.js';
+import { $, node, errorText, filePicker } from './ui.js';
 import { icon } from './icons.js';
 
 const COMMON_URLS_HREF = locale === 'zh-CN'
@@ -39,6 +39,19 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
         <div class="field-grid"><label class="field">授权范围<input name="scopes" spellcheck="false" placeholder="使用空格分隔，例如 read write" /></label><label class="field">资源地址<input name="resource" type="url" spellcheck="false" placeholder="可选" /></label></div>
         <label class="field">Host 回调地址<input name="redirectUri" readonly /><span class="hint">在应用中登记此回调地址</span></label>
       </div>
+      <fieldset id="connector-bot-access" class="check-list connector-bot-access">
+        <legend class="field">可用 Bot</legend>
+        <div class="connector-bot-modes">
+          <label class="check"><input name="botAccessMode" type="radio" value="all" checked />全部 Bot</label>
+          <label class="check"><input name="botAccessMode" type="radio" value="selected" />仅指定的 Bot</label>
+        </div>
+        <div id="connector-bot-status" class="connector-bot-status" hidden>
+          <span id="connector-bot-status-text"></span>
+          <button id="connector-bot-retry" type="button" class="btn btn-sm" hidden>重试</button>
+        </div>
+        <div id="connector-bot-list" class="connector-bot-list" hidden></div>
+        <p id="connector-bot-summary" class="hint" aria-live="polite"></p>
+      </fieldset>
       <p id="connector-form-error" class="error" role="alert" hidden></p>
     </div>
     <div class="dialog-foot"><label class="check foot-check"><input name="enabled" type="checkbox" checked />启用应用</label><button type="button" class="btn" data-close>取消</button><button type="submit" class="btn btn-primary">保存应用</button></div>
@@ -46,8 +59,111 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
   const form = $('#connector-form');
   const probeButton = $('#connector-probe');
   const probeStatus = $('#connector-probe-status');
+  const botAccessFieldset = $('#connector-bot-access');
+  const botStatus = $('#connector-bot-status');
+  const botStatusText = $('#connector-bot-status-text');
+  const botRetry = $('#connector-bot-retry');
+  const botList = $('#connector-bot-list');
+  const botSummary = $('#connector-bot-summary');
+  const botModeRadios = [...form.querySelectorAll('input[name="botAccessMode"]')];
   const showIcon = filePicker(form.elements.iconFile);
   let editingId = null, originalIcon = null, discoveredIssuer = '', probeSupportsDcr = null, probeSeq = 0;
+  let botAccessEnabled = true, botAccessMode = 'all', botAccessTouched = false;
+  let openedDefinition;
+  function definitionSnapshot() {
+    return JSON.stringify([discoveredIssuer, ...[...new FormData(form)].filter(([key]) =>
+      !['botAccessMode', 'allowedBotIds', 'iconFile'].includes(key))]);
+  }
+  let savedBotIds = [], selectedBotIds = new Set(), roster = [], rosterState = 'idle', rosterError = '', botLoadSeq = 0;
+  function renderBotSummary() {
+    if (botAccessMode === 'all') {
+      botSummary.textContent = t('当前和未来新建的 Bot 均可使用。');
+      return;
+    }
+    if (!selectedBotIds.size) botSummary.textContent = t('没有 Bot 可使用此应用。');
+    else if (selectedBotIds.size === 1) botSummary.textContent = t('仅 1 个 Bot 可使用此应用。');
+    else botSummary.textContent = t('仅 {0} 个 Bot 可使用此应用。', selectedBotIds.size);
+  }
+  function renderBotStatus() {
+    const failed = rosterState === 'disconnected' || rosterState === 'error';
+    botStatus.hidden = botAccessMode !== 'selected' || (!failed && rosterState !== 'loading');
+    botRetry.hidden = !failed;
+    if (botStatus.hidden) return;
+    botStatus.className = `connector-bot-status ${failed ? 'error' : 'hint'}`;
+    const keepNote = editingId && !botAccessTouched ? ` ${t('保存时将保留当前设置。')}` : '';
+    botStatusText.textContent = !failed ? t('正在加载 Bot 列表…')
+      : (rosterState === 'disconnected' ? t('Host 未连接，暂时无法读取 Bot 列表。') : t('无法加载 Bot 列表：{0}', rosterError)) + keepNote;
+  }
+  function renderBotAccess() {
+    botAccessFieldset.hidden = !botAccessEnabled;
+    if (!botAccessEnabled) return;
+    for (const radio of botModeRadios) radio.checked = radio.value === botAccessMode;
+    renderBotStatus();
+    renderBotSummary();
+    botList.hidden = botAccessMode !== 'selected';
+    botList.replaceChildren();
+    if (botAccessMode !== 'selected') return;
+    const names = new Map(roster.map(bot => [bot.id, bot.name || bot.id]));
+    const ids = new Set([...names.keys(), ...savedBotIds]);
+    if (!ids.size) {
+      if (rosterState === 'ready') botList.append(node('p', 'hint', t('暂无可用 Bot。')));
+      return;
+    }
+    for (const id of ids) {
+      const row = node('label', 'check connector-bot-row');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.name = 'allowedBotIds';
+      checkbox.value = id;
+      checkbox.checked = selectedBotIds.has(id);
+      checkbox.addEventListener('change', () => {
+        botAccessTouched = true;
+        if (checkbox.checked) selectedBotIds.add(id);
+        else selectedBotIds.delete(id);
+        renderBotSummary();
+        renderBotStatus();
+      });
+      const name = names.get(id) ?? (rosterState === 'ready' ? t('不在当前 Bot 列表') : t('已保存的 Bot'));
+      row.append(checkbox, node('span', 'connector-bot-name', name), node('code', 'connector-bot-id', id));
+      botList.append(row);
+    }
+  }
+  async function loadBotList() {
+    if (!botAccessEnabled) return;
+    const seq = ++botLoadSeq;
+    rosterState = 'loading';
+    rosterError = '';
+    renderBotAccess();
+    try {
+      const result = await api('/admin/api/bot-roster');
+      if (seq !== botLoadSeq) return;
+      if (!result.connected) {
+        roster = [];
+        rosterState = 'disconnected';
+        renderBotAccess();
+        return;
+      }
+      roster = result.agents;
+      rosterState = 'ready';
+      renderBotAccess();
+    } catch (error) {
+      if (seq !== botLoadSeq) return;
+      roster = [];
+      rosterState = 'error';
+      rosterError = error?.message || t('无法加载 Bot 列表');
+      renderBotAccess();
+    }
+  }
+  for (const radio of botModeRadios) {
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      botAccessTouched = true;
+      botAccessMode = radio.value;
+      if (botAccessMode === 'selected' && rosterState === 'idle') void loadBotList();
+      else renderBotAccess();
+    });
+  }
+  botRetry.addEventListener('click', () => act(botRetry, loadBotList));
   function clearProbeStatus() {
     probeStatus.textContent = '';
     probeStatus.hidden = true;
@@ -117,7 +233,7 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
     });
   });
   dialog.querySelectorAll('[data-close]').forEach(control => control.addEventListener('click', () => dialog.close()));
-  dialog.addEventListener('close', () => { probeSeq++; form.elements.clientSecret.value = ''; form.elements.iconFile.value = ''; showIcon(); });
+  dialog.addEventListener('close', () => { probeSeq++; botLoadSeq++; form.elements.clientSecret.value = ''; form.elements.iconFile.value = ''; showIcon(); });
   form.addEventListener('submit', event => {
     event.preventDefault();
     act(form.querySelector('[type=submit]'), async () => {
@@ -128,12 +244,14 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
         if (auth.type === 'oauth2') {
           for (const key of ['authorizationUrl', 'tokenUrl', 'clientId', 'resource']) if (value(key)) auth[key] = value(key);
           if (discoveredIssuer) auth.issuer = discoveredIssuer;
-          auth.scopes = value('scopes').split(/[\s,]+/).filter(Boolean);
+          auth.scopes = value('scopes').split(/\s+/).filter(Boolean);
           if (form.elements.clearClientSecret.checked) auth.clientSecret = '';
           else if (value('clientSecret')) auth.clientSecret = value('clientSecret');
         }
         const body = { id: value('id'), name: value('name'), description: value('description'), url: value('url'),
           transport: value('transport'), enabled: form.elements.enabled.checked, auth, iconDataUrl: originalIcon };
+        if (botAccessEnabled && (!editingId || botAccessTouched))
+          body.allowedBotIds = botAccessMode === 'all' ? null : [...selectedBotIds];
         if (form.elements.clearIcon.checked) body.iconDataUrl = null;
         const file = form.elements.iconFile.files[0];
         if (file) {
@@ -146,7 +264,10 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
             reader.readAsDataURL(file);
           });
         }
-        await api(`/admin/api/apps${editingId ? `/${encodeURIComponent(editingId)}` : ''}`, { method: editingId ? 'PUT' : 'POST', body });
+        const scopeOnly = editingId && botAccessTouched && !file && definitionSnapshot() === openedDefinition;
+        await api(`/admin/api/apps${editingId ? `/${encodeURIComponent(editingId)}` : ''}`, scopeOnly
+          ? { method: 'PATCH', body: { allowedBotIds: body.allowedBotIds } }
+          : { method: editingId ? 'PUT' : 'POST', body });
         dialog.close(); toast(t('应用已保存')); await onSave();
       } catch (error) { errorText('#connector-form-error', error); }
     });
@@ -154,9 +275,16 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
   return {
     open(connector) {
       probeSeq++;
+      botLoadSeq++;
       form.reset();
       editingId = connector?.id || null; originalIcon = connector?.iconDataUrl || null;
       probeSupportsDcr = null;
+      botAccessEnabled = !connector || (!connector.builtin && !connector.pluginId && connector.kind !== 'builtin' && connector.kind !== 'package');
+      savedBotIds = Array.isArray(connector?.allowedBotIds) ? [...connector.allowedBotIds] : [];
+      selectedBotIds = new Set(savedBotIds);
+      botAccessMode = Array.isArray(connector?.allowedBotIds) ? 'selected' : 'all';
+      botAccessTouched = false;
+      roster = []; rosterState = 'idle'; rosterError = '';
       form.elements.id.readOnly = Boolean(connector);
       $('#connector-form-error').hidden = true;
       clearProbeStatus();
@@ -170,8 +298,16 @@ export function createConnectorForm({ act, toast, api, onSave, getRedirectUri })
       form.elements.scopes.value = (auth.scopes || []).join(' ');
       form.elements.redirectUri.value = getRedirectUri();
       form.elements.clientSecret.placeholder = auth.hasClientSecret || connector?.hasClientSecret ? t('已保存；留空保留') : t('可选，未保存');
-      showAuth(); dialog.showModal(); form.elements.name.focus();
+      showAuth(); renderBotAccess(); dialog.showModal(); form.elements.name.focus();
+      openedDefinition = definitionSnapshot();
+      if (botAccessEnabled && botAccessMode === 'selected') void loadBotList();
     },
-    reset() { probeSeq++; dialog.close(); form.reset(); editingId = null; originalIcon = null; discoveredIssuer = ''; probeSupportsDcr = null; clearProbeStatus(); },
+    reset() {
+      probeSeq++; botLoadSeq++; dialog.close(); form.reset();
+      editingId = null; originalIcon = null; discoveredIssuer = ''; probeSupportsDcr = null;
+      botAccessEnabled = true; botAccessMode = 'all'; botAccessTouched = false;
+      savedBotIds = []; selectedBotIds.clear(); roster = []; rosterState = 'idle'; rosterError = '';
+      clearProbeStatus(); renderBotAccess();
+    },
   };
 }

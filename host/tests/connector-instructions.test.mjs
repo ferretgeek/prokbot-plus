@@ -154,6 +154,38 @@ async function adminFixture(t) {
   return { admin, connectors, applications };
 }
 
+test("Bot scope survives reload without changing OAuth credentials, instructions or portable packages", { skip: !dependencies }, async t => {
+  const { admin, connectors } = await adminFixture(t);
+  const store = connectors.store;
+  const definition = { ...remote, description: "Demo connector", customInstructions: "Review changes.", auth: { type: "oauth2" } };
+  const scope = { allowedBotIds: ["dev", "removed-bot"] };
+  await admin("POST", "/admin/api/apps", { ...definition, ...scope });
+  const row = store.find(remote.id);
+  const credential = { accessToken: "fixture-access", refreshToken: "fixture-refresh", dcr: true };
+  await store.update(row, () => { row.installed = true; row.credential = store.seal(credential); });
+  const issuer = "https://issuer.example.test", redirect = "https://admin.example.test/callback";
+  await store.saveRegistration({ authorizationServer: issuer, redirectUri: redirect,
+    clientId: "fixture-client", clientSecret: store.seal("fixture-registration") });
+  const before = connectors.runtime().revision;
+  await admin("PATCH", "/admin/api/apps/demo", { allowedBotIds: [] });
+  assert.ok(connectors.runtime().revision > before);
+  assert.deepEqual((await connectors.internal("bot-access")).servers, ["host-demo"]);
+  assert.ok(connectors.state().servers.some(server => server.serverIdentifier === "host-demo"));
+  await admin("PUT", "/admin/api/apps/demo", { ...definition, ...scope });
+  const reloaded = await new ConnectorStore(join(store.directory, "..")).load();
+  const saved = reloaded.find(remote.id);
+  assert.deepEqual(saved.allowedBotIds, scope.allowedBotIds);
+  assert.equal(saved.customInstructions, definition.customInstructions);
+  assert.deepEqual(reloaded.unseal(saved.credential), credential);
+  assert.equal(reloaded.unsealRegistrationSecret(issuer, redirect, "fixture-client"), "fixture-registration");
+  const pkg = await admin("GET", "/admin/api/apps/demo/export");
+  assert.doesNotMatch(JSON.stringify(pkg), /allowedBotIds|removed-bot|fixture-access|fixture-registration/);
+  const packaged = await admin("POST", "/admin/api/apps/import", { ...pkg, id: "imported" });
+  assert.equal(Object.hasOwn(packaged, "allowedBotIds"), false);
+  for (const id of ["imported", BUILDER_ID])
+    await assert.rejects(admin("PATCH", `/admin/api/apps/${id}`, scope), { status: 400 });
+});
+
 test("admin routes, RPC and runtime instructions stay symmetric across remote, package and built-in connectors", { skip: !dependencies }, async (t) => {
   const { admin, connectors } = await adminFixture(t);
   const instructions = "  First line\nSecond line  ";
@@ -237,9 +269,11 @@ test("admin routes, RPC and runtime instructions stay symmetric across remote, p
 test("self-host HTTP endpoints accept bodyless built-in DELETE with 400 and round-trip customInstructions", { skip: !fullServerDeps }, async (t) => {
   const { createSelfHostServer } = await import("../server/index.mjs");
   const dir = await tempDir(t);
-  const core = http.createServer((_req, res) => {
+  const core = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end("null");
+    res.end(req.url === "/api/listAgents" ? JSON.stringify([
+      { id: "hidden", name: "Hidden", isHiddenFromSidebar: true }, { id: "group", isGroup: true },
+    ]) : "null");
   });
   await new Promise((resolve) => core.listen(0, "127.0.0.1", resolve));
   const coreUrl = `http://127.0.0.1:${core.address().port}`;
@@ -259,6 +293,8 @@ test("self-host HTTP endpoints accept bodyless built-in DELETE with 400 and roun
   const origin = `http://127.0.0.1:${host.server.address().port}`;
   const adminToken = await host.auth.setup(host.auth.setupKey, "demo-admin-password");
   const baseHeaders = { cookie: `grokbot_admin=${adminToken}`, "x-grokbot-csrf": "1" };
+  const roster = await fetch(origin + "/admin/api/bot-roster", { headers: baseHeaders });
+  assert.deepEqual(await roster.json(), { connected: true, agents: [{ id: "hidden", name: "Hidden" }] });
 
   // Bodyless DELETE without content-type must hit the built-in 400 guard, not 415.
   for (const path of [`/admin/api/connectors/${BUILDER_ID}`, `/admin/api/apps/${BUILDER_ID}`]) {

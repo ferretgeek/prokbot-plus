@@ -1,6 +1,6 @@
 import { mobileRpc } from "./connectors-mobile.mjs";
 export { mobileConnectorMethods } from "./connectors-mobile.mjs";
-import { ConnectorStore, numericId } from "./connectors-store.mjs";
+import { ConnectorStore, isManagedRemote, numericId } from "./connectors-store.mjs";
 import { ConnectorOAuth } from "./connectors-oauth.mjs";
 import { ConnectorMcp } from "./connectors-mcp.mjs";
 import { probeRemoteMcp } from "./connectors-discovery.mjs";
@@ -23,6 +23,8 @@ export const connectorApiMethods = new Set([
   "toggleMcpToolDisabled",
 ]);
 const identifier = (row) => `host-${row.id}`;
+const botAllowed = (row, bot) => !isManagedRemote(row) || row.allowedBotIds == null ||
+  (typeof bot === "string" && Array.isArray(row.allowedBotIds) && row.allowedBotIds.includes(bot));
 export class Connectors {
   constructor(dataDir, options = {}) {
     this.store = new ConnectorStore(dataDir);
@@ -206,7 +208,7 @@ export class Connectors {
           : this.store.seal({ secret: input.secret });
     });
     await this.mcp.close(row.id);
-    return { ok: true, connector: this.store.public(row) };
+    return { ok: true, connector: this.store.public(row, { includeBotAccess: actor?.kind === "admin" }) };
   }
   async disconnect(id) {
     const row = this.resolve(id);
@@ -262,7 +264,7 @@ export class Connectors {
       return {
         connectors: this.store.data.connectors
           .filter((row) => role === "admin" || row.enabled)
-          .map((row) => this.store.public(row)),
+          .map((row) => this.store.public(row, { includeBotAccess: role === "admin" })),
         redirectUri: new URL("/connectors/oauth/callback", origin).href,
       };
     if (!parts.length && method === "POST") {
@@ -273,8 +275,12 @@ export class Connectors {
     const row = this.resolve(parts[0]);
     check(role === "admin" || row.enabled, 404, "连接器不存在");
     if (parts.length === 1) {
-      if (method === "GET") return this.store.public(row);
+      if (method === "GET") return this.store.public(row, { includeBotAccess: role === "admin" });
       check(role === "admin", 403, "仅管理员可以修改连接器定义");
+      if (method === "PATCH" && input.allowedBotIds !== undefined) {
+        await this.store.setBotAccess(row, input);
+        return this.store.public(row);
+      }
       check(!row.pluginId, 409, 'Update this application by importing its package');
       check(
         !row.builtin || !["PUT", "DELETE"].includes(method),
@@ -402,6 +408,16 @@ export class Connectors {
   async internal(method, args = {}) {
     if (method === 'sync-skills') return this.plugins?.syncResult() ?? [];
     if (method === "runtime") return this.runtime();
+    if (method === "bot-access") {
+      const servers = [], plugins = [], inactive = [];
+      for (const row of this.store.data.connectors.filter(isManagedRemote)) {
+        const allowed = botAllowed(row, args.agentId);
+        if (!allowed) plugins.push(numericId(row.id));
+        if (!row.enabled || !row.installed) inactive.push(identifier(row));
+        else if (!allowed) servers.push(identifier(row));
+      }
+      return { servers, plugins, inactive };
+    }
     if (method === "catalog") return this.catalog();
     if (method === "effective") return this.effective();
     if (method === "list-tools") {
@@ -453,6 +469,8 @@ export class Connectors {
     if (method === "call") {
       check(typeof args.toolName === "string", 400, "工具名称无效");
       const row = this.resolve(args.serverIdentifier);
+      check(row.enabled && row.installed, 403, "连接器尚未启用或授权");
+      check(botAllowed(row, args.agentId), 403, "此 Bot 无权使用该连接器");
       const prefix = `${identifier(row)}-`;
       return this.mcp.call(
         row.id,

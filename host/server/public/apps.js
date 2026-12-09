@@ -6,6 +6,12 @@ import { appCopy, createAppPackage } from './app-package.js';
 
 const statusNames = { connected: '已授权', needs_auth: '需要授权', disconnected: '未连接', error: '连接错误' };
 
+function botAccessSummary(app) {
+  if (!Array.isArray(app.allowedBotIds)) return t('全部 Bot');
+  if (!app.allowedBotIds.length) return t('无 Bot 可用');
+  return app.allowedBotIds.length === 1 ? t('仅 1 个 Bot') : t('仅 {0} 个 Bot', app.allowedBotIds.length);
+}
+
 export function createApps(context) {
   const { api, toast, act } = context;
   $('[data-panel=apps]').innerHTML = html(`<header class="page-header"><h1>应用</h1><div class="page-actions"><button id="refresh-connectors" class="icon-btn" type="button" aria-label="刷新">${icon('refresh')}</button><button id="app-import" class="btn" type="button">导入</button><button id="add-connector" class="btn btn-primary" type="button">添加应用</button></div></header>
@@ -93,7 +99,12 @@ export function createApps(context) {
       label: t(label), danger: action === 'delete', disabled: disabled && ['test', 'connect', 'authorize'].includes(action),
       run: trigger => act(trigger, () => run(app, action)) }))));
     const valid = /^data:image\/(png|jpeg|webp);base64,/.test(app.iconDataUrl || '');
-    const meta = [app.version, Number.isInteger(app.toolCount) && t('{0} 个工具', app.toolCount), app.skills?.length && t('{0} 个技能', app.skills.length)].filter(Boolean);
+    const meta = [
+      app.version,
+      Number.isInteger(app.toolCount) && t('{0} 个工具', app.toolCount),
+      app.skills?.length && t('{0} 个技能', app.skills.length),
+      !builtin && !packaged && botAccessSummary(app),
+    ].filter(Boolean);
     const element = item({ image: valid ? app.iconDataUrl : '', icon: builtin ? 'bolt' : 'plug', title: name, badges,
       description: appCopy(app.description), meta: meta.length ? [meta.join(' · ')] : [], actions: controls });
     element.classList.add('connector-row'); element.dataset.appId = app.id;

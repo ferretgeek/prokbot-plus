@@ -173,6 +173,10 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
 
 完整的包格式、可运行示例和 OAuth 示例见 [server/application-guide.md](server/application-guide.md)（英文，Bot 写应用时读的就是这份）。
 
+**按 Bot 限制远端连接器。** 在管理页「应用」里编辑手动添加的远端 MCP 连接器，将「可用 Bot」从「全部 Bot」改为「仅指定的 Bot」，勾选后保存。下个回合起，只有选中的 Bot 及其子 Agent 能看到工具、服务状态和自定义指令并调用工具；不用重启，也不用重新授权。不勾选任何 Bot 表示谁都不能用，新建 Bot 不会自动获准。切回「全部 Bot」即可恢复默认。连接器仍需启用并安装。
+
+客户端「已连接的应用」仍是全 Host 管理视图。白名单只保存在这台 Host，不随应用导出；导入的应用包、内置应用和 `mcp.json` 本地 stdio 服务不受此设置影响。所有 Bot 仍共用一个 Box；需要隔离文件、网络或不可信代码时，请拆分 Host。
+
 <a id="common-remote-mcp-urls"></a>
 ### 常见服务的远端 MCP 地址
 

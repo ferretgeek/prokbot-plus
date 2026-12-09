@@ -281,6 +281,7 @@ async function startStreamableFixture(t, extraRow = {}) {
   });
 
   return {
+    url: row.url,
     connector,
     events,
     get toolWrites() {
@@ -307,6 +308,65 @@ async function startStreamableFixture(t, extraRow = {}) {
     },
   };
 }
+
+test("admin Bot scope changes take effect on the internal HTTP call before contacting MCP", { skip: !dependencies }, async (t) => {
+  const fixture = await startStreamableFixture(t);
+  const { createSelfHostServer } = await import("../server/index.mjs");
+  const dataDir = mkdtempSync(join(tmpdir(), "prokbot-bot-access-"));
+  const internalToken = "b".repeat(40);
+  const coreUrl = new URL(fixture.url).origin;
+  const host = await createSelfHostServer({ dataDir, internalToken, modelAutoSync: false,
+    hostUrl: coreUrl, vncUrl: coreUrl, forkVncUrl: coreUrl });
+  t.after(async () => { await host.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  await host.start(0, "127.0.0.1", 0);
+  const token = await host.auth.setup(host.auth.setupKey, "demo-admin-password");
+  const origin = `http://127.0.0.1:${host.server.address().port}`;
+  const request = (method, path, body) => fetch(origin + path, {
+    method, headers: { "content-type": "application/json", ...(path.startsWith("/internal/")
+      ? { authorization: `Bearer ${internalToken}` }
+      : { cookie: `grokbot_admin=${token}`, "x-grokbot-csrf": "1" }) },
+    body: JSON.stringify(body),
+  });
+  const ok = async (...args) => {
+    const res = await request(...args);
+    const json = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(json));
+    return json;
+  };
+  const apps = "/admin/api/apps", app = `${apps}/demo`;
+  const remote = { id: "demo", name: "Demo", url: fixture.url };
+  assert.equal((await request("POST", apps, { ...remote, allowedBotIds: "dev" })).status, 400);
+  assert.equal((await ok("POST", apps, remote)).allowedBotIds, null);
+  await ok("POST", app + "/connect", {});
+  const restricted = { allowedBotIds: ["dev", "retired-bot"] };
+  await ok("PATCH", app, restricted);
+  assert.equal((await request("PUT", app, { ...remote, allowedBotIds: [123] })).status, 400);
+  await ok("PUT", "/admin/api/connectors/demo", { ...remote, name: "Renamed" });
+  assert.deepEqual((await ok("GET", app)).allowedBotIds, restricted.allowedBotIds);
+  const call = agentId => request("POST", "/internal/connectors/call", {
+    serverIdentifier: "host-demo", toolName: "echo", args: {}, agentId,
+  });
+  for (const agentId of [undefined, null, {}, "new-bot"]) assert.equal((await call(agentId)).status, 403);
+  assert.equal(fixture.events.length, 0);
+  const allowed = await call("dev");
+  assert.equal(allowed.status, 200);
+  assert.match((await allowed.json()).content[0].text, /^ok:/);
+  const events = fixture.events.length;
+  await ok("PATCH", "/admin/api/connectors/demo", { allowedBotIds: [] });
+  assert.equal((await call("dev")).status, 403);
+  assert.equal(fixture.events.length, events);
+  for (const ids of ["dev", [null], ["dev", "dev"], ["dev "], ["a".repeat(129)], Array(1025).fill("x")]) {
+    const response = await request("PATCH", app, { allowedBotIds: ids });
+    assert.equal(response.status, 400);
+    assert.match(JSON.stringify(await response.json()), /allowedBotIds/);
+  }
+  await ok("PUT", app, { ...remote, allowedBotIds: null });
+  assert.equal((await call("new-bot")).status, 200);
+  assert.equal(fixture.toolWrites, 2);
+  await ok("PATCH", app, { enabled: false });
+  assert.equal((await call("dev")).status, 403);
+  assert.equal(fixture.toolWrites, 2);
+});
 
 async function startSseFixture(t) {
   let activeSession = null;

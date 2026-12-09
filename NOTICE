@@ -15,6 +15,11 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
+Unreleased modifications
+------------------------
+Host: per-Bot access control for manually configured remote MCP connectors,
+including the administration form, Runner visibility and tool call enforcement.
+
 Modifications made in ProkBot Plus (2026-11-07 to 2026-12-09)
 --------------------------------------------------------------
 
