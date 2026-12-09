@@ -4,6 +4,11 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
+## 未发布 / Unreleased
+
+- Host 管理页可将手动添加的远端 MCP 连接器限制给指定 Bot。其他 Bot 不会看到它的工具、状态或指令，也不能调用它。默认仍对全部 Bot 开放，不需要更新客户端。
+- Host admins can restrict a manually added remote MCP connector to specific Bots. Other Bots cannot see its tools, status or instructions, or call its tools. Existing connectors remain available to all Bots by default. No client update is required.
+
 ## ProkBot Plus 1.28.0 (2026-12-09)
 
 桌面客户端适配官方 1.10.0（Windows x64、macOS Apple 芯片与 Intel、Linux x64 与 ARM64）。要用 1.10.0，用新的 Windows、Mac 或 Linux 包重新生成客户端；Host、iOS、Android 和网页版不变，Host 与 1.27.2 相同。Linux x64 版在虚拟显示里实际运行过，连的是测试用 Host（真实的 Host 服务加上返回演示数据的 Bot 核心），测了配对、发消息、设置三页、连接设置对话框、实时语音开关、连接应用、Bot 设置、资料库上传列出和删除、HTML 附件预览，渲染进程没有访问 Host 以外的地址；Apple 芯片版补丁后的界面也放进同一个 Linux 外壳跑了一遍同样的流程。没有接真实的 Bot 运行环境，语音通话、远程桌面和本机命令也没测；Windows 和 Mac 版通过了补丁回放和生成校验，还没有实际运行。Desktop clients now support the official 1.10.0 (Windows x64, macOS Apple Silicon and Intel, Linux x64 and ARM64). To use 1.10.0, rebuild the client with the new Windows, Mac or Linux package; the Host, iOS, Android and the web client are unchanged, and the Host is the same as in 1.27.2. The Linux x64 client was run with a virtual display against a test Host (the real Host server in front of a Bot core that answers with demo data) and tested for pairing, sending a message, the three settings pages, the connection dialog, the realtime voice switch, connected apps, Bot settings, uploading, listing and deleting library files, and HTML attachment previews, with no renderer requests to anything but the Host; the patched Apple Silicon interface was also run through the same steps inside the Linux shell. It was not connected to a real Bot runtime, and voice calls, the remote desktop and local commands were not tested; the Windows and Mac clients passed the recipe replay and build checks but have not been run yet.

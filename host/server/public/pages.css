@@ -41,6 +41,25 @@
 .notification-row time { flex: none; white-space: nowrap; }
 .connector-tools summary { width: fit-content; color: var(--sand-text-accent-primary); font: var(--text-body2); cursor: pointer; }
 .connector-tools ul { margin: 6px 0 0; padding-left: 18px; color: var(--sand-text-secondary); font: var(--text-body2); }
+.connector-bot-access { gap: 10px; }
+.connector-bot-access legend { margin-bottom: 0; }
+.connector-bot-modes { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.connector-bot-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.connector-bot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+}
+.connector-bot-row { justify-content: flex-start; min-height: 28px; }
+.connector-bot-name { min-width: 0; overflow-wrap: anywhere; }
+.connector-bot-id {
+  margin-left: auto;
+  color: var(--sand-text-tertiary);
+  font: 12px/16px var(--font-mono);
+  overflow-wrap: anywhere;
+}
 
 /* Federation */
 .fingerprint { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }

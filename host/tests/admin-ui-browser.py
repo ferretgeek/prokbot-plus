@@ -46,9 +46,10 @@ class AdminUI(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def start(self, view='overview', *, mobile=False, locale='en-US', initial='ready', authenticated=True, demo_bot=False,
-              legacy=None, skills=None):
+              legacy=None, skills=None, apps=None):
         self.mode, self.authenticated, self.reply = initial, authenticated, 'ok'
         self.demo_bot, self.legacy, self.saved, self.skills = demo_bot, legacy, None, skills or []
+        self.apps = {app['id']: app for app in (apps or [])}
         self.resolve_calls, self.sync_settings_saved, self.observed_cleared = [], None, []
         self.requests, self.unexpected = [], []
         viewport = {'width': 390, 'height': 844} if mobile else {'width': 1440, 'height': 940} if view == 'model' else {'width': 1280, 'height': 900}
@@ -76,6 +77,9 @@ class AdminUI(unittest.TestCase):
         self.requests.append((req.method, key))
         if key == 'session':
             return route.fulfill(json={'initialized': True, 'authenticated': self.authenticated})
+        if key == 'bot-roster':
+            return route.fulfill(json={'connected': self.mode == 'ready',
+                'agents': [{'id': 'demo-bot', 'name': 'Research Bot'}, {'id': 'hidden-bot', 'name': 'Hidden Bot'}]})
         if key == 'login' and self.reply == 'ok':
             self.authenticated = True
             return route.fulfill(json={'ok': True})
@@ -163,9 +167,15 @@ class AdminUI(unittest.TestCase):
                 'endpoint': 'https://voice.example.invalid', 'model': 'demo', 'voice': 'demo', 'speed': 1},
                 'selection': {'enabled': True, 'candidates': []}},
             'media': {'defaults': {}}, 'web-services': {'defaults': {}}, 'harness': {}, 'skills': self.skills,
-            'apps': {'apps': []}, 'network': {'enabled': False}, 'execution': {'enabled': False, 'url': '', 'name': 'Demo node'},
+            'apps': {'apps': list(self.apps.values())}, 'network': {'enabled': False}, 'execution': {'enabled': False, 'url': '', 'name': 'Demo node'},
             'federation': {'peers': []}, 'webhooks': [], 'sharing': [],
             'model/routing-log': {'items': []}, 'model': model}
+        if key.startswith('apps/') and key[5:] in self.apps:
+            app = self.apps[key[5:]]
+            if req.method in ('PUT', 'PATCH'):
+                self.saved = req.post_data_json
+                app.update(self.saved)
+            return route.fulfill(json=app)
         if key.startswith('skills/'):
             skill_id = key.removeprefix('skills/')
             entry = next((item for item in self.skills if item['id'] == skill_id), None)
@@ -186,6 +196,48 @@ class AdminUI(unittest.TestCase):
         with self.page.expect_event(event, predicate=lambda r: r.url.endswith('/admin/api/status')):
             self.page.clock.fast_forward(5000)
         self.page.wait_for_load_state('networkidle')
+
+    def test_remote_connector_bot_access(self):
+        page = self.start(view='apps', demo_bot=True, apps=[{
+            'id': 'demo', 'name': 'Demo', 'kind': 'remote', 'installed': True,
+            'url': 'https://demo.example.invalid/mcp', 'allowedBotIds': ['retired'],
+            'auth': {'type': 'oauth2', 'scopes': ['project,read']}, 'hasCredential': True,
+        }])
+        edit = page.get_by_role('button', name='Edit Demo', exact=True)
+        form = page.locator('#connector-form')
+        save = form.locator('[type=submit]')
+        edit.click()
+        expect(form.get_by_label(re.compile('Not in current Bot list'))).to_be_checked()
+        form.get_by_label(re.compile('Not in current Bot list')).uncheck()
+        save.click()
+        expect(page.locator('[data-app-id=demo]')).to_contain_text('No Bots')
+        self.assertEqual(self.saved, {'allowedBotIds': []})
+        self.assertIn(('PATCH', 'apps/demo'), self.requests)
+        edit.click()
+        expect(form.get_by_label(re.compile('Hidden Bot'))).to_be_visible()
+        form.get_by_label(re.compile('Research Bot')).check()
+        save.click()
+        expect(form).to_be_hidden()
+        self.assertEqual(self.saved['allowedBotIds'], ['demo-bot'])
+        self.mode = 'core-down'
+        edit.click()
+        expect(form.locator('#connector-bot-retry')).to_be_visible()
+        save.click()
+        expect(form).to_be_hidden()
+        self.assertNotIn('allowedBotIds', self.saved)
+        self.assertEqual(self.saved['auth']['scopes'], ['project,read'])
+        edit.click()
+        form.get_by_role('radio', name='All Bots', exact=True).check()
+        save.click()
+        expect(page.locator('[data-app-id=demo]')).to_contain_text('All Bots')
+        self.assertIsNone(self.saved['allowedBotIds'])
+        page.locator('#add-connector').click()
+        expect(form.get_by_role('radio', name='All Bots', exact=True)).to_be_checked()
+        form.get_by_role('radio', name='Selected Bots only').check()
+        expect(form.locator('#connector-bot-retry')).to_be_visible()
+        self.mode = 'ready'
+        form.locator('#connector-bot-retry').click()
+        expect(form.get_by_label(re.compile('Research Bot'))).not_to_be_checked()
 
     def capture(self, name, **data):
         if ARTIFACTS:

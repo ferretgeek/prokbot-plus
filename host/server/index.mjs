@@ -291,7 +291,7 @@ export async function createSelfHostServer(options = {}) {
     return url.origin;
   }
   const webStatus = origin => ({ ...webClient.status(), url: `${peerOrigin(origin, true)}/web/` });
-  async function hostStatus({ includeProfile = false } = {}) {
+  async function hostStatus({ includeProfile = false, includeHidden = false } = {}) {
     try {
       const result = await fetch(new URL("/api/listAgents", hostUrl), {
         method: "POST",
@@ -315,7 +315,7 @@ export async function createSelfHostServer(options = {}) {
         connected: true,
         busy: agents.some((item) => item.isRunning),
         agents: agents
-          .filter((item) => !item.isHiddenFromSidebar)
+          .filter((item) => includeHidden || !item.isHiddenFromSidebar)
           .map((item) => ({
             id: item.id,
             name: item.name,
@@ -364,6 +364,10 @@ export async function createSelfHostServer(options = {}) {
       return sendJson(response, 200, { ok: true });
     }
     admin(request);
+    if (method === "GET" && path === "/admin/api/bot-roster") {
+      const { connected, agents } = await hostStatus({ includeHidden: true });
+      return sendJson(response, 200, { connected, agents: agents.filter(bot => !bot.isGroup).map(({ id, name }) => ({ id, name })) });
+    }
     if (method === 'GET' && path === '/admin/api/voice') return sendJson(response, 200, voiceConfig.publicConfig());
     if (method === 'PUT' && path === '/admin/api/voice') return sendJson(response, 200, await voiceConfig.save(await jsonBody(request, 512 * 1024)));
     if (method === 'POST' && path === '/admin/api/voice/voices') {

@@ -42,6 +42,18 @@ function customInstructions(value) {
   );
   return value;
 }
+export const isManagedRemote = (row) => !row.builtin && !row.pluginId;
+
+function validateBotIds(ids) {
+  if (ids === null) return null;
+  check(
+    Array.isArray(ids) && ids.length <= 1024 &&
+      ids.every(id => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id)) &&
+      new Set(ids).size === ids.length,
+    400, "allowedBotIds 须为 null 或最多 1024 个不重复的有效 Bot ID",
+  );
+  return [...ids];
+}
 export function rawConnectorUrl(value, label = "服务地址") {
   const trimmed = text(value, 2048, label);
   let url;
@@ -362,11 +374,18 @@ export class ConnectorStore {
       { configuration: false },
     );
   }
-  public(row) {
-    const { credential, clientSecret, pluginConfiguration, disabledTools, ...visible } = row;
+  setBotAccess(row, input) {
+    check(isManagedRemote(row), 400, "仅手动添加的远端连接器支持按 Bot 授权");
+    check(Object.keys(input).length === 1, 400, "请单独更新 allowedBotIds");
+    const ids = validateBotIds(input.allowedBotIds);
+    return this.update(row, () => { row.allowedBotIds = ids; });
+  }
+  public(row, { includeBotAccess = true } = {}) {
+    const { credential, clientSecret, pluginConfiguration, disabledTools, allowedBotIds, ...visible } = row;
     const token = this.unseal(credential);
     return {
       ...visible,
+      ...(includeBotAccess && isManagedRemote(row) ? { allowedBotIds: allowedBotIds ?? null } : {}),
       hasCredential: Boolean(token),
       auth: { ...row.auth, hasClientSecret: Boolean(clientSecret) },
       authorizationStatus: !row.installed
@@ -381,6 +400,7 @@ export class ConnectorStore {
     };
   }
   async save(input, id) {
+    const ids = input?.allowedBotIds === undefined ? undefined : validateBotIds(input.allowedBotIds);
     const instructions =
       input &&
       typeof input === "object" &&
@@ -396,6 +416,7 @@ export class ConnectorStore {
         "连接器数量最多100个",
       );
       const row = validateConnector(input, previous);
+      row.allowedBotIds = ids === undefined ? previous?.allowedBotIds ?? null : ids;
       if (instructions !== undefined) row.customInstructions = instructions;
       check(
         previous ||

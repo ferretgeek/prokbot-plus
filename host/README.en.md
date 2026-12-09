@@ -173,6 +173,10 @@ Apps on the admin page manage remote MCP services, apps with code and their bund
 
 The full package format, runnable examples and OAuth examples are in [server/application-guide.md](server/application-guide.md), the same guide Bots read when they write apps.
 
+**Restrict a remote connector to specific Bots.** In the admin **Apps** page, edit a remote MCP connector you added manually. Under **Allowed Bots**, choose **Selected Bots only**, select the Bots and save. From the next turn, only those Bots and their subagents can see its tools, status and custom instructions or call its tools. No restart or reauthorization is needed. Selecting no Bots denies all access; newly created Bots are not added automatically. Switch back to **All Bots** to restore the default. The connector must still be enabled and installed.
+
+Connected Apps in the client remains a Host-wide management view. The allowlist stays on this Host and is not exported. Imported app packages, built-in apps and local stdio services in `mcp.json` are unaffected. All Bots still share one Box; use separate Hosts to isolate files, networks or untrusted code.
+
 <a id="common-remote-mcp-urls"></a>
 ### Common remote MCP URLs
 
