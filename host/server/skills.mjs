@@ -4,6 +4,7 @@ import { JsonStore, writePrivate, readJson } from './storage.mjs';
 import { check } from './security.mjs';
 import { digest, packageId, packagePath, validateFiles, textField } from './package-files.mjs';
 import { readSkillMarkdown } from './skill-markdown.mjs';
+import { validateSkillBotIds } from './skill-bot-access.mjs';
 
 const LOCALES = ['en', 'zh-CN'];
 
@@ -60,20 +61,45 @@ export function validateSkill(input) {
   return { id, name, description, files, requiresTools: [...new Set(requiresTools)] };
 }
 
+function sameAllowedBotIds(left, right) {
+  if (left === null && right === null) return true;
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every(id => rightSet.has(id));
+}
+
+function intersectAllowedBotIds(left, right) {
+  if (left === null) return right === null ? null : [...right];
+  if (right === null) return [...left];
+  const rightSet = new Set(right);
+  return left.filter(id => rightSet.has(id));
+}
+
 export class Skills {
-  constructor(dataDir, { hostDataDir } = {}) {
-    this.dataDir = dataDir; this.hostDataDir = hostDataDir;
+  #queue = Promise.resolve();
+  constructor(dataDir, { hostDataDir, botAccess } = {}) {
+    this.dataDir = dataDir; this.hostDataDir = hostDataDir; this.botAccess = botAccess ?? null;
     this.store = new JsonStore(join(dataDir, 'skill-catalog.json'), { version: 1, skills: [], revision: 0 });
   }
+  #serialize(fn) {
+    const run = this.#queue.then(fn, fn);
+    this.#queue = run.catch(() => {});
+    return run;
+  }
   async load() { await this.store.load(); return this; }
-  list() { return this.store.value.skills.map(copyItem); }
+  #withBotAccess(item) {
+    return this.botAccess && item.source === 'host'
+      ? { ...item, allowedBotIds: this.botAccess.getAllowedBotIds('managed', item.id) }
+      : item;
+  }
+  list() { return this.store.value.skills.map(item => this.#withBotAccess(copyItem(item))); }
   get(id, version) {
     const item = this.store.value.skills.find(item => item.id === id);
     check(item, 404, 'Skill not found');
     const content = item.versions.find(entry => entry.id === (version ?? item.current));
     check(content, 404, 'Skill version not found');
     const { localizedName, localizedDescription, ...rest } = content;
-    return { ...copyItem(item), content: { ...rest, ...localizedCopy(content) } };
+    return { ...this.#withBotAccess(copyItem(item)), content: { ...rest, ...localizedCopy(content) } };
   }
   /** Seed a built-in Host skill once, or backfill its localization on existing unmodified entries.
    *  Existing entries are not read back, so a damaged entry cannot stop the admin service at startup. */
@@ -110,49 +136,125 @@ export class Skills {
   }
   async publish(input, source = 'host') {
     const content = validateSkill(input), revision = digest(JSON.stringify(content));
+    const hasBotAccess = input.allowedBotIds !== undefined;
+    if (hasBotAccess) check(source === 'host' && this.botAccess, 409, 'Manage bundled skills through their plugin');
+    const allowedBotIds = hasBotAccess ? validateSkillBotIds(input.allowedBotIds) : undefined;
     const inputLocalizedName = optionalLocalized(input.localizedName, content.name, 100, 'skill name');
     const inputLocalizedDescription = optionalLocalized(input.localizedDescription, content.description, 2000, 'skill description');
-    await this.store.mutate(state => {
-      let item = state.skills.find(item => item.id === content.id);
-      if (!item) {
-        item = { id: content.id, source, enabled: input.enabled !== false, baseline: revision, current: revision, versions: [] };
-        state.skills.push(item);
+    return this.#serialize(async () => {
+      const existing = this.store.value.skills.find(item => item.id === content.id);
+      if (existing) check(existing.source === source, 409, 'Skill belongs to another source');
+      const priorRevisions = existing ? existing.versions.map(version => version.id).filter(id => id !== revision) : [];
+      const shouldManageBotAccess = source === 'host' && Boolean(this.botAccess) && (hasBotAccess || !existing);
+      const previousBotAccess = shouldManageBotAccess ? this.botAccess.getAllowedBotIds('managed', content.id) : undefined;
+      const targetBotAccess = hasBotAccess ? allowedBotIds : (!existing ? null : previousBotAccess);
+      // Narrow before writing catalog so removed Bots never see new content (and brand-new
+      // restricted skills never appear as open); widen only after catalog write while capping
+      // older revisions at the previous allowlist so newly added Bots never see cached/pinned old versions.
+      const preBotAccess = shouldManageBotAccess ? intersectAllowedBotIds(previousBotAccess, targetBotAccess) : undefined;
+      let preWrittenVersion = null;
+      let botAccessChanged = false;
+      if (shouldManageBotAccess && !sameAllowedBotIds(preBotAccess, previousBotAccess)) {
+        await this.botAccess.setAccess('managed', content.id, preBotAccess, { notify: false });
+        preWrittenVersion = this.botAccess.getEntryVersion('managed', content.id);
+        botAccessChanged = true;
       }
-      check(item.source === source, 409, 'Skill belongs to another source');
-      let version = item.versions.find(entry => entry.id === revision);
-      const localizedName = inputLocalizedName
-        ?? (content.name === item.name ? item.localizedName : undefined)
-        ?? (version?.name === content.name ? version.localizedName : undefined);
-      const localizedDescription = inputLocalizedDescription
-        ?? (content.description === item.description ? item.localizedDescription : undefined)
-        ?? (version?.description === content.description ? version.localizedDescription : undefined);
-      if (!version) {
-        version = { ...content, id: revision, at: Date.now() };
-        item.versions.push(version);
+      try {
+        await this.store.mutate(state => {
+          let item = state.skills.find(item => item.id === content.id);
+          if (!item) {
+            item = { id: content.id, source, enabled: input.enabled !== false, baseline: revision, current: revision, versions: [] };
+            state.skills.push(item);
+          }
+          check(item.source === source, 409, 'Skill belongs to another source');
+          let version = item.versions.find(entry => entry.id === revision);
+          const localizedName = inputLocalizedName
+            ?? (content.name === item.name ? item.localizedName : undefined)
+            ?? (version?.name === content.name ? version.localizedName : undefined);
+          const localizedDescription = inputLocalizedDescription
+            ?? (content.description === item.description ? item.localizedDescription : undefined)
+            ?? (version?.description === content.description ? version.localizedDescription : undefined);
+          if (!version) {
+            version = { ...content, id: revision, at: Date.now() };
+            item.versions.push(version);
+          }
+          assignLocalized(version, localizedName, localizedDescription);
+          item.previous = item.current === revision ? item.previous : item.current;
+          item.current = revision; item.name = content.name; item.description = content.description;
+          assignLocalized(item, localizedName, localizedDescription);
+          if (typeof input.enabled === 'boolean') item.enabled = input.enabled;
+          state.revision++;
+        });
+      } catch (error) {
+        if (preWrittenVersion !== null) {
+          await this.botAccess.rollbackAccess('managed', content.id, preWrittenVersion, previousBotAccess).catch(() => {});
+        }
+        throw error;
       }
-      assignLocalized(version, localizedName, localizedDescription);
-      item.previous = item.current === revision ? item.previous : item.current;
-      item.current = revision; item.name = content.name; item.description = content.description;
-      assignLocalized(item, localizedName, localizedDescription);
-      if (typeof input.enabled === 'boolean') item.enabled = input.enabled;
-      state.revision++;
+      if (shouldManageBotAccess) {
+        if (!sameAllowedBotIds(preBotAccess, targetBotAccess)) {
+          await this.botAccess.setAccess('managed', content.id, targetBotAccess, {
+            notify: false,
+            unretireRevision: revision,
+            ...(priorRevisions.length && Array.isArray(previousBotAccess)
+              ? { capRevisions: priorRevisions, capAllowedBotIds: previousBotAccess }
+              : {}),
+          });
+          botAccessChanged = true;
+        } else {
+          await this.botAccess.unretireManagedRevision(content.id, revision);
+        }
+      } else if (source === 'host' && this.botAccess) {
+        await this.botAccess.unretireManagedRevision(content.id, revision);
+      }
+      if (botAccessChanged) try { await this.botAccess.onChanged?.(); } catch {}
+      return this.get(content.id);
     });
-    return this.get(content.id);
   }
-  async update(id, { enabled, restore }) {
-    await this.store.mutate(state => {
-      const item = state.skills.find(item => item.id === id); check(item, 404, 'Skill not found');
-      check(item.source === 'host', 409, 'Manage bundled skills through their plugin');
-      if (enabled !== undefined) { check(typeof enabled === 'boolean', 400, 'Invalid enabled state'); item.enabled = enabled; }
-      if (restore) {
-        const target = restore === 'baseline' ? item.baseline : restore === 'previous' ? item.previous : restore;
-        const version = item.versions.find(version => version.id === target); check(version, 404, 'Skill version not found');
-        item.previous = item.current; item.current = target; item.name = version.name; item.description = version.description;
-        assignLocalized(item, version.localizedName, version.localizedDescription);
+  async update(id, input) {
+    check(input && typeof input === 'object' && !Array.isArray(input), 400, 'Invalid skill update');
+    return this.#serialize(async () => {
+      if (input.allowedBotIds !== undefined) {
+        check(Object.keys(input).length === 1, 400, '请单独更新 allowedBotIds');
+        const item = this.store.value.skills.find(entry => entry.id === id); check(item, 404, 'Skill not found');
+        check(item.source === 'host' && this.botAccess, 409, 'Manage bundled skills through their plugin');
+        await this.botAccess.setAccess('managed', id, input.allowedBotIds, { unretireRevision: item.current });
+        return this.get(id);
       }
-      state.revision++;
+      const { enabled, restore } = input;
+      let restoredRevision = null;
+      await this.store.mutate(state => {
+        const item = state.skills.find(item => item.id === id); check(item, 404, 'Skill not found');
+        check(item.source === 'host', 409, 'Manage bundled skills through their plugin');
+        if (enabled !== undefined) { check(typeof enabled === 'boolean', 400, 'Invalid enabled state'); item.enabled = enabled; }
+        if (restore) {
+          const target = restore === 'baseline' ? item.baseline : restore === 'previous' ? item.previous : restore;
+          const version = item.versions.find(version => version.id === target); check(version, 404, 'Skill version not found');
+          item.previous = item.current; item.current = target; item.name = version.name; item.description = version.description;
+          assignLocalized(item, version.localizedName, version.localizedDescription);
+          restoredRevision = target;
+        }
+        state.revision++;
+      });
+      if (restoredRevision) await this.botAccess?.unretireManagedRevision(id, restoredRevision);
+      return this.get(id);
     });
-    return this.get(id);
+  }
+  async setBotEnabled({ id, agentId, enabled, botIds }) {
+    check(this.botAccess, 409, 'Manage bundled skills through their plugin');
+    return this.#serialize(async () => {
+      const target = this.store.value.skills.find(item => item.id === id);
+      check(target, 404, 'Skill not found');
+      check(target.source === 'host', 409, 'Manage bundled skills through their plugin');
+      return this.botAccess.setEnabledForBot({
+        source: 'managed',
+        id,
+        agentId,
+        enabled,
+        botIds,
+        managedSkills: [target],
+      });
+    });
   }
   async setSourceEnabled(source, enabled) {
     await this.store.mutate(state => { for (const item of state.skills) if (item.source === source) item.enabled = enabled; state.revision++; });
@@ -186,12 +288,37 @@ export class Skills {
     });
   }
   async remove(id) {
-    await this.store.mutate(state => {
-      const item = state.skills.find(item => item.id === id); check(item, 404, 'Skill not found');
-      check(item.source === 'host', 409, 'Manage bundled skills through their plugin');
-      state.skills = state.skills.filter(item => item.id !== id); state.revision++;
+    return this.#serialize(async () => {
+      const existing = this.store.value.skills.find(item => item.id === id);
+      check(existing, 404, 'Skill not found');
+      check(existing.source === 'host', 409, 'Manage bundled skills through their plugin');
+      const removedVersions = existing.versions.map(version => version.id.slice(0, 12).toLowerCase());
+      // Persist retirement before deleting from skill-catalog.json so a write failure never loses
+      // the version list or leaves a retryable DELETE returning 404 without retired version records.
+      const retired = this.botAccess
+        ? await this.botAccess.retireManagedSkill(id, removedVersions, { notify: false })
+        : { changed: false };
+      try {
+        await this.store.mutate(state => {
+          const item = state.skills.find(item => item.id === id); check(item, 404, 'Skill not found');
+          check(item.source === 'host', 409, 'Manage bundled skills through their plugin');
+          state.skills = state.skills.filter(item => item.id !== id); state.revision++;
+        });
+      } catch (error) {
+        if (retired.changed) {
+          await this.botAccess.rollbackAccess(
+            'managed',
+            id,
+            retired.entryVersion,
+            retired.previousAllowedBotIds,
+            retired.previousExtras,
+          ).catch(() => {});
+        }
+        throw error;
+      }
+      if (retired.changed) try { await this.botAccess.onChanged?.(); } catch {}
+      return { ok: true };
     });
-    return { ok: true };
   }
 }
 

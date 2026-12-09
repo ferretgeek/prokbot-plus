@@ -2,6 +2,7 @@ import { combineRecoveryPlans, constructRecoveredModules } from './recovered-mod
 import { withLocalLibraryRunner } from './host-library-files.mjs';
 import { withCommandHistoryFilter } from './chat-commands.mjs';
 import { withMcpBotAccessRunner } from './mcp-bot-access.mjs';
+import { withSkillBotAccessRunner } from './skill-bot-access.mjs';
 import {
   wrapResolveNamedActivityHold,
   wrapRunLifecycle,
@@ -29,7 +30,10 @@ export async function installRecoveredHostExecutionAndSession(library, directory
   }
   const plan = combineRecoveryPlans(plans);
   original.SandAgentRunner = withMcpBotAccessRunner(
-    withLocalLibraryRunner(withCommandHistoryFilter(original.SandAgentRunner), library),
+    withLocalLibraryRunner(
+      withSkillBotAccessRunner(withCommandHistoryFilter(original.SandAgentRunner)),
+      library,
+    ),
   );
   original.resolveNamedActivityHold = wrapResolveNamedActivityHold(
     original.resolveNamedActivityHold,

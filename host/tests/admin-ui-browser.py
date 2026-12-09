@@ -46,9 +46,10 @@ class AdminUI(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def start(self, view='overview', *, mobile=False, locale='en-US', initial='ready', authenticated=True, demo_bot=False,
-              legacy=None, skills=None, apps=None):
+              legacy=None, skills=None, private_skills=None, apps=None):
         self.mode, self.authenticated, self.reply = initial, authenticated, 'ok'
         self.demo_bot, self.legacy, self.saved, self.skills = demo_bot, legacy, None, skills or []
+        self.private_skills = private_skills or []
         self.apps = {app['id']: app for app in (apps or [])}
         self.resolve_calls, self.sync_settings_saved, self.observed_cleared = [], None, []
         self.requests, self.unexpected = [], []
@@ -167,6 +168,7 @@ class AdminUI(unittest.TestCase):
                 'endpoint': 'https://voice.example.invalid', 'model': 'demo', 'voice': 'demo', 'speed': 1},
                 'selection': {'enabled': True, 'candidates': []}},
             'media': {'defaults': {}}, 'web-services': {'defaults': {}}, 'harness': {}, 'skills': self.skills,
+            'private-skills': self.private_skills,
             'apps': {'apps': list(self.apps.values())}, 'network': {'enabled': False}, 'execution': {'enabled': False, 'url': '', 'name': 'Demo node'},
             'federation': {'peers': []}, 'webhooks': [], 'sharing': [],
             'model/routing-log': {'items': []}, 'model': model}
@@ -176,11 +178,23 @@ class AdminUI(unittest.TestCase):
                 self.saved = req.post_data_json
                 app.update(self.saved)
             return route.fulfill(json=app)
+        if key.startswith('private-skills/'):
+            skill_id = key.removeprefix('private-skills/')
+            entry = next((item for item in self.private_skills if item['id'] == skill_id), None)
+            if entry is None:
+                return route.fulfill(status=404, json={'error': 'Skill not found'})
+            if req.method == 'PATCH':
+                self.saved = req.post_data_json
+                entry.update(self.saved)
+            return route.fulfill(json=entry)
         if key.startswith('skills/'):
             skill_id = key.removeprefix('skills/')
             entry = next((item for item in self.skills if item['id'] == skill_id), None)
             if entry is None:
                 return route.fulfill(status=404, json={'error': 'Skill not found'})
+            if req.method == 'PATCH':
+                self.saved = req.post_data_json
+                entry.update(self.saved)
             return route.fulfill(json={**entry, 'content': {
                 'id': entry['id'], 'name': entry['name'], 'description': entry['description'],
                 'requiresTools': [], 'files': [{'path': 'SKILL.md', 'encoding': 'utf8', 'content': '# Demo\n'}],
@@ -603,6 +617,40 @@ class AdminUI(unittest.TestCase):
                 options = page.locator('#sharing-select-form select[name=skill] option')
                 expect(options).to_have_count(3)
                 self.assertEqual(options.all_text_contents(), [expected_host_title, expected_app_title, 'My Custom Skill'])
+
+    def test_skills_bot_access(self):
+        page = self.start(view='skills', demo_bot=True, private_skills=[{
+            'id': 'finance-report', 'name': 'Finance Report', 'description': 'Weekly summary',
+            'source': 'workflow', 'allowedBotIds': ['retired'],
+        }], skills=[{
+            'id': 'code-review', 'source': 'host', 'enabled': True, 'current': '12345678abcd',
+            'name': 'Code Review', 'description': 'PR checklist', 'allowedBotIds': None,
+        }])
+        private_row = page.locator('[data-private-skill-id=finance-report]')
+        expect(private_row).to_contain_text('1 Bot only')
+        private_row.get_by_role('button', name=re.compile('Allowed Bots')).click()
+        pform = page.locator('#private-skill-access-form')
+        expect(pform.get_by_label(re.compile('Not in current Bot list'))).to_be_checked()
+        pform.get_by_label(re.compile('Not in current Bot list')).uncheck()
+        pform.get_by_label(re.compile('Research Bot')).check()
+        pform.locator('[type=submit]').click()
+        expect(pform).to_be_hidden()
+        self.assertEqual(self.saved, {'allowedBotIds': ['demo-bot']})
+        self.assertIn(('PATCH', 'private-skills/finance-report'), self.requests)
+        expect(private_row).to_contain_text('1 Bot only')
+
+        # Host skill scope-only edit uses PATCH rather than publishing a duplicate version.
+        host_row = page.locator('[data-skill-id=code-review]')
+        expect(host_row).to_contain_text('All Bots')
+        host_row.get_by_role('button', name=re.compile('Edit')).click()
+        sform = page.locator('#skill-form')
+        sform.get_by_role('radio', name='Selected Bots only').check()
+        sform.get_by_label(re.compile('Research Bot')).check()
+        sform.locator('[type=submit]').click()
+        expect(sform).to_be_hidden()
+        self.assertEqual(self.saved, {'allowedBotIds': ['demo-bot']})
+        self.assertIn(('PATCH', 'skills/code-review'), self.requests)
+        expect(host_row).to_contain_text('1 Bot only')
 
 
 if __name__ == '__main__':
