@@ -21,6 +21,7 @@ import { SkillBotAccess, validateWorkflowSkillId } from './skill-bot-access.mjs'
 import { ExecutionNode } from './execution-node.mjs';
 import { TailcatNetwork, tailcatAdmin } from './tailcat.mjs';
 import { Plugins } from './plugins.mjs';
+import { CursorPlugins } from './cursor-plugins.mjs';
 import { Webhooks } from './webhooks.mjs';
 import { Sharing } from './sharing.mjs';
 import { rewriteSharingUrls } from './sharing-api.mjs';
@@ -186,6 +187,7 @@ export async function createSelfHostServer(options = {}) {
   const federation = await new Federation(dataDir, { profile, network, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const push = await new PushService(dataDir, auth, { ...options.pushOptions, enabled: () => federation.role() === "primary" }).load();
   const plugins = await new Plugins(dataDir, { connectors, skills, hostCall: internalHostClient(hostUrl, internalToken) }).load();
+  const cursorPlugins = await new CursorPlugins(dataDir, { hostDataDir, ...(options.cursorPluginOptions ?? {}) }).load();
   const applications = await new Applications({ connectors, plugins, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const webhooks = await new Webhooks(dataDir).load();
   const sharing = await new Sharing(dataDir, { skills, plugins, profile, publicUrl: canonical,
@@ -397,7 +399,7 @@ export async function createSelfHostServer(options = {}) {
     if (await applicationsAdmin(request, response, path, applications, origin, { kind: 'admin', hash: hash(cookie(request, adminCookie)) }, {
       checkProbeLimit: () => limiter.check(`apps-probe:${request.socket.remoteAddress}`, 30),
     })) return;
-    if (await adminExtensions(request, response, path, { harness, skills, skillBotAccess, botRoster: () => hostStatus({ includeHidden: true }), executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
+    if (await adminExtensions(request, response, path, { harness, skills, skillBotAccess, botRoster: () => hostStatus({ includeHidden: true }), executionNode, plugins, cursorPlugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
     if (method === 'GET' && path === '/admin/api/speech')
       return sendJson(response, 200, speech.publicConfig());
     if (method === 'PUT' && path === '/admin/api/speech')
@@ -948,7 +950,7 @@ export async function createSelfHostServer(options = {}) {
     skills,
     skillBotAccess,
     executionNode,
-    plugins, applications,
+    plugins, cursorPlugins, applications,
     webhooks,
     sharing,
     federation,
@@ -995,6 +997,7 @@ export async function createSelfHostServer(options = {}) {
       notificationSettings.close();
       await push.close();
       await connectors.close();
+      await cursorPlugins.close();
       connections.close();
       for (const socket of sockets) socket.destroy();
       for (const target of [server, webServer])
@@ -1013,6 +1016,7 @@ export async function createSelfHostServer(options = {}) {
         skillBotAccess.store.tail,
         executionNode.store.tail,
         plugins.store.tail, plugins.operations,
+        cursorPlugins.store.tail, cursorPlugins.operations,
         webhooks.store.tail,
         sharing.store.tail,
         mediaSettings.store.tail, webSettings.store.tail, mediaServices.store.tail,

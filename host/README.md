@@ -179,6 +179,24 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
 
 客户端「已连接的应用」仍是全 Host 管理视图。白名单只保存在这台 Host，不随应用导出；导入的应用包、内置应用和 `mcp.json` 本地 stdio 服务不受此设置影响。所有 Bot 仍共用一个 Box；需要隔离文件、网络或不可信代码时，请拆分 Host。
 
+### 原生 `.cursor-plugin` 插件包（技能与子代理）
+
+除 `grokbot-app` JSON 应用包外，Host 还支持直接接入标准 `.cursor-plugin` 目录包（含 `.cursor-plugin/plugin.json`、`skills/`、`agents/` 等目录，兼容 Cursor 插件仓库及本地 Git 检出）：
+
+- **通过 CLI 导入本地目录或 Git 检出**（适合远端 Host 或按版本管理）：
+
+  ```sh
+  node tools/host-admin.mjs cursor-plugin-install --dir /path/to/my-cursor-plugin
+  node tools/host-admin.mjs cursor-plugin-list
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --enabled false
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --restore previous
+  node tools/host-admin.mjs cursor-plugin-remove --id my-plugin
+  ```
+
+- **通过只读目录挂载自动同步**：在实例目录中放置受管覆盖文件 `<实例目录>/cursor-plugins.yaml`（常规文件，不可为符号链接），把宿主上的插件目录（或包含多个插件的父目录）以只读 bind 方式挂载到 `host` 容器的 `/cursor-plugins`（或 `/cursor-plugins/<名称>`，`read_only: true`），并在 `.env` 中设置 `GROKBOT_CURSOR_PLUGINS_DIRS=/cursor-plugins`（多个目录用 `:` 分隔）。`deploy.py` 的 `up`、`update` 与 `recover` 都会自动加载 `<实例目录>/cursor-plugins.yaml`；`deploy.py` 与 `backup.py` 仅放行 `host` 上 `/cursor-plugins` 下的只读 bind 挂载，外部源目录**不随卷备份迁移**（恢复到新实例时需放置同样的 `cursor-plugins.yaml` 或改用 CLI 导入保存到 `host-data`）。管理服务以非重叠方式定期扫描变动并把整包快照物化到只读缓存，也可随时执行 `node tools/host-admin.mjs cursor-plugin-sync` 或 `POST /admin/api/cursor-plugins/sync` 立即同步。
+- **整包目录保留与隐藏技能**：整包原样物化到 `host-data/plugins/cursor-plugins/<id>/<rev12>/`，并在 `host-data/plugin-skills/cache.json` 注册技能。带 `disable-model-invocation: true` 的叶子技能不会暴露在模型自动目录里、也不占 `workflows/` 的 100 条上限，入口技能仍可通过 `../<技能名>/SKILL.md` 或向子代理传递绝对路径直接读取；同机 `compose.memory.yaml` 直接走只读挂载，远端或未挂载 Box 会自动校验同步到 `/home/box/.grokbot-plugins/<id>-<rev12>/`（目录 `0555`、文件 `0444`，旧版本在活跃回合与子代理结束后再回收）。
+- **插件子代理**：`plugin.json` 声明的 `agents/*.md` 会按通用机制注册给 Host 上所有 Bot（继承父 Bot 的模型路由）；带 `permissionMode: readonly` 或 `readonly: true` 的角色自动以只读模式运行，且仅保留只读工具（不含 `Shell`、MCP 调用和文件传输/写入工具）。导入与挂载扫描均自动跳过 `.git`、`node_modules` 并拒绝符号链接逃逸与无效权限声明。
+
 <a id="common-remote-mcp-urls"></a>
 ### 常见服务的远端 MCP 地址
 

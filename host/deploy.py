@@ -129,12 +129,20 @@ def initialise(home, args):
     print(json.dumps({'configCreated': True, 'publicUrl': origin, 'webClientUrl': web_client_url(instance_env(home))}))
 
 
+CURSOR_PLUGINS_COMPOSE = 'cursor-plugins.yaml'
+
+
 def compose(args, home, *, memory=False):
     if not (home / '.env').is_file():
         raise ValueError('No .env in the instance directory. Run init first or select --home.')
     name = 'compose.host.yaml' if args.host_only else 'compose.yaml'
-    overlay = ['-f', str(MEMORY_COMPOSE)] if memory else []
-    return ['docker', 'compose', '--env-file', str(home / '.env'), '-p', args.project, '-f', str(RELEASE / name), *overlay]
+    overlays = ['-f', str(MEMORY_COMPOSE)] if memory else []
+    plugins_override = home / CURSOR_PLUGINS_COMPOSE
+    if plugins_override.is_symlink():
+        raise ValueError(f'Instance {CURSOR_PLUGINS_COMPOSE} must be a regular file, not a symlink.')
+    if plugins_override.is_file():
+        overlays.extend(['-f', str(plugins_override)])
+    return ['docker', 'compose', '--env-file', str(home / '.env'), '-p', args.project, '-f', str(RELEASE / name), *overlays]
 
 
 def memory_overlay(dc):
@@ -223,6 +231,10 @@ def compose_mounts(service, definition):
         dest = posixpath.normpath('/' + target.lstrip('/'))
         if dest in by_target:
             raise ValueError(f'Duplicate effective Compose mount on {service} at {dest}.')
+        if (service == 'host' and mount.get('type') == 'bind' and mount.get('read_only') is True and
+                volume_backup.is_host_plugin_source_mount(dest)):
+            by_target[dest] = mount
+            continue
         if dest not in allowed and (mount.get('type') != 'tmpfs' or
                 any(posixpath.commonpath((root, dest)) in (root, dest) for root in allowed)):
             raise ValueError(f'Unmanaged mount on {service} at {dest} would be omitted from the backup.')
