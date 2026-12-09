@@ -15,11 +15,6 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Unreleased modifications
-------------------------
-Host: per-Bot access control for manually configured remote MCP connectors,
-including the administration form, Runner visibility and tool call enforcement.
-
 Modifications made in ProkBot Plus (2026-11-07 to 2026-12-09)
 --------------------------------------------------------------
 
@@ -259,6 +254,16 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-09)
      preserve concurrent instruction edits (host/server/connectors-store.mjs,
      host/server/connectors.mjs, host/server/applications.mjs,
      host/server/plugins.mjs, host/server/index.mjs).
+   - Per-Bot access for manually configured remote MCP connectors
+     (allowedBotIds: null for every Bot, a list for the listed Bots): the
+     admin form, PATCH /admin/api/apps/:id and /admin/api/bot-roster
+     (host/server/), the internal bot-access policy and the 403 check on
+     internal call; host/runtime/mcp-bot-access.mjs wraps SandAgentRunner so
+     turn-start tool discovery, mcp_status, custom instructions and the Bot's
+     own app management tools only show permitted connectors, subagents
+     inherit the parent's filtered view, and executors check the caller's
+     agentId again (host/runtime/host-mcp.mjs, host-mcp-remote.mjs,
+     recovered-host-execution.mjs).
 
 8. Linux deployment, ARM64, backup and recovery
    - host/deploy.py and host/release/: one operator entry point for checks,

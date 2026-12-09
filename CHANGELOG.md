@@ -4,10 +4,12 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
-## 未发布 / Unreleased
+## ProkBot Plus 1.29.0 (2026-12-09)
 
-- Host 管理页可将手动添加的远端 MCP 连接器限制给指定 Bot。其他 Bot 不会看到它的工具、状态或指令，也不能调用它。默认仍对全部 Bot 开放，不需要更新客户端。
-- Host admins can restrict a manually added remote MCP connector to specific Bots. Other Bots cannot see its tools, status or instructions, or call its tools. Existing connectors remain available to all Bots by default. No client update is required.
+Host 管理页可以把手动添加的远端 MCP 连接器限制给指定的 Bot。只有 Host 需要更新，要重新构建镜像；各客户端与 1.28.0 相同，不需要重新生成。改动通过了单元测试和管理页的无头浏览器测试，并在固定的官方 Host 库上用原版 Runner 和自动化子 Agent 核对过；还没有在运行中的 Host 上用真实模型试过。Host admins can now limit a manually added remote MCP connector to specific Bots. Only the Host needs updating, and its image has to be rebuilt; every client is the same as 1.28.0 and does not need rebuilding. The change passed unit tests and headless browser tests of the admin page, and was checked with the original Runner and an automation subagent in the pinned official Host library; it has not yet been tried with a real model on a running Host.
+
+- **按 Bot 限制远端连接器 / Limit a remote connector to specific Bots**（[#53](https://github.com/ferretgeek/prokbot-plus/issues/53)、[#54](https://github.com/ferretgeek/prokbot-plus/pull/54)，感谢 toRolex / thanks to toRolex）：在管理页「应用」里编辑手动添加的远端连接器，「可用 Bot」选「仅指定的 Bot」并勾选。下一轮起，其他 Bot 看不到它的工具、服务状态和自定义指令，也调用不了；子 Agent 跟随父 Bot 的范围，群聊里按各成员 Bot 自己的设置。不勾选任何 Bot 表示谁都不能用，新建的 Bot 不会自动加入。已有的连接器默认仍对全部 Bot 开放；不用重启，也不用重新授权。导入的应用包、内置应用和 `mcp.json` 的本地服务不受影响，客户端的「已连接的应用」仍显示整个 Host 的应用。所有 Bot 仍共用一个 Box，要隔离文件或网络请分开部署 Host。In the admin page's Apps view, edit a manually added remote connector, set Allowed Bots to Selected Bots only and tick the Bots. From the next turn, other Bots cannot see its tools, status or custom instructions, or call it; subagents follow their parent Bot, and in group chats each member Bot uses its own setting. Selecting no Bots allows none, and new Bots are not added automatically. Existing connectors stay open to every Bot; no restart or reauthorization is needed. Imported app packages, built-in apps and local services in `mcp.json` are unaffected, and Connected Apps in the client still shows every app on the Host. All Bots still share one Box; use separate Hosts to isolate files or networks.
+- **授权范围按空格分隔 / OAuth scopes split on spaces only**：应用表单里的「授权范围」现在只按空格拆分（表单本来就这样提示），含逗号的 scope 重新保存时不会再被拆成两个。The Scopes field of the app form now splits on spaces only (as the form already says), so a scope containing a comma is no longer split in two when the app is saved again.
 
 ## ProkBot Plus 1.28.0 (2026-12-09)
 
