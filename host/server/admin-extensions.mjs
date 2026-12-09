@@ -1,5 +1,6 @@
 import { check, jsonBody, sendJson, HttpError } from './security.mjs';
 import { pluginAdmin } from './plugins-api.mjs';
+import { cursorPluginAdmin } from './cursor-plugins-api.mjs';
 import { webhookAdmin } from './webhooks-api.mjs';
 import { sharingAdmin } from './sharing-api.mjs';
 import { federationAdmin } from './federation-api.mjs';
@@ -7,9 +8,10 @@ import { mediaAdmin } from './media-api.mjs';
 import { promptAdmin } from './prompt-api.mjs';
 
 /** Called after the common admin authentication and mutation-origin checks. */
-export async function adminExtensions(request, response, path, { harness, skills, skillBotAccess, botRoster, executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts }) {
+export async function adminExtensions(request, response, path, { harness, skills, skillBotAccess, botRoster, executionNode, plugins, cursorPlugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts }) {
   const method = request.method;
   if (await pluginAdmin(request, response, path, plugins)) return true;
+  if (cursorPlugins && await cursorPluginAdmin(request, response, path, cursorPlugins)) return true;
   if (await webhookAdmin(request, response, path, webhooks, verifyAgent)) return true;
   if (await sharingAdmin(request, response, path, sharing)) return true;
   if (await federationAdmin(request, response, path, federation)) return true;

@@ -179,6 +179,24 @@ The full package format, runnable examples and OAuth examples are in [server/app
 
 Connected Apps in the client remains a Host-wide management view. The allowlist stays on this Host and is not exported. Imported app packages, built-in apps and local stdio services in `mcp.json` are unaffected. All Bots still share one Box; use separate Hosts to isolate files, networks or untrusted code.
 
+### Native `.cursor-plugin` packages (skills and subagents)
+
+Alongside `grokbot-app` JSON packages, the Host natively supports `.cursor-plugin` directory packages (`.cursor-plugin/plugin.json` with `skills/` and `agents/`, compatible with Cursor plugin repositories and local Git checkouts):
+
+- **Import a local directory or Git checkout via CLI** (works against local or remote Hosts with version history and rollback):
+
+  ```sh
+  node tools/host-admin.mjs cursor-plugin-install --dir /path/to/my-cursor-plugin
+  node tools/host-admin.mjs cursor-plugin-list
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --enabled false
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --restore previous
+  node tools/host-admin.mjs cursor-plugin-remove --id my-plugin
+  ```
+
+- **Auto-sync read-only mounted directories**: place a managed override file at `<instance-dir>/cursor-plugins.yaml` (regular file, not a symlink) adding a read-only bind mount on the `host` container at `/cursor-plugins` (or `/cursor-plugins/<name>`, `read_only: true`), and set `GROKBOT_CURSOR_PLUGINS_DIRS=/cursor-plugins` in `.env` (colon-separated for multiple paths). `deploy.py` automatically includes `<instance-dir>/cursor-plugins.yaml` on `up`, `update`, and `recover`; `deploy.py` and `backup.py` permit only read-only bind mounts on `host` under `/cursor-plugins` while keeping unmanaged-mount checks for everything else, and external source mounts are **not included in volume backups** (re-apply `cursor-plugins.yaml` on recovery, or import via CLI so the package is stored in `host-data`). The admin service polls non-overlappingly and materializes immutable read-only snapshots automatically; run `node tools/host-admin.mjs cursor-plugin-sync` or `POST /admin/api/cursor-plugins/sync` to refresh immediately.
+- **Full directory tree preservation and hidden skills**: each enabled plugin is materialized intact under `host-data/plugins/cursor-plugins/<id>/<rev12>/` and indexed in `host-data/plugin-skills/cache.json`. Leaf skills with `disable-model-invocation: true` stay hidden from the model's auto-catalog and outside the 100-skill `workflows/` limit, while remaining accessible via `../<skill>/SKILL.md` relative navigation or absolute paths passed to subagents. Same-machine deployments with `compose.memory.yaml` use the read-only mount directly; remote or unmounted Boxes sync a checksum-verified read-only mirror at `/home/box/.grokbot-plugins/<id>-<rev12>/` (`0555` dirs / `0444` files, reclaiming retired revisions only after active turns and subagents finish).
+- **Plugin subagents**: `agents/*.md` files declared in `plugin.json` are registered generically for every Bot on the Host (inheriting the parent Bot's model route); roles declaring `permissionMode: readonly` or `readonly: true` run in readonly mode with a strict read-only tool allowlist (excluding `Shell`, MCP calls, and file-transfer/write tools). Both import and directory sync skip `.git` and `node_modules` and reject symlinks or invalid permission declarations.
+
 <a id="common-remote-mcp-urls"></a>
 ### Common remote MCP URLs
 
