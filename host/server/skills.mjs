@@ -3,6 +3,7 @@ import { mkdir, chmod, readFile } from 'node:fs/promises';
 import { JsonStore, writePrivate, readJson } from './storage.mjs';
 import { check } from './security.mjs';
 import { digest, packageId, validateFiles, textField } from './package-files.mjs';
+import { readSkillMarkdown } from './skill-markdown.mjs';
 
 const LOCALES = ['en', 'zh-CN'];
 
@@ -197,27 +198,29 @@ export class Skills {
 /** Publish complete version directories first, then atomically expose an original-format index. */
 export async function materializeSkills(dataDir, hostDataDir) {
   const catalog = await readJson(join(dataDir, 'skill-catalog.json'), { skills: [], revision: 0 });
-  const cacheDir = join(hostDataDir, 'managed-skills'), skills = [];
+  const cacheDir = join(hostDataDir, 'managed-skills'), skills = [], files = [];
+  const versionsDir = join(cacheDir, 'skills');
   await mkdir(cacheDir, { recursive: true, mode: 0o755 });
   for (const item of catalog.skills.filter(item => item.enabled)) {
     const current = item.versions.find(version => version.id === item.current);
     // Stable catalog identity; immutable file paths keep in-flight reads on their selected version.
-    const directory = join(cacheDir, 'skills', `${item.id}-${item.current.slice(0, 12)}`);
+    const directory = join(versionsDir, `${item.id}-${item.current.slice(0, 12)}`);
     for (const file of current.files) {
       const filename = join(directory, file.path);
       await mkdir(dirname(filename), { recursive: true, mode: 0o755 });
       const expected = Buffer.from(file.content, file.encoding);
       const previous = await readFile(filename).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       if (!previous || !previous.equals(expected)) { await writePrivate(filename, expected); await chmod(filename, 0o444); }
+      files.push({ filename, path: `${item.id}-${item.current.slice(0, 12)}/${file.path}`, sha256: file.sha256 });
     }
-    const source = current.files.find(file => file.path === 'SKILL.md').content;
+    const { body, disableModelInvocation } = readSkillMarkdown(current.files.find(file => file.path === 'SKILL.md').content);
     skills.push({ id: item.id, name: current.name, description: current.description,
-      body: source.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ''), source: item.source,
+      body, disableModelInvocation, source: item.source,
       filePath: join(directory, 'SKILL.md'), requiresTools: current.requiresTools, revision: item.current });
   }
   const previous = await readJson(join(cacheDir, 'cache.json'), null);
-  if (JSON.stringify(previous?.skills) === JSON.stringify(skills)) return { revision: catalog.revision, skills };
-  const index = { fetchedAt: Date.now(), skills };
-  await writePrivate(join(cacheDir, 'cache.json'), JSON.stringify(index));
-  return { revision: catalog.revision, skills };
+  const unchanged = JSON.stringify(previous?.skills) === JSON.stringify(skills);
+  const index = { fetchedAt: unchanged ? previous.fetchedAt : Date.now(), skills };
+  if (!unchanged) await writePrivate(join(cacheDir, 'cache.json'), JSON.stringify(index));
+  return { revision: catalog.revision, ...index, files, versionsDir };
 }

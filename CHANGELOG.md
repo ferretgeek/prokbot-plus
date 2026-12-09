@@ -4,6 +4,10 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
+## 未发布 / Unreleased
+
+- **技能调用与 Box 同步 / Skill invocation and Box sync**：Bot 模板导入保留 `disable-model-invocation: true`，但不带入触发器或远程来源；`workflows/` 和 Host 托管技能遵守同一条自动目录规则。托管技能的目录项和 Box 文件使用同一版本；禁用或移除后的 Box 副本在没有其他运行回合时清理。Bot template imports retain `disable-model-invocation: true` without importing triggers or remote sources. Private workflows and Host-managed skills honor the same automatic catalog rule. Managed catalog entries and Box files use the same version, and disabled or deleted Box copies are reclaimed when no other turns are running.
+
 ## ProkBot Plus 1.29.0 (2026-12-09)
 
 Host 管理页可以把手动添加的远端 MCP 连接器限制给指定的 Bot。只有 Host 需要更新，要重新构建镜像；各客户端与 1.28.0 相同，不需要重新生成。改动通过了单元测试和管理页的无头浏览器测试，并在固定的官方 Host 库上用原版 Runner 和自动化子 Agent 核对过；还没有在运行中的 Host 上用真实模型试过。Host admins can now limit a manually added remote MCP connector to specific Bots. Only the Host needs updating, and its image has to be rebuilt; every client is the same as 1.28.0 and does not need rebuilding. The change passed unit tests and headless browser tests of the admin page, and was checked with the original Runner and an automation subagent in the pinned official Host library; it has not yet been tried with a real model on a running Host.

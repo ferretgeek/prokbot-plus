@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { readFile, readdir } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { materializeSkills } from '../server/skills.mjs';
 import { readJson } from '../server/storage.mjs';
-import { packagePath } from '../server/package-files.mjs';
 
 const root = '/workspace/.grokbot-skills';
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -25,43 +27,117 @@ source=Path(sys.argv[1]);target=Path(sys.argv[2])
 if source.is_symlink() or target.is_symlink() or any(p.is_symlink() for p in target.parents): raise ValueError('unexpected skills link')
 if hashlib.sha256(source.read_bytes()).hexdigest()!=sys.argv[3]: raise ValueError('skill file checksum mismatch')
 source.chmod(0o444);os.replace(source,target)`;
-const owners = new WeakMap();
+// Anchor the sweep to real directories, even if the workspace is changed while
+// it runs. The fd-based rmtree must not follow links inside a retired tree.
+const removeRetired = `import os,shutil,sys,json
+retired=set(json.loads(sys.argv[2]))
+flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+workspace=os.open(os.path.dirname(sys.argv[1]),flags)
+try:
+ fd=os.open(os.path.basename(sys.argv[1]),flags,dir_fd=workspace)
+except FileNotFoundError:
+ sys.exit(0)
+if not shutil.rmtree.avoids_symlink_attacks: raise ValueError('unsafe rmtree')
+with os.scandir(fd) as entries:
+ for entry in entries:
+  if entry.name in retired and entry.is_dir(follow_symlinks=False):
+   shutil.rmtree(f'/proc/self/fd/{fd}/{entry.name}')`;
 
-/** The original Read tool runs on the execution node, which need not share Host storage. */
-export async function syncSkillFiles(options, library, data = process.env.GROKBOT_DATA_DIR) {
+const skillTurn = new AsyncLocalStorage();
+const activeTurns = new Set();
+let sweep, syncQueue = Promise.resolve(), materialization = Promise.resolve();
+
+/** The timer and turns must not replace the index out of publication order. */
+export function refreshManagedSkills(
+  data = process.env.GROKBOT_DATA_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state',
+  host = process.env.SAND_DATA_ROOT ?? join(process.env.GROKBOT_STATE_DIR ?? '/research/state', 'host-data'),
+) {
+  const next = materialization.catch(() => {}).then(() => materializeSkills(data, host));
+  materialization = next;
+  return next;
+}
+
+/** All recovered Harness runs, including native subagents, share the Box workspace. */
+export function wrapSkillTurns(createRunShell) {
+  return (...args) => {
+    const shell = createRunShell(...args);
+    return { ...shell, async run(...runArgs) {
+      const turn = {};
+      activeTurns.add(turn);
+      try {
+        // A new run must not use an old prompt while a sweep is in progress.
+        if (sweep) await sweep;
+        return await skillTurn.run(turn, () => shell.run(...runArgs));
+      } finally { activeTurns.delete(turn); }
+    } };
+  };
+}
+
+export function currentManagedSkills() { return skillTurn.getStore()?.managed; }
+
+export async function prepareTurnSkills(options, library) {
+  const turn = skillTurn.getStore();
+  if (!turn || !activeTurns.has(turn)) return;
+  if (turn.preparing) return turn.preparing;
+  turn.preparing = syncQueue.catch(() => {}).then(async () => {
+    if (!activeTurns.has(turn)) return;
+    const snapshot = await refreshManagedSkills();
+    const { skills, fetchedAt } = snapshot;
+    const paths = await syncSkillFiles(options, library, snapshot, turn);
+    turn.managed = { index: { skills, fetchedAt }, paths };
+  });
+  syncQueue = turn.preparing;
+  await turn.preparing;
+}
+
+/** Copy the files from the selected Host versions, not a second catalog read. */
+async function syncSkillFiles(options, library, { skills, files, versionsDir }, turn) {
   const box = options.remoteBox;
-  if (!data || !box) return new Map();
-  const prior = owners.get(box) ?? Promise.resolve();
-  const pending = prior.catch(() => {}).then(async () => {
-    const catalog = await readJson(join(data, 'skill-catalog.json'), { skills: [] });
-    const files = [], paths = new Map();
-    for (const skill of catalog.skills.filter(item => item.enabled)) {
-      const content = skill.versions.find(item => item.id === skill.current);
-      const prefix = packagePath(`${skill.id}-${skill.current.slice(0, 12)}`);
-      paths.set(skill.id, { path: `${root}/${prefix}/SKILL.md`, revision: skill.current });
-      for (const file of content.files) files.push({ ...file, path: `${prefix}/${packagePath(file.path)}` });
-    }
-    if (!files.length) return paths;
-    const [ctx, cancel] = library.createContext().withCancel();
-    const timer = setTimeout(() => cancel(new Error('Skill synchronization timed out')), 60000);
-    let shell;
-    const { shellExecutorResource, buildHostShellArgs } = library.getComputerRecoveryBindings();
-    const run = async command => {
-      const result = await shell.execute(ctx, buildHostShellArgs({ command, name: 'python3', workingDirectory: '/workspace', toolCallId: `skills-sync-${randomUUID()}` }));
-      if (result.result?.case !== 'success' || result.result.value.exitCode !== 0) throw new Error('Skill synchronization failed on the execution node');
-      return result.result.value.stdout;
-    };
-    try {
+  if (!box) return new Map();
+  const [ctx, cancel] = library.createContext().withCancel();
+  const timer = setTimeout(() => cancel(new Error('Skill synchronization timed out')), files.length ? 60_000 : 5_000);
+  let shell;
+  const { shellExecutorResource, buildHostShellArgs } = library.getComputerRecoveryBindings();
+  const run = async command => {
+    const result = await shell.execute(ctx, buildHostShellArgs({ command, name: 'python3', workingDirectory: '/workspace', toolCallId: `skills-sync-${randomUUID()}` }));
+    if (result.result?.case !== 'success' || result.result.value.exitCode !== 0) throw new Error('Skill synchronization failed on the execution node');
+    return result.result.value.stdout;
+  };
+  try {
+    if (files.length) {
       const connection = await box.ensureReady(ctx, options.getAgentId?.());
       shell = connection.remoteAccessor.get(shellExecutorResource);
       const missing = new Set(JSON.parse(await run(`python3 -c ${quote(checkFiles)} ${quote(root)} ${quote(JSON.stringify(files.map(({ path, sha256 }) => ({ path, sha256 }))))}`)));
       for (const file of files.filter(file => missing.has(file.path))) {
         const temporary = `${root}/.upload-${randomUUID()}`;
-        await box.uploadFile(ctx, options.getAgentId?.(), temporary, Buffer.from(file.content, file.encoding));
+        await box.uploadFile(ctx, options.getAgentId?.(), temporary, await readFile(file.filename));
         await run(`python3 -c ${quote(publishFile)} ${quote(temporary)} ${quote(`${root}/${file.path}`)} ${quote(file.sha256)}`);
       }
-      return paths;
-    } finally { clearTimeout(timer); cancel(); }
-  });
-  owners.set(box, pending); return pending;
+    }
+    if (activeTurns.size === 1 && activeTurns.has(turn)) {
+      sweep = Promise.resolve().then(async () => {
+        // The Host retains every materialized version, including legacy copies.
+        // Names in the Box alone are not evidence that a directory is ours.
+        const published = await readdir(versionsDir, { withFileTypes: true }).catch(error => {
+          if (error.code === 'ENOENT') return [];
+          throw error;
+        });
+        // Keep both the turn's selection and skills enabled during its upload.
+        const latest = await readJson(join(process.env.GROKBOT_DATA_DIR, 'skill-catalog.json'), { skills: [] });
+        const keep = new Set([...skills.map(skill => skill.id), ...latest.skills.filter(skill => skill.enabled).map(skill => skill.id)]);
+        const retired = published.filter(entry => {
+          const match = /^([a-z][a-z0-9-]{0,63})-[0-9a-f]{12}$/.exec(entry.name);
+          return entry.isDirectory() && match && !keep.has(match[1]);
+        }).map(entry => entry.name);
+        if (!retired.length || !activeTurns.has(turn)) return;
+        // Empty catalogs still retire files, but need not start a desktop.
+        shell ??= (await box.mcpResourceAccessor(ctx)).get(shellExecutorResource);
+        if (activeTurns.has(turn)) {
+          await run(`python3 -c ${quote(removeRetired)} ${quote(root)} ${quote(JSON.stringify(retired))}`);
+        }
+      }).catch(() => console.error('[skills] Box cleanup deferred')).finally(() => { sweep = undefined; });
+      await sweep;
+    }
+    return new Map(skills.map(skill => [skill.id, `${root}/${basename(dirname(skill.filePath))}/SKILL.md`]));
+  } finally { clearTimeout(timer); cancel(); }
 }
