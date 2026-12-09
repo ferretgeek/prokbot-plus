@@ -46,6 +46,10 @@ with os.scandir(fd) as entries:
 const skillTurn = new AsyncLocalStorage();
 const activeTurns = new Set();
 let sweep, syncQueue = Promise.resolve(), materialization = Promise.resolve();
+// Box directories this process already reclaimed. Uploading a version makes it
+// eligible again; a failed cleanup waits before the next attempt.
+const reclaimed = new Set();
+let cleanupRetryAt = 0;
 
 /** The timer and turns must not replace the index out of publication order. */
 export function refreshManagedSkills(
@@ -94,6 +98,7 @@ export async function prepareTurnSkills(options, library) {
 async function syncSkillFiles(options, library, { skills, files, versionsDir }, turn) {
   const box = options.remoteBox;
   if (!box) return new Map();
+  for (const file of files) reclaimed.delete(file.path.slice(0, file.path.indexOf('/')));
   const [ctx, cancel] = library.createContext().withCancel();
   const timer = setTimeout(() => cancel(new Error('Skill synchronization timed out')), files.length ? 60_000 : 5_000);
   let shell;
@@ -128,14 +133,18 @@ async function syncSkillFiles(options, library, { skills, files, versionsDir }, 
         const retired = published.filter(entry => {
           const match = /^([a-z][a-z0-9-]{0,63})-[0-9a-f]{12}$/.exec(entry.name);
           return entry.isDirectory() && match && !keep.has(match[1]);
-        }).map(entry => entry.name);
-        if (!retired.length || !activeTurns.has(turn)) return;
+        }).map(entry => entry.name).filter(name => !reclaimed.has(name));
+        if (!retired.length || Date.now() < cleanupRetryAt || !activeTurns.has(turn)) return;
         // Empty catalogs still retire files, but need not start a desktop.
         shell ??= (await box.mcpResourceAccessor(ctx)).get(shellExecutorResource);
         if (activeTurns.has(turn)) {
           await run(`python3 -c ${quote(removeRetired)} ${quote(root)} ${quote(JSON.stringify(retired))}`);
+          for (const name of retired) reclaimed.add(name);
         }
-      }).catch(() => console.error('[skills] Box cleanup deferred')).finally(() => { sweep = undefined; });
+      }).catch(() => {
+        cleanupRetryAt = Date.now() + 5 * 60_000;
+        console.error('[skills] Box cleanup deferred');
+      }).finally(() => { sweep = undefined; });
       await sweep;
     }
     return new Map(skills.map(skill => [skill.id, `${root}/${basename(dirname(skill.filePath))}/SKILL.md`]));

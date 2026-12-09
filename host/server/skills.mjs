@@ -2,7 +2,7 @@ import { join, dirname } from 'node:path';
 import { mkdir, chmod, readFile } from 'node:fs/promises';
 import { JsonStore, writePrivate, readJson } from './storage.mjs';
 import { check } from './security.mjs';
-import { digest, packageId, validateFiles, textField } from './package-files.mjs';
+import { digest, packageId, packagePath, validateFiles, textField } from './package-files.mjs';
 import { readSkillMarkdown } from './skill-markdown.mjs';
 
 const LOCALES = ['en', 'zh-CN'];
@@ -206,7 +206,7 @@ export async function materializeSkills(dataDir, hostDataDir) {
     // Stable catalog identity; immutable file paths keep in-flight reads on their selected version.
     const directory = join(versionsDir, `${item.id}-${item.current.slice(0, 12)}`);
     for (const file of current.files) {
-      const filename = join(directory, file.path);
+      const filename = join(directory, packagePath(file.path));
       await mkdir(dirname(filename), { recursive: true, mode: 0o755 });
       const expected = Buffer.from(file.content, file.encoding);
       const previous = await readFile(filename).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });

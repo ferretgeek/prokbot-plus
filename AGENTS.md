@@ -37,12 +37,12 @@ ProkBot Plus 是 ProkBot（https://gitee.com/ahaduoduoduo/ProkBot ，基于提�
 ```sh
 node ci/check-inputs.mjs                   # 离线检查固定版本、补丁清单和预编译外壳摘要
 python3 host/deploy.py --help              # 对外部署、备份与升级入口；不是容器内的 host/deploy/
-node --test "host/tests/*.test.mjs"        # 服务端
+node --test "host/tests/*.test.mjs"        # 服务端（先 npm ci --prefix host/server --omit=dev --ignore-scripts）
 node --test "windows/tests/*.test.mjs"     # Windows 客户端
 node --test "mac/tests/*.test.mjs"         # Mac / 共用客户端
 node --test "linux/tests/*.test.mjs"       # Linux 客户端
 node --test "android/tests/*.test.mjs"     # Android 客户端
-node --test "web/tests/*.test.mjs"         # 网页版（Host 的网页版路由测试需要先 npm ci --prefix host/server）
+node --test "web/tests/*.test.mjs"         # 网页版（Host 的网页版路由测试同样需要先 npm ci）
 node windows/patchers/desktop/patch.mjs    # 在 Windows 上生成客户端，输出 windows/output/（已忽略）
 node linux/patchers/desktop/patch.mjs      # 生成 Linux 便携客户端（x64/arm64），输出 linux/output/（已忽略）
 node windows/tools/desktop-recipes/build.mjs --check   # 改了 spec.mjs 或 extensions/ 后去掉 --check 重新生成 recipe

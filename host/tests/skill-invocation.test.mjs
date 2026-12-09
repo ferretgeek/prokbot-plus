@@ -194,3 +194,24 @@ test('a timed-out turn cannot collect files still in use by the sole remaining t
     assert.match(await f.readOnBox(pinnedPath), /Follow the recipe/);
   } finally { release.resolve(); await reading; }
 });
+
+test('a reclaimed Box directory is swept again only after that version is uploaded again', linuxBox, async t => {
+  const f = await runnerFixture(t);
+  await f.skills.publish(skill('disable-model-invocation: false'));
+  const [row] = await f.runner().run();
+  let commands = 0;
+  f.onExec(async () => { commands += 1; });
+  await f.skills.update('example', { enabled: false });
+  assert.deepEqual(await f.runner().run(), []);
+  await assert.rejects(f.readOnBox(row.filePath), { code: 'ENOENT' });
+  assert.equal(commands, 1);
+  // The Host keeps the retired version, but the Box has nothing left to reclaim.
+  await f.runner().run();
+  assert.equal(commands, 1);
+  await f.skills.update('example', { enabled: true });
+  assert.equal((await f.runner().run())[0].filePath, row.filePath);
+  assert.match(await f.readOnBox(row.filePath), /Follow the recipe/);
+  await f.skills.update('example', { enabled: false });
+  await f.runner().run();
+  await assert.rejects(f.readOnBox(row.filePath), { code: 'ENOENT' });
+});
