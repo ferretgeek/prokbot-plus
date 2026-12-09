@@ -260,6 +260,10 @@ Bot 做有风险的操作前，原版会问官方分类服务。这里改用你�
 
 Bot 和技能发布到自己的 Host，或在管理页「分享」导出、导入 ZIP，在 Host 之间传递。桌面客户端只注册 `grokbot-local://` 链接，不接管官方的 `grokbot://`（包括官方网站的模板链接 `grokbot://app/v1/bot-template`），以免和同一台电脑上的官方客户端冲突。
 
+`workflows/` 和 Host 托管技能的 `SKILL.md` 若在顶层 YAML 写了布尔值 `disable-model-invocation: true`，便不进入模型的自动技能目录；仍可由用户显式调用或按路径读取。这不是访问控制。Bot 模板保留这个标记，但导入不会恢复技能的触发器或远程来源。
+
+恢复核心会在加载回合规则时从同一份 `managed-skills/` 物化快照生成模型目录并同步 Box 文件。启用中的技能保留 Box 上的旧版本，供已缓存的提示词读取；停用或删除后，在没有其他运行回合（包括子 Agent）的后续回合中回收 `/workspace/.grokbot-skills/` 下能与 Host 物化版本对应的目录。回收不跟随符号链接，只清理 Box 副本，不删除 Host 版本历史。这个协调以单个 Host 进程管理一个 Box 工作区为前提。
+
 开发时用一个 `grokbot-app` JSON 声明代码、远程 MCP 或技能，在管理页导入和授权。代码应用在执行电脑上运行，沿用该用户的文件和网络权限。完整格式与 OAuth 示例在 `host/server/application-guide.md`，这也是 Bot 写应用时读取的指南。
 
 远端 MCP 的自动探测与 OAuth 动态客户端注册（DCR）由 `host/server/connectors-net.mjs`、`host/server/connectors-discovery.mjs` 和 `ConnectorOAuth` 实现。`POST /admin/api/apps/probe` 只返回填表所需的探测结果：保留管理员填写的 MCP 地址原有 HTTP/HTTPS 行为，对远端返回的元数据地址（`resource_metadata`、`authorization_servers` 及各 OAuth 端点）通过 `@modelcontextprotocol/sdk` 1.32.1 执行 RFC 9728 / RFC 8414 发现，校验 RFC 9728 §3.3 `resource`、RFC 8414 §3.3 `issuer` 和 PKCE `S256` 支持，并在连接时做 DNS 重绑定校验（不跟随重定向，但猜测的 well-known 地址被重定向时像 SDK 一样换下一个候选；限制响应大小与超时；公网 MCP 的元数据与 OAuth 端点强制 `public-only` HTTPS，仅当管理员填写的 MCP 地址全部解析为局域网/回环时放宽；不写 Client ID 的 `grokbot-app` / `submit_application` 应用始终强制 `public-only` HTTPS）。PRM 的 `resource` 须等于 MCP 地址或与它同源的路径前缀（与 SDK 的 `checkResourceAllowed` 一致）。`198.18.0.0/15` 按公网处理，因为 Clash / mihomo 等 fake-ip 代理会把所有域名解析到这个网段。`ConnectorOAuth` 在 `begin()` 按需运行 RFC 7591 DCR，将密封后的注册结果按授权服务器与 `redirectUri` 单独存入 `catalog.json`，写入时传 `{ configuration: false }` 以保持 `updatedAt` 不变并保证导出包不含凭据；授权服务对注册的客户端回 `invalid_client` 时丢弃这条注册，下次授权重新注册。DCR 应用换取和刷新 token 通过受保护的网络层发送，支持 `client_secret_basic`、`client_secret_post` 和 `none`；手动填写 Client ID 的应用和代码应用照旧直接请求自己配置的地址。RFC 9207 `issuer` 原样保留（仅当元数据声明 `authorization_response_iss_parameter_supported` 为 `true` 时在发现阶段记录）。
@@ -320,7 +324,7 @@ node --test "android/tests/*.test.mjs"   # Android 客户端
 node --test "web/tests/*.test.mjs"       # 网页版
 ```
 
-- Host 的网页版路由测试需要先执行 `npm ci --prefix host/server --omit=dev --ignore-scripts`，否则这一项跳过。
+- Host 和网页版测试需要先执行 `npm ci --prefix host/server --omit=dev --ignore-scripts`。
 - 在 Git Bash 里运行 Host 测试时，PATH 里的 `/usr/bin/tar` 会让两项部署用例失败，要把 `C:\Windows\System32` 放在前面，使用 Windows 自带的 `tar.exe`。
 - **可靠性层的启动检查**：生成的 `seed/release-reliability/manifest.json`（`grokbot-release-seed/v2`）除了生成文件，还记录这些文件导入的运行时模块（目前是 `host/runtime/codex-prompt.mjs` 和 `host/runtime/reliability/` 的 `handoff-store.mjs`、`tool-journal.mjs`、`tool-order.mjs`，以及它们的相对导入）的 SHA-256。Host 启动时 `reliability/prepare.mjs` 逐一核对，并核对 `/data/runtime/reliable-core/<摘要>/` 里的缓存，任何一处被改过就拒绝启动。改了这几个模块或给它们加了导入，`host/tests/reliability-prepare.test.mjs` 会失败，需要重新生成 manifest recipe：用 `host/release/patch-host.py` 从官方 Host 原包生成到新目录；以原 `manifest.json` 的 `status` 为参数调用 `seed-manifest.mjs` 的 `writeSeedManifest(<输出>/seed/release-reliability, host/runtime, status)`；再运行 `python host/release/bytepatch.py create --source <输出>/original/host-main.cjs --target <输出>/seed/release-reliability/manifest.json --output <新文件>`，用它替换 `host/recipes/host/release-reliability__manifest.json.gbp.gz`。
 - **预编译 Tailcat**：`host/bin/grokbot-tailcat`、`host/bin/linux-arm64/grokbot-tailcat`、`mac/dist/network/grokbot-tailcat`、`mac/dist/network/x64/grokbot-tailcat` 和 `windows/dist/network/grokbot-tailcat.exe` 都由 `host/network/tailcat` 用 `host/network/build-tailcat.py --target linux-amd64|linux-arm64|darwin-arm64|darwin-amd64|windows-amd64 --output <目录>` 编译（Go 版本由 `go.mod` 经 `GOTOOLCHAIN` 固定，`CGO_ENABLED=0`）。先提交源码改动，再在干净的工作区编译、输出到仓库外，`go version -m` 才会显示 `vcs.modified=false`；之后复制进来并恢复可执行权限。`host/network/tailcat` 和 `ios/network/tailcat` 要保持一致。

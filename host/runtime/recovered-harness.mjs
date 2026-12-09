@@ -1,5 +1,6 @@
 import { constructRecoveredModules } from './recovered-modules.mjs';
 import { wrapAnysphereAgent, wrapCreateTurnAgentComposition } from './turn-continuity.mjs';
+import { wrapSkillTurns } from './skill-files.mjs';
 
 export function constructRecoveredHarness(library, directory) {
   const original = library.getHarnessRecoveryBindings();
@@ -13,6 +14,7 @@ export function constructRecoveredHarness(library, directory) {
   return constructRecoveredModules(library.harnessRecoveryPlan, bindings, directory, 'Harness', {
     overrides: {
       createTurnAgentComposition: recovered => wrapCreateTurnAgentComposition(recovered),
+      createTurnRunShell: wrapSkillTurns,
     },
   });
 }

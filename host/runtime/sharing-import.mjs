@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { readJson, writePrivate } from '../server/storage.mjs';
 import { check } from '../server/security.mjs';
 import { normalizeRecipe, shareDigest } from '../server/sharing-package.mjs';
+import { readSkillMarkdown } from '../server/skill-markdown.mjs';
 
 /** The importer uses the shipped transcript, skills, automation and memory stores. */
 export function decorateLocalSharingApi({ api, host, dataDir = process.env.GROKBOT_DATA_DIR ?? process.env.GROKBOT_STATE_DIR }) {
@@ -26,13 +27,15 @@ export function decorateLocalSharingApi({ api, host, dataDir = process.env.GROKB
     let created = existing ? { agent: existing } : await manager.createAgent(recipe.profile, 'user', { agentId, isIntroductionSuppressed: true });
     // Each import has a fresh identity. A failed setup is retained for the same request to resume.
     for (const [index, skill] of recipe.skills.entries()) if (!state.skills.includes(index)) {
-      // Original recipes contain a serialized SKILL.md. Keep its prose while discarding
-      // imported frontmatter fields such as live source references and triggers.
-      const body = skill.content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trim();
+      // Carry only the invocation restriction, not live sources or triggers.
+      const parsed = readSkillMarkdown(skill.content);
+      const body = parsed.body.trim();
       check(body, 400, 'Skill body is empty');
-      const markdown = `---\nname: ${JSON.stringify(skill.name)}\ndescription: ${JSON.stringify(skill.description)}\n---\n\n${body}\n`;
+      const invocation = parsed.disableModelInvocation ? 'disable-model-invocation: true\n' : '';
+      const markdown = `---\nname: ${JSON.stringify(skill.name)}\ndescription: ${JSON.stringify(skill.description)}\n${invocation}---\n\n${body}\n`;
       const prior = await manager.getAgentWorkflows(agentId);
-      if (!prior.some(item => item.name === skill.name && item.body?.trim() === body)) {
+      if (!prior.some(item => item.source === 'workflow' && item.name === skill.name && item.body?.trim() === body &&
+        (item.disableModelInvocation === true) === parsed.disableModelInvocation)) {
         const result = await manager.importAgentSkillMarkdown(agentId, markdown, skill.name);
         check(result.result?.imported?.length > 0, 422, 'Skill could not be imported');
       }

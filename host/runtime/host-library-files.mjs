@@ -2,7 +2,7 @@ import { access, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promise
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { withSkillDependencies } from './host-skills.mjs';
-import { syncSkillFiles } from './skill-files.mjs';
+import { prepareTurnSkills } from './skill-files.mjs';
 import { syncTurnAttachments } from './host-attachments.mjs';
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -67,10 +67,10 @@ export function withLocalLibraryRunner(BaseRunner, library) {
       const store = withSkillDependencies(options.skillStore);
       super({ ...options, skillStore: store, requestContext: { ...context,
         resolveRules: async () => {
-          this.skillStore?.setExecutionPaths?.(await syncSkillFiles(options, library));
+          await prepareTurnSkills(options, library);
           return [
-          ...(await context.resolveRules() ?? []),
-          ...await libraryRulesForTurn(options, library),
+            ...(await context.resolveRules() ?? []),
+            ...await libraryRulesForTurn(options, library),
           ];
         },
       } });

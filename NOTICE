@@ -721,6 +721,14 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-09)
       (requires the 1.9.0 fallback files) and ci/official-snapshot.json
       (records the official 1.10.0 channels).
 
+37. Skill invocation and versioned Box copies.
+    - Host library COPY/ADD recipes carry the invocation flag through
+      workflow import, storage and template export, and into the existing
+      model-catalog filter for workflows and managed skills.
+    - Host runtime and server use one materialized skill snapshot for the
+      turn's catalog and Box files, and safely reclaim retired Box copies.
+    - The server uses the yaml package (ISC) to read SKILL.md frontmatter.
+
 Upstream ProkBot changes incorporated
 -------------------------------------
 
