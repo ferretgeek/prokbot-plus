@@ -31,8 +31,6 @@ const READONLY_ALLOWED_TOOL_NAMES = new Set([
 ]);
 
 export const DEFAULT_READONLY_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const DEFAULT_DETACHED_LEASE_POLL_MS = 1000;
-const DETACHED_LEASE_FALLBACK_MS = 30 * 60 * 1000;
 
 const manifestCacheByPath = new Map();
 const readonlySessionsCacheByPath = new Map();
@@ -356,18 +354,28 @@ async function releaseHandoffLease(handoff) {
   if (!handoff || handoff.released) return;
   handoff.released = true;
   if (handoff.cleanupAbort) handoff.cleanupAbort();
-  if (handoff.cleanupDetached) handoff.cleanupDetached();
   if (handoff.revKeys.length) {
     await releaseHostLeases(handoff.hostDataDir, handoff.revKeys, { stateDir: handoff.stateDir });
   }
 }
 
+const emptyPluginManifest = () => ({
+  plugins: [],
+  skillCache: { fetchedAt: Date.now(), currentUserId: null, skills: [], authBlocked: [] },
+  agents: [],
+});
+
 /**
  * Acquire leases for a subagent's manifest, refreshing to the current disk manifest if a resumed
- * session's earlier revisions were pruned past retentionMs. Never fails a resume because an old
- * revision was retired.
+ * session's earlier revisions were pruned past retentionMs. Never fails a subagent creation or
+ * resume because of pruned revisions or lease lock contention; degrades cleanly to no plugins.
  */
 async function acquireManifestLeasesWithRefresh(hostDataDir, stateDir, initialManifest, options) {
+  const log = options.log ?? console.warn;
+  const leaseOpts = {
+    stateDir,
+    ...(Number.isFinite(options.leaseTimeoutMs) && options.leaseTimeoutMs > 0 ? { timeoutMs: options.leaseTimeoutMs } : {}),
+  };
   let manifest = initialManifest;
   let revKeys = manifestRevisionKeys(manifest);
   if (revKeys.length && !await allRevisionDirsExist(hostDataDir, revKeys)) {
@@ -376,30 +384,30 @@ async function acquireManifestLeasesWithRefresh(hostDataDir, stateDir, initialMa
   }
   if (!revKeys.length) return { manifest, revKeys: [] };
   try {
-    await acquireHostLeases(hostDataDir, revKeys, { stateDir });
+    await acquireHostLeases(hostDataDir, revKeys, leaseOpts);
     return { manifest, revKeys };
   } catch (error) {
-    if (error.code !== 'ENOENT' && !/unavailable/i.test(error.message)) {
-      throw error;
+    if (error.code === 'ENOENT' || /unavailable/i.test(error.message)) {
+      const refreshed = readLatestPluginManifestFromDisk(options);
+      const refreshedKeys = manifestRevisionKeys(refreshed);
+      if (!refreshedKeys.length) return { manifest: refreshed, revKeys: [] };
+      try {
+        await acquireHostLeases(hostDataDir, refreshedKeys, leaseOpts);
+        return { manifest: refreshed, revKeys: refreshedKeys };
+      } catch (retryError) {
+        log(`[cursor-plugins] continuing subagent without plugin revisions: ${retryError.message}`);
+        return { manifest: emptyPluginManifest(), revKeys: [] };
+      }
     }
-    const refreshed = readLatestPluginManifestFromDisk(options);
-    const refreshedKeys = manifestRevisionKeys(refreshed);
-    if (!refreshedKeys.length) return { manifest: refreshed, revKeys: [] };
-    try {
-      await acquireHostLeases(hostDataDir, refreshedKeys, { stateDir });
-      return { manifest: refreshed, revKeys: refreshedKeys };
-    } catch (retryError) {
-      const log = options.log ?? console.warn;
-      log(`[cursor-plugins] continuing subagent without pruned plugin revisions: ${retryError.message}`);
-      return { manifest: { plugins: [], skillCache: { fetchedAt: Date.now(), currentUserId: null, skills: [], authBlocked: [] }, agents: [] }, revKeys: [] };
-    }
+    log(`[cursor-plugins] continuing subagent without plugin revisions: ${error.message}`);
+    return { manifest: emptyPluginManifest(), revKeys: [] };
   }
 }
 
 /**
  * Pin one single-generation plugin manifest ONLY for confirmed plugin subagents, tie runner-bound
  * snapshots to WeakMap<runner, manifest> so they release automatically with the runner, hold a
- * Host revision lease from creation through runSession / detached completion (or cancellation),
+ * Host revision lease from creation through runSession / runner.run (or cancellation),
  * refresh stale manifests on resume after revision pruning, and persist readonly locks per
  * confirmed plugin session ID without impacting built-in subagents.
  */
@@ -410,7 +418,6 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
   const runnerManifests = new WeakMap();
   const wrappedRunners = new WeakSet();
   const pendingCreationHandoffs = new Map();
-  const detachedHandoffs = new Map();
   const unstartedReadonlyIds = new Set();
 
   const clearPendingHandoff = async agentId => {
@@ -419,43 +426,6 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
       pendingCreationHandoffs.delete(agentId);
       await releaseHandoffLease(handoff);
     }
-  };
-
-  const clearDetachedHandoff = async agentId => {
-    const handoff = typeof agentId === 'string' ? detachedHandoffs.get(agentId) : undefined;
-    if (handoff) {
-      detachedHandoffs.delete(agentId);
-      await releaseHandoffLease(handoff);
-    }
-  };
-
-  const watchDetachedHandoff = (agentId, handoff, detached) => {
-    const previous = detachedHandoffs.get(agentId);
-    if (previous) void releaseHandoffLease(previous);
-    detachedHandoffs.set(agentId, handoff);
-    const pollMs = options.detachedLeasePollMs ?? DEFAULT_DETACHED_LEASE_POLL_MS;
-    if (typeof detached?.getRunning === 'function') {
-      let timer = null;
-      const cleanup = () => {
-        if (timer) { clearInterval(timer); timer = null; }
-      };
-      handoff.cleanupDetached = cleanup;
-      timer = setInterval(() => {
-        let running = false;
-        try { running = Boolean(detached.getRunning(agentId)); }
-        catch { running = false; }
-        if (!running) {
-          void clearDetachedHandoff(agentId);
-        }
-      }, pollMs);
-      timer.unref();
-      return;
-    }
-    const fallbackTimer = setTimeout(() => {
-      void clearDetachedHandoff(agentId);
-    }, options.detachedLeaseFallbackMs ?? DETACHED_LEASE_FALLBACK_MS);
-    fallbackTimer.unref();
-    handoff.cleanupDetached = () => clearTimeout(fallbackTimer);
   };
 
   const attachRunnerLifecycle = (agentId, runner, fallbackManifest) => {
@@ -526,7 +496,6 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         revKeys,
         released: revKeys.length === 0,
         cleanupAbort: null,
-        cleanupDetached: null,
       };
 
       const locked = lockedByPersisted || Boolean(pluginAgent && (pluginAgent.readonly === true || args?.readonly === true));
@@ -581,14 +550,12 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
       if (isBuiltinSubagentType(args?.subagentType, options)) {
         return super.runSession(ctx, agentId, args, runOptions);
       }
-      const isDetached = this.detached !== undefined;
       const liveRunner = typeof agentId === 'string' ? this.sessions?.get?.(agentId) : undefined;
-      const runnerOwnsHandoff = Boolean(!isDetached && liveRunner && wrappedRunners.has(liveRunner));
+      const runnerOwnsHandoff = Boolean(liveRunner && wrappedRunners.has(liveRunner));
       const inlineHandoff = !runnerOwnsHandoff && typeof agentId === 'string'
         ? pendingCreationHandoffs.get(agentId)
         : undefined;
       if (inlineHandoff) pendingCreationHandoffs.delete(agentId);
-      let handoffTransferredToDetached = false;
 
       try {
         const pendingManifest = typeof agentId === 'string' ? pendingCreationHandoffs.get(agentId)?.manifest : undefined;
@@ -628,18 +595,13 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         );
         if (runnerOwnsHandoff && result?.status === 'error') {
           await clearPendingHandoff(agentId);
-        } else if (isDetached && inlineHandoff && result?.status === 'background' && typeof agentId === 'string' && agentId) {
-          handoffTransferredToDetached = true;
-          watchDetachedHandoff(agentId, inlineHandoff, this.detached);
         }
         return result;
       } catch (error) {
         if (runnerOwnsHandoff) await clearPendingHandoff(agentId);
         throw error;
       } finally {
-        if (!handoffTransferredToDetached) {
-          await releaseHandoffLease(inlineHandoff);
-        }
+        await releaseHandoffLease(inlineHandoff);
       }
     }
 
@@ -648,7 +610,6 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         removePersistedReadonlySession(agentId, options);
       }
       void clearPendingHandoff(agentId);
-      void clearDetachedHandoff(agentId);
       if (typeof super.releaseSession === 'function') {
         return super.releaseSession(agentId, ...rest);
       }
