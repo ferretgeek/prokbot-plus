@@ -473,15 +473,46 @@ async function atomicRemoveDir(dirPath, parentDir, prefix) {
   await rm(trash, { recursive: true, force: true }).catch(() => {});
 }
 
+async function readLockOwner(filePath) {
+  let raw;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EISDIR') return null;
+    throw error;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeLockOwnerFile(filePath, payload) {
+  const handle = await open(filePath, 'w', 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(payload), 'utf8');
+    await handle.sync().catch(() => {});
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Cross-process synchronization boundary shared between Host lease acquisition/release
  * and admin materializer pruning of retired plugin revision directories.
- * Acquires via atomic claim-dir rename (so owner.json always exists inside .leases.lock),
+ * Acquires via atomic claim-dir rename (so fsynced owner.json exists inside .leases.lock),
  * identifies stale holders by process instance / boot_id / proc start time (not PID alone),
- * and serializes stale reclamation per stale token so concurrent contenders cannot clobber
- * a freshly acquired live lock.
+ * treats empty/truncated owner.json like a missing owner via the age-checked orphan path,
+ * and uses owner-tracked reclaim markers so a live stalled reclaimer is never broken and
+ * concurrent contenders cannot clobber a freshly acquired live lock.
  */
-export async function withCursorPluginLeaseLock(stateDir, callback, { timeoutMs = LEASE_LOCK_TIMEOUT_MS } = {}) {
+export async function withCursorPluginLeaseLock(
+  stateDir,
+  callback,
+  { timeoutMs = LEASE_LOCK_TIMEOUT_MS, orphanMs = LEASE_LOCK_ORPHAN_MS } = {},
+) {
   const resolvedState = resolve(stateDir);
   const lockDir = join(resolvedState, '.leases.lock');
   const ownerPath = join(lockDir, 'owner.json');
@@ -491,7 +522,7 @@ export async function withCursorPluginLeaseLock(stateDir, callback, { timeoutMs 
   const claimDir = join(resolvedState, `.leases.claim.${process.pid}.${token}`);
   await mkdir(claimDir, { mode: 0o700 });
   const ownerPayload = { ...currentProcessIdentity(), token, acquiredAt: Date.now() };
-  await writeFile(join(claimDir, 'owner.json'), JSON.stringify(ownerPayload), { mode: 0o600 });
+  await writeLockOwnerFile(join(claimDir, 'owner.json'), ownerPayload);
 
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
@@ -503,38 +534,56 @@ export async function withCursorPluginLeaseLock(stateDir, callback, { timeoutMs 
         acquired = true;
       } catch (error) {
         if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
-        const owner = await readJson(ownerPath, null);
+        const owner = await readLockOwner(ownerPath);
         const lockInfo = await lstat(lockDir).catch(() => null);
-        const staleOwner = owner && typeof owner === 'object' && isProcessIdentityStale(owner);
-        const orphanedWithoutOwner = !owner && lockInfo && (Date.now() - lockInfo.mtimeMs > LEASE_LOCK_ORPHAN_MS);
+        const staleOwner = Boolean(owner && isProcessIdentityStale(owner));
+        const orphanedWithoutOwner = Boolean(!owner && lockInfo && (Date.now() - lockInfo.mtimeMs > orphanMs));
         if (staleOwner || orphanedWithoutOwner) {
           const rawKey = staleOwner && typeof owner.token === 'string' && RECLAIM_TOKEN_PATTERN.test(owner.token)
             ? owner.token
             : 'orphan';
           const reclaimDir = join(resolvedState, `.leases.reclaim.${rawKey}`);
+          const reclaimOwnerPath = join(reclaimDir, 'owner.json');
+          const reclaimToken = randomUUID();
+          const reclaimClaimDir = join(resolvedState, `.leases.reclaim-claim.${process.pid}.${reclaimToken}`);
           let wonReclaim = false;
           try {
-            await mkdir(reclaimDir, { mode: 0o700 });
+            await mkdir(reclaimClaimDir, { mode: 0o700 });
+            await writeLockOwnerFile(join(reclaimClaimDir, 'owner.json'), {
+              ...currentProcessIdentity(),
+              token: reclaimToken,
+              targetToken: staleOwner ? owner.token : null,
+              acquiredAt: Date.now(),
+            });
+            await rename(reclaimClaimDir, reclaimDir);
             wonReclaim = true;
           } catch (reclaimError) {
-            if (reclaimError.code === 'EEXIST') {
+            await rm(reclaimClaimDir, { recursive: true, force: true }).catch(() => {});
+            if (['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(reclaimError.code)) {
+              const reclaimOwner = await readLockOwner(reclaimOwnerPath);
               const reclaimInfo = await lstat(reclaimDir).catch(() => null);
-              if (reclaimInfo && Date.now() - reclaimInfo.mtimeMs > LEASE_LOCK_ORPHAN_MS) {
+              const staleReclaimer = Boolean(reclaimOwner && isProcessIdentityStale(reclaimOwner));
+              const orphanedReclaimer = Boolean(!reclaimOwner && reclaimInfo && (Date.now() - reclaimInfo.mtimeMs > orphanMs));
+              if (staleReclaimer || orphanedReclaimer) {
                 await atomicRemoveDir(reclaimDir, resolvedState, '.leases.reclaim-trash').catch(() => {});
               }
             }
           }
           if (wonReclaim) {
             try {
-              const latestOwner = await readJson(ownerPath, null);
+              const latestOwner = await readLockOwner(ownerPath);
+              const latestInfo = await lstat(lockDir).catch(() => null);
               const stillMatchesStale = staleOwner
                 ? Boolean(latestOwner && latestOwner.token === owner.token && isProcessIdentityStale(latestOwner))
-                : !latestOwner;
+                : Boolean(!latestOwner && latestInfo && (Date.now() - latestInfo.mtimeMs > orphanMs));
               if (stillMatchesStale) {
                 await atomicRemoveDir(lockDir, resolvedState, '.leases.stale-trash').catch(() => {});
               }
             } finally {
-              await rm(reclaimDir, { recursive: true, force: true }).catch(() => {});
+              const currentReclaimOwner = await readLockOwner(reclaimOwnerPath);
+              if (currentReclaimOwner?.token === reclaimToken) {
+                await atomicRemoveDir(reclaimDir, resolvedState, '.leases.reclaim-done-trash').catch(() => {});
+              }
             }
             continue;
           }
@@ -549,7 +598,7 @@ export async function withCursorPluginLeaseLock(stateDir, callback, { timeoutMs 
     return await callback();
   } finally {
     if (acquired) {
-      const currentOwner = await readJson(ownerPath, null);
+      const currentOwner = await readLockOwner(ownerPath);
       if (currentOwner?.token === token) {
         await atomicRemoveDir(lockDir, resolvedState, '.leases.done-trash').catch(() => {});
       }

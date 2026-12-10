@@ -64,6 +64,54 @@ def chmod_tree_fd(dir_fd, mode):
     sub=os.open(entry.name, DIR_FLAGS, dir_fd=dir_fd)
     try: chmod_tree_fd(sub, mode)
     finally: os.close(sub)
+def prefix_fingerprint(dfd):
+ entries=[]
+ def walk(cur, rel):
+  st=os.fstat(cur)
+  if stat.S_IMODE(st.st_mode)!=0o555: return False
+  entries.append(('d', rel, st.st_ino, st.st_ctime_ns))
+  with os.scandir(cur) as it:
+   for entry in sorted(it, key=lambda e: e.name):
+    if entry.is_symlink(): return False
+    child_rel=f'{rel}/{entry.name}' if rel else entry.name
+    if entry.is_dir(follow_symlinks=False):
+     sub=os.open(entry.name, DIR_FLAGS, dir_fd=cur)
+     try:
+      if not walk(sub, child_rel): return False
+     finally: os.close(sub)
+    else:
+     ffd=os.open(entry.name, FILE_FLAGS, dir_fd=cur)
+     try:
+      fst=os.fstat(ffd)
+      if not stat.S_ISREG(fst.st_mode) or stat.S_IMODE(fst.st_mode)!=0o444: return False
+      entries.append(('f', child_rel, fst.st_ino, fst.st_size, fst.st_mtime_ns, fst.st_ctime_ns))
+     finally: os.close(ffd)
+  return True
+ if not walk(dfd, ''): return None
+ return hashlib.sha256(json.dumps(entries, separators=(',', ':')).encode('utf-8')).hexdigest()
+`;
+
+const quickCheckPrefixes = `${PY_DIR_HELPERS}
+try:
+ root_fd=open_root(sys.argv[1], create=False)
+except (FileNotFoundError, NotADirectoryError, OSError):
+ print(json.dumps({}))
+ sys.exit(0)
+try:
+ prefixes=json.loads(sys.argv[2])
+ out={}
+ for prefix in prefixes:
+  try:
+   pfd=open_chain(root_fd, [prefix], create=False, writable=False)
+  except (FileNotFoundError, NotADirectoryError, OSError):
+   out[prefix]=None; continue
+  try:
+   out[prefix]=prefix_fingerprint(pfd)
+  finally:
+   os.close(pfd)
+ print(json.dumps(out))
+finally:
+ os.close(root_fd)
 `;
 
 const checkFromManifest = `${PY_DIR_HELPERS}
@@ -110,33 +158,20 @@ try:
     os.close(ffd)
   finally:
    os.close(pfd)
- def is_sealed(dfd):
-  if stat.S_IMODE(os.fstat(dfd).st_mode)!=0o555: return False
-  with os.scandir(dfd) as it:
-   for entry in it:
-    if entry.is_symlink(): raise ValueError('unexpected symlink in plugin dir')
-    if entry.is_dir(follow_symlinks=False):
-     sub=os.open(entry.name, DIR_FLAGS, dir_fd=dfd)
-     try:
-      if not is_sealed(sub): return False
-     finally: os.close(sub)
-    else:
-     ffd=os.open(entry.name, FILE_FLAGS, dir_fd=dfd)
-     try:
-      if stat.S_IMODE(os.fstat(ffd).st_mode)!=0o444: return False
-     finally: os.close(ffd)
-  return True
  unsealed=[]
+ fingerprints={}
  for prefix in prefixes:
   try:
    pfd=open_chain(root_fd, [prefix], create=False, writable=False)
   except FileNotFoundError:
    continue
   try:
-   if not is_sealed(pfd): unsealed.append(prefix)
+   fp=prefix_fingerprint(pfd)
+   if fp is None: unsealed.append(prefix)
+   else: fingerprints[prefix]=fp
   finally:
    os.close(pfd)
- print(json.dumps({'missing': missing, 'unsealed': unsealed}))
+ print(json.dumps({'missing': missing, 'unsealed': unsealed, 'fingerprints': fingerprints}))
 finally:
  os.close(root_fd)
 `;
@@ -217,10 +252,14 @@ try:
      try: os.fchmod(ffd, 0o444)
      finally: os.close(ffd)
   os.fchmod(dfd, 0o555)
+ fingerprints={}
  for prefix in prefixes:
   pfd=open_chain(root_fd, [prefix], create=False, writable=False)
-  try: seal_fd(pfd)
+  try:
+   seal_fd(pfd)
+   fingerprints[prefix]=prefix_fingerprint(pfd)
   finally: os.close(pfd)
+ print(json.dumps({'fingerprints': fingerprints}))
 finally:
  os.close(root_fd)
 `;
@@ -613,6 +652,7 @@ export async function syncCursorPluginFiles(
   const pending = prior.catch(() => {}).then(async () => {
     const files = [];
     const activePrefixes = [];
+    const manifestKeyByPrefix = new Map();
     for (const plugin of activePlugins) {
       const id = cursorPluginId(plugin.id);
       const rev12 = String(plugin.revision).slice(0, 12);
@@ -621,16 +661,21 @@ export async function syncCursorPluginFiles(
       const boxInstallPath = `${BOX_PLUGINS_ROOT}/${prefix}`;
       activePrefixes.push(prefix);
       paths.set(id, { hostInstallPath, boxInstallPath, revision: plugin.revision });
+      const prefixEntries = [];
       for (const file of plugin.files ?? []) {
         const rel = packagePath(file.path);
+        const boxRelativePath = `${prefix}/${rel}`;
+        prefixEntries.push(`${rel}:${file.sha256}`);
         files.push({
           prefix,
           hostInstallPath,
           relativePath: rel,
-          boxRelativePath: `${prefix}/${rel}`,
+          boxRelativePath,
           sha256: file.sha256,
         });
       }
+      prefixEntries.sort();
+      manifestKeyByPrefix.set(prefix, createHash('sha256').update(prefixEntries.join('\n')).digest('hex'));
     }
 
     const soleActiveTurn = () => (!turn && activePluginTurns.size === 0)
@@ -641,25 +686,35 @@ export async function syncCursorPluginFiles(
     const publishedStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
     const knownForBox = new Set(Array.isArray(publishedStore.boxes?.[boxKey]) ? publishedStore.boxes[boxKey] : []);
     const verifiedForBox = verifiedPrefixesByBox.get(box);
-    const unverifiedPrefixes = forceVerify || !verifiedForBox
-      ? activePrefixes
-      : activePrefixes.filter(prefix => !verifiedForBox.has(prefix));
+    const cachedPrefixes = [];
+    const unverifiedPrefixes = [];
+    for (const prefix of activePrefixes) {
+      const entry = !forceVerify && verifiedForBox ? verifiedForBox.get(prefix) : undefined;
+      if (entry && entry.manifestKey === manifestKeyByPrefix.get(prefix) && typeof entry.statFingerprint === 'string' && entry.statFingerprint) {
+        cachedPrefixes.push(prefix);
+      } else {
+        unverifiedPrefixes.push(prefix);
+      }
+    }
     const activePrefixSet = new Set(activePrefixes);
     const hasPotentialRetired = canSweep
       && Date.now() >= cleanupRetryAt
       && [...knownForBox].some(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !activePrefixSet.has(name));
 
-    if (unverifiedPrefixes.length === 0 && !hasPotentialRetired) {
+    if (cachedPrefixes.length === 0 && unverifiedPrefixes.length === 0 && !hasPotentialRetired) {
       return paths;
     }
 
-    const unverifiedSet = new Set(unverifiedPrefixes);
-    const filesToCheck = files.filter(file => unverifiedSet.has(file.prefix));
-
     const [ctx, cancel] = library.createContext().withCancel();
-    const timer = setTimeout(() => cancel(new Error('Cursor plugin synchronization timed out')), filesToCheck.length ? 120_000 : 10_000);
+    const timer = setTimeout(() => cancel(new Error('Cursor plugin synchronization timed out')), files.length ? 120_000 : 10_000);
     const { shellExecutorResource, buildHostShellArgs } = library.getComputerRecoveryBindings();
     let shell;
+    const ensureShell = async () => {
+      if (shell) return shell;
+      const connection = await box.ensureReady(ctx, options.getAgentId?.());
+      shell = connection.remoteAccessor.get(shellExecutorResource);
+      return shell;
+    };
     const run = async command => {
       const result = await shell.execute(ctx, buildHostShellArgs({
         command,
@@ -674,6 +729,25 @@ export async function syncCursorPluginFiles(
     };
 
     try {
+      // Cheap per-turn integrity probe for cached prefixes: verifies 0555/0444 sealing and
+      // inode/size/mtime/ctime fingerprint without reading file contents or rewriting metadata.
+      if (cachedPrefixes.length) {
+        await ensureShell();
+        const quickResult = JSON.parse(await run(
+          `python3 -c ${quote(quickCheckPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify(cachedPrefixes))}`,
+        ));
+        for (const prefix of cachedPrefixes) {
+          const expected = verifiedForBox?.get(prefix)?.statFingerprint;
+          if (!expected || quickResult?.[prefix] !== expected) {
+            verifiedForBox?.delete(prefix);
+            unverifiedPrefixes.push(prefix);
+          }
+        }
+      }
+
+      const unverifiedSet = new Set(unverifiedPrefixes);
+      const filesToCheck = files.filter(file => unverifiedSet.has(file.prefix));
+
       if (filesToCheck.length) {
         const needsPublishedRecord = unverifiedPrefixes.some(prefix => !knownForBox.has(prefix));
         if (needsPublishedRecord) {
@@ -684,8 +758,7 @@ export async function syncCursorPluginFiles(
             boxes[boxKey] = [...next].sort();
           });
         }
-        const connection = await box.ensureReady(ctx, options.getAgentId?.());
-        shell = connection.remoteAccessor.get(shellExecutorResource);
+        await ensureShell();
         await run(`python3 -c ${quote(ensureRootDir)} ${quote(BOX_PLUGINS_ROOT)}`);
         const manifestName = `.manifest-${randomUUID()}.json`;
         const manifestPayload = {
@@ -698,6 +771,7 @@ export async function syncCursorPluginFiles(
         ));
         const missing = new Set(Array.isArray(checkResult?.missing) ? checkResult.missing : []);
         const prefixesToSeal = new Set(Array.isArray(checkResult?.unsealed) ? checkResult.unsealed : []);
+        const fingerprints = { ...(checkResult?.fingerprints && typeof checkResult.fingerprints === 'object' ? checkResult.fingerprints : {}) };
         for (const file of filesToCheck) {
           if (!missing.has(file.boxRelativePath)) continue;
           const bytes = await readVerifiedHostFile(file.hostInstallPath, file.relativePath, file.sha256);
@@ -710,14 +784,28 @@ export async function syncCursorPluginFiles(
           prefixesToSeal.add(file.prefix);
         }
         if (prefixesToSeal.size) {
-          await run(`python3 -c ${quote(sealPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify([...prefixesToSeal]))}`);
+          const sealResult = JSON.parse(await run(
+            `python3 -c ${quote(sealPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify([...prefixesToSeal]))}`,
+          ));
+          if (sealResult?.fingerprints && typeof sealResult.fingerprints === 'object') {
+            Object.assign(fingerprints, sealResult.fingerprints);
+          }
         }
         let verified = verifiedPrefixesByBox.get(box);
         if (!verified) {
-          verified = new Set();
+          verified = new Map();
           verifiedPrefixesByBox.set(box, verified);
         }
-        for (const prefix of unverifiedPrefixes) verified.add(prefix);
+        for (const prefix of unverifiedPrefixes) {
+          if (typeof fingerprints[prefix] === 'string' && fingerprints[prefix]) {
+            verified.set(prefix, {
+              manifestKey: manifestKeyByPrefix.get(prefix),
+              statFingerprint: fingerprints[prefix],
+            });
+          } else {
+            verified.delete(prefix);
+          }
+        }
       }
 
       if (hasPotentialRetired) {

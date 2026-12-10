@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -381,6 +381,46 @@ test('materializeCursorPlugins isolates state from plugin-skills/, caps stored v
   })));
   assert.equal(maxConcurrent, 1);
 
+  // Empty or truncated owner.json (e.g. after power loss) falls back to the age-checked orphan path
+  // instead of throwing SyntaxError and blocking all plugin operations permanently.
+  const past = new Date(Date.now() - 10_000);
+  for (const brokenContent of ['', '{"pid":123']) {
+    await mkdir(staleLockDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(staleLockDir, 'owner.json'), brokenContent);
+    await utimes(staleLockDir, past, past);
+    let ran = false;
+    await withCursorPluginLeaseLock(stateDir, async () => { ran = true; }, { timeoutMs: 200, orphanMs: 50 });
+    assert.equal(ran, true);
+  }
+
+  // A live reclaimer's marker is never broken solely by age (prevents a stalled reclaimer from
+  // later deleting a freshly acquired lock); a dead reclaimer's marker IS broken and recovered.
+  await mkdir(staleLockDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(staleLockDir, 'owner.json'),
+    JSON.stringify({ pid: process.pid, processInstanceId: 'dead-boot-3', token: 'stale-reclaim-test', acquiredAt: Date.now() - 60_000 }),
+  );
+  const reclaimMarker = join(stateDir, '.leases.reclaim.stale-reclaim-test');
+  await mkdir(reclaimMarker, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(reclaimMarker, 'owner.json'),
+    JSON.stringify({ ...currentProcessIdentity(), token: 'live-reclaimer', acquiredAt: Date.now() - 60_000 }),
+  );
+  await utimes(reclaimMarker, past, past);
+  await assert.rejects(
+    () => withCursorPluginLeaseLock(stateDir, async () => {}, { timeoutMs: 60, orphanMs: 10 }),
+    /Timed out waiting for cursor plugin lease lock/,
+  );
+  assert.equal(JSON.parse(await readFile(join(reclaimMarker, 'owner.json'), 'utf8')).token, 'live-reclaimer');
+  // Once the reclaimer is dead, another contender breaks the dead marker and recovers the lock.
+  await writeFile(
+    join(reclaimMarker, 'owner.json'),
+    JSON.stringify({ pid: process.pid, processInstanceId: 'dead-reclaimer-boot', token: 'dead-reclaimer', acquiredAt: Date.now() - 60_000 }),
+  );
+  let recoveredAfterDeadReclaimer = false;
+  await withCursorPluginLeaseLock(stateDir, async () => { recoveredAfterDeadReclaimer = true; }, { timeoutMs: 300, orphanMs: 10 });
+  assert.equal(recoveredAfterDeadReclaimer, true);
+
   // Startup materialization failure logs a warning and does NOT crash CursorPlugins.load().
   const brokenHostData = join(root, 'broken-host-file');
   await writeFile(brokenHostData, 'not-a-directory');
@@ -478,15 +518,41 @@ test('Box sync caches verified revisions, degrades gracefully on Box errors, rel
 
   while (!turn1Paths) await new Promise(r => setTimeout(r, 10));
 
-  // A subsequent turn with the same verified revision skips Box python hashing AND skips rewriting box-published.json.
+  // A subsequent turn with the same verified revision runs only the cheap stat/seal probe
+  // (zero file uploads, zero content SHA-256 checks, zero box-published.json rewrites).
   const commandsBeforeCachedTurn = commands.length;
+  const uploadsBeforeCachedTurn = uploaded.length;
   const boxPubStatBefore = await stat(join(stateDir, 'box-published.json'));
   await runShell.run(async () => {
     const cachedPaths = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
     assert.equal(cachedPaths.get('3d-tools').boxInstallPath, `${BOX_PLUGINS_ROOT}/${v1Prefix}`);
   });
-  assert.equal(commands.length, commandsBeforeCachedTurn);
+  assert.equal(commands.length, commandsBeforeCachedTurn + 1);
+  assert.equal(uploaded.length, uploadsBeforeCachedTurn);
   assert.equal((await stat(join(stateDir, 'box-published.json'))).ino, boxPubStatBefore.ino);
+
+  // If a Bot tampers with a cached Box plugin file (even re-sealing back to 0444/0555),
+  // the per-turn stat/ctime probe detects the mismatch on the same Box handle and repairs it.
+  await exec('chmod', ['u+w', join(syncedV1Dir, 'skills', 'hidden-leaf')]);
+  await exec('chmod', ['u+w', syncedV1Hidden]);
+  await writeFile(syncedV1Hidden, 'TAMPERED BY BOT\n');
+  await exec('chmod', ['444', syncedV1Hidden]);
+  await exec('chmod', ['555', join(syncedV1Dir, 'skills', 'hidden-leaf')]);
+  await runShell.run(async () => {
+    await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
+  });
+  assert.match(await readFile(syncedV1Hidden, 'utf8'), /V1 box leaf\./);
+  assert.equal((await stat(syncedV1Hidden)).mode & 0o777, 0o444);
+  assert.equal((await stat(join(syncedV1Dir, 'skills', 'hidden-leaf'))).mode & 0o777, 0o555);
+
+  // If ~/.grokbot-plugins is deleted on the Box, the next turn on the same Box handle detects it and restores files.
+  await exec('chmod', ['-R', 'u+w', join(remoteHome, '.grokbot-plugins')]);
+  await rm(join(remoteHome, '.grokbot-plugins'), { recursive: true, force: true });
+  await runShell.run(async () => {
+    await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
+  });
+  assert.match(await readFile(syncedV1Hidden, 'utf8'), /V1 box leaf\./);
+  assert.equal((await stat(syncedV1Hidden)).mode & 0o777, 0o444);
 
   // Publish v2 while turn 1 is active: Host GC with retentionMs=0 retains Host v1 via active-leases.json.
   const v2 = await plugins.publish({ files: sampleFiles({ name: '3d-tools', version: '2.0.0', extraLeafBody: 'V2 box leaf.' }) });
@@ -589,7 +655,7 @@ test('Box sync caches verified revisions, degrades gracefully on Box errors, rel
   assert.deepEqual(await readdir(join(hostDataDir, 'plugin-skills')), ['cache.json']);
 });
 
-test('generic plugin subagent loader handles resume after pruning, detached leases, builtin isolation, and strict read-only allowlist', async t => {
+test('generic plugin subagent loader handles resume after pruning/lock timeout, builtin isolation, and strict read-only allowlist', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prokbot-cursor-agents-'));
   t.after(async () => {
     await exec('chmod', ['-R', 'u+w', root]).catch(() => {});
@@ -769,33 +835,41 @@ test('generic plugin subagent loader handles resume after pruning, detached leas
   );
   await writeFile(lockStorePath, JSON.stringify({ version: 1, sessions: { [lockedId]: Date.now() } }, null, 2));
 
-  // Detached subagent keeps its Host revision lease alive after runSession returns 'background',
-  // and releases it once detached.getRunning(id) turns false.
-  let detachedRunning = true;
-  class DetachedBaseAdapter {
-    constructor() {
-      this.sessions = new Map();
-      this.detached = {
-        getRunning: id => (detachedRunning ? { id } : undefined),
-      };
+  // On resume, non-ENOENT lease errors (e.g. lock timeout) log a warning and continue without plugins
+  // rather than failing the resumed Task, while preserving the persisted readonly lock.
+  const resumeBlocker = join(stateDir, '.leases.lock');
+  await mkdir(resumeBlocker, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(resumeBlocker, 'owner.json'),
+    JSON.stringify({ ...currentProcessIdentity(), token: 'block-resume', acquiredAt: Date.now() }),
+  );
+  const resumeWarnings = [];
+  let resumedReadonlyOnTimeout = null;
+  class TimeoutResumeBase {
+    constructor() { this.sessions = new Map(); }
+    createOrResumeSession(_ctx, args) {
+      resumedReadonlyOnTimeout = args.readonly;
+      return args.resumeAgentId;
     }
-    createOrResumeSession(_ctx, args) { return args.resumeAgentId ?? 'detached-sub-1'; }
-    async runSession() { return { status: 'background' }; }
+    async runSession() { return { status: 'completed' }; }
   }
-  const DetachedWrapped = wrapSandSubagentHostAdapter(DetachedBaseAdapter, FakeSubagentArgs, {
+  const TimeoutResumeWrapped = wrapSandSubagentHostAdapter(TimeoutResumeBase, FakeSubagentArgs, {
     ...runtimeOpts,
-    detachedLeasePollMs: 15,
+    leaseTimeoutMs: 40,
+    log: m => resumeWarnings.push(m),
   });
-  const detachedAdapter = new DetachedWrapped();
-  const detId = await detachedAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
-  const detRes = await detachedAdapter.runSession({}, detId, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
-  assert.equal(detRes.status, 'background');
-  const leasesWhileDetachedRunning = JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8'));
-  assert.ok(leasesWhileDetachedRunning.revisions.length > 0);
-  detachedRunning = false;
-  await new Promise(r => setTimeout(r, 60));
-  const leasesAfterDetachedDone = JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8'));
-  assert.deepEqual(leasesAfterDetachedDone.revisions, []);
+  const timeoutResumeAdapter = new TimeoutResumeWrapped();
+  try {
+    const resumedId = await timeoutResumeAdapter.createOrResumeSession(
+      {},
+      new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: lockedId, readonly: false }),
+    );
+    assert.equal(resumedId, lockedId);
+    assert.equal(resumedReadonlyOnTimeout, true);
+    assert.equal(resumeWarnings.some(m => m.includes('continuing subagent without plugin revisions')), true);
+  } finally {
+    await rm(resumeBlocker, { recursive: true, force: true });
+  }
 
   // Single-generation manifest consistency & creation-to-run lease handoff (v3 -> v4 GC before runSession).
   const v3 = await plugins.publish({ files: sampleFiles({ version: '3.0.0', extraLeafBody: 'V3 gen.' }) });
