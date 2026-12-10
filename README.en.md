@@ -10,7 +10,7 @@
   <a href="#client-versions"><img alt="Windows patch accepts 1.10.2 x64 (recommended), 1.10.1, 1.10.0, 1.9.0, 1.7.0, 1.6.0, 1.4.0, 1.3.0, 1.2.3, 1.1.0, 0.71.2" src="https://img.shields.io/badge/Windows%20patch%20accepts-1.10.2%20x64%20(recommended)%2C%201.10.1%2C%201.10.0%2C%201.9.0%2C%201.7.0%2C%201.6.0%2C%201.4.0%2C%201.3.0%2C%201.2.3%2C%201.1.0%2C%200.71.2-237E55?logo=windows&logoColor=white"></a>
   <a href="#client-versions"><img alt="Linux official 1.10.2 x64 / ARM64" src="https://img.shields.io/badge/Linux%20official-1.10.2%20x64%20%2F%20ARM64-237E55?logo=linux&logoColor=white"></a>
   <a href="#client-versions"><img alt="macOS official 1.10.2 ARM64 / Intel" src="https://img.shields.io/badge/macOS%20official-1.10.2%20ARM64%20%2F%20Intel-111111?logo=apple&logoColor=white"></a>
-  <a href="#client-versions"><img alt="iOS official 1.30.0" src="https://img.shields.io/badge/iOS%20official-1.30.0-111111?logo=apple&logoColor=white"></a>
+  <a href="#client-versions"><img alt="iOS official 1.31.0" src="https://img.shields.io/badge/iOS%20official-1.31.0-111111?logo=apple&logoColor=white"></a>
   <a href="#client-versions"><img alt="Android shell 1.1.0" src="https://img.shields.io/badge/Unofficial%20Android-1.1.0-237E55?logo=android&logoColor=white"></a>
   <a href="#client-versions"><img alt="Web client 1.1.0" src="https://img.shields.io/badge/Web%20client-1.1.0-237E55?logo=googlechrome&logoColor=white"></a>
 <!-- client-badges:end -->
@@ -88,7 +88,7 @@ You also need a model API with tool calling (and image input, if the Bot should 
 | Linux x64 / ARM64 | [1.10.2](https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand) | 1.10.2 (.deb archive; 1.10.2 not yet tested; 1.6.0 was tested on Ubuntu 24.04 x64 in a container with a virtual display; native desktops and ARM64 untested) |
 | macOS ARM64 | [1.10.2](https://api2.cursor.sh/updates/api/download/stable/darwin-arm64/sand) | 1.10.2 (1.10.2 not tested on a Mac; 1.3.0 was tested working on an Apple Silicon Mac) |
 | macOS Intel (x64) | [1.10.2](https://api2.cursor.sh/updates/api/download/stable/darwin-x64/sand) | 1.10.2 (1.10.2 not tested on a Mac; 1.3.0 was tested working on an Intel Mac) |
-| iOS | [1.30.0](https://apps.apple.com/us/app/grok-bot/id6794501026) (not supported by this patch) | 1.28.0 (build 29649; tested working on an iPhone with 1.28.0) |
+| iOS | [1.31.0](https://apps.apple.com/us/app/grok-bot/id6794501026) (not supported by this patch) | 1.28.0 (build 29649; tested working on an iPhone with 1.28.0) |
 | Android 9+ (unofficial) | Does not use the official Android app | App **1.1.0** (build 10100), interface taken from the Windows **1.1.0** installer (recommended; 0.71.2 if it does not work) |
 | Web client (browser, unofficial) | Nothing to install | Interface taken from the Windows **1.1.0** installer (recommended; 0.71.2 if it does not work), built once and uploaded to your Host |
 | Linux server | n/a | Host `d0a4baa`; Bot computer `9d2ac1b` (x86_64) |
