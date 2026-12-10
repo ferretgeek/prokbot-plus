@@ -15,20 +15,22 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-10)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-11)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
    - windows/: patcher, recipes, per-user installer source (Go), prebuilt
      grokbot-tailcat.exe and installer stub, tests. The patcher builds from
-     the official Windows 1.10.1 installer by default and from 1.10.0 /
-     1.9.0 / 1.7.0 / 1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as
-     fallbacks; inputs.mjs recognizes an input by size and SHA-256.
+     the official Windows 1.10.2 installer by default and from 1.10.1 /
+     1.10.0 / 1.9.0 / 1.7.0 / 1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 /
+     0.71.2 as fallbacks; inputs.mjs recognizes an input by size and
+     SHA-256.
    - windows/tools/desktop-recipes/: generator, anchored edit list and the
-     project code appended to original modules, producing the 1.10.1 recipes
+     project code appended to original modules, producing the 1.10.2 recipes
      for Windows x64, macOS ARM64, macOS Intel, Linux x64 and Linux ARM64
-     from the user's own original package. The 1.10.0 recipes come from the
-     same tool at commit 5961585, the 1.9.0 recipes at commit a324a22, the
+     from the user's own original package. The 1.10.1 recipes come from the
+     same tool at commit 2cc764c, the 1.10.0 recipes at commit 5961585, the
+     1.9.0 recipes at commit a324a22, the
      1.7.0 recipes at commit ede6e47, the
      1.6.0 recipes at commit 5a1d168, the
      1.4.0 recipes at commit f3d604b, the 1.3.0 recipes at commit e31358d,
@@ -787,6 +789,25 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-10)
       Harness bindings) into every Bot's customSubagents with inherited model
       routing, Box-readable plugin roots, and strict read-only tool allowlist
       enforcement.
+
+40. Desktop 1.10.2 (Windows x64, macOS ARM64 / Intel, Linux x64 / ARM64).
+    - windows/tools/desktop-recipes/spec.mjs and extensions/update-view.js
+      point at the official 1.10.2 modules. The renderer is the same code
+      as 1.10.1, so its anchors and the names the appended code uses stay;
+      the reminified main-app.cjs copy is cut at its renamed handoff
+      statement and exports the passkey functions under their 1.10.2 names.
+      build.mjs generates the 1.10.2 recipes and notification policies of
+      all five targets from the user's own original packages.
+    - windows/patchers/desktop/ pins the official 1.10.2 by default and keeps
+      1.10.1 (windows/patchers/desktop/1.10.1/, recipes generated at commit
+      2cc764c), 1.10.0, 1.9.0, 1.7.0, 1.6.0, 1.4.0, 1.3.0, 1.2.3, 1.1.0 and
+      0.71.2 as fallbacks. The Mac and Linux patchers pin the official
+      1.10.2; native-helper.mjs accepts the 1.10.2 universal CUGrokBotService
+      helper.
+    - linux/patchers/desktop/patch.mjs help text, ci/release-packages.py
+      (requires the 1.10.1 fallback files), ci/official-snapshot.json
+      (records the official 1.10.2 channels) and the tests that name the
+      pinned versions.
 
 Upstream ProkBot changes incorporated
 -------------------------------------
