@@ -13,7 +13,7 @@ import { webManifest } from './web-client.mjs';
 
 /** The device API the bundle calls (web/client and android/client in ProkBot Plus). */
 export const WEB_DEVICE_PATHS = new RegExp('^/(?:api/[A-Za-z][A-Za-z0-9]*|events|connect/(?:status|attachment)|notifications(?:/events)?' +
-  '|local/(?:profile|device|bot-skills|files(?:/content)?|usage|computers|connectors(?:/.+)?|notification-settings(?:/events)?' +
+  '|local/(?:profile|device|files(?:/content)?|usage|computers|connectors(?:/.+)?|notification-settings(?:/events)?' +
   '|audio/transcriptions|voice/(?:session|status))|vnc/.+)$');
 // The computer view runs the bridge the Android shell injects (android/client/vnc-bridge.js).
 const VNC_SCRIPT = /^\/vnc\/(desktop|fork)\/__grokbot-(vnc-bridge|vnc-preload)\.js$/;

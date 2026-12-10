@@ -17,7 +17,7 @@ import { Voice } from './voice.mjs';
 import { pcmWav } from './voice-audio.mjs';
 import { HarnessSettings } from './harness-settings.mjs';
 import { Skills } from './skills.mjs';
-import { SkillBotAccess, validateBotId, validateWorkflowSkillId } from './skill-bot-access.mjs';
+import { SkillBotAccess, validateWorkflowSkillId } from './skill-bot-access.mjs';
 import { ExecutionNode } from './execution-node.mjs';
 import { TailcatNetwork, tailcatAdmin } from './tailcat.mjs';
 import { Plugins } from './plugins.mjs';
@@ -620,8 +620,13 @@ export async function createSelfHostServer(options = {}) {
       const body = await jsonBody(request, 8192);
       const id = validateWorkflowSkillId(body?.id);
       const maxRevision = body?.maxRevision;
-      check(Number.isInteger(maxRevision) && maxRevision >= 0, 400, 'Invalid revision');
-      const removed = await skillBotAccess.removeAccess('workflow', id, { notify: false, maxRevision });
+      const onlyIfMissing = body?.onlyIfMissing === true;
+      check(
+        (Number.isInteger(maxRevision) && maxRevision >= 0) || onlyIfMissing,
+        400,
+        'Invalid revision',
+      );
+      const removed = await skillBotAccess.removeAccess('workflow', id, { notify: false, maxRevision, onlyIfMissing });
       return sendJson(response, 200, { ok: true, removed });
     }
     if (request.method === 'POST' && path.startsWith('/internal/sharing/')) {
@@ -797,35 +802,6 @@ export async function createSelfHostServer(options = {}) {
         "content-security-policy": "default-src 'none'; sandbox",
       });
       return response.end(file.bytes);
-    }
-    if (
-      path === "/local/bot-skills" &&
-      ["GET", "PATCH"].includes(request.method)
-    ) {
-      const found = device(request);
-      connections.track(found.id, response);
-      const body =
-        request.method === "GET"
-          ? { agentId: url.searchParams.get("agentId") }
-          : await jsonBody(request, 64 * 1024);
-      const agentId = validateBotId(body?.agentId);
-      const roster = await hostStatus({ includeHidden: true });
-      check(roster.connected, 503, "Host 未连接，暂时无法读取 Bot 列表。");
-      const agent = roster.agents.find((item) => item.id === agentId);
-      check(agent, 404, "Bot 不存在");
-      check(!agent.isGroup, 400, "群聊不支持按 Bot 配置技能");
-      if (request.method === "GET") {
-        return sendJson(response, 200, {
-          agentId,
-          skills: await skillBotAccess.listForBot(agentId, skills.list()),
-        });
-      }
-      const botIds = roster.agents.filter((item) => !item.isGroup).map((item) => item.id);
-      const source = body?.source ?? "workflow";
-      const updated = source === "managed"
-        ? await skills.setBotEnabled({ id: body?.id, agentId, enabled: body?.enabled, botIds })
-        : await skillBotAccess.setEnabledForBot({ source, id: body?.id, agentId, enabled: body?.enabled, botIds });
-      return sendJson(response, 200, updated);
     }
     if (
       path === "/local/files" &&

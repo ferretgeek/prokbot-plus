@@ -930,9 +930,9 @@ export default {
   "还没有私有技能": "No private skills yet",
   "在客户端或对话中创建的私有技能会显示在这里，可按 Bot 控制可见范围。": "Private skills created in clients or chats appear here, where you can choose which Bots can use them.",
   "当前和未来新建的 Bot 均可使用此技能。": "All current and future Bots can use this skill.",
-  "没有 Bot 可使用此技能。": "No Bots can use this skill.",
-  "仅 1 个 Bot 可使用此技能。": "Only 1 Bot can use this skill.",
-  "仅 {0} 个 Bot 可使用此技能。": "Only {0} Bots can use this skill.",
+  "没有 Bot 可使用此技能，新建 Bot 默认也不会获得权限。": "No Bots can use this skill; newly created Bots are excluded by default.",
+  "仅 1 个 Bot 可使用此技能，新建 Bot 默认不可用。": "Only 1 Bot can use this skill; newly created Bots are excluded by default.",
+  "仅 {0} 个 Bot 可使用此技能，新建 Bot 默认不可用。": "Only {0} Bots can use this skill; newly created Bots are excluded by default.",
   "保存设置": "Save",
   "群聊不支持按 Bot 配置技能": "Group chats do not support per-Bot skill access",
 };

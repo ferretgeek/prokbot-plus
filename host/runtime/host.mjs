@@ -97,16 +97,17 @@ process.once('SIGINT', () => void stop('SIGINT'));
 try {
   await host.start();
   computers = observeHostComputers(host.getLocalExecBridge());
-  const removeWorkflowAccess = async ({ id, maxRevision }) => {
+  const removeWorkflowAccess = async ({ id, maxRevision, onlyIfMissing }) => {
     const base = process.env.GROKBOT_CONNECTORS_URL;
     if (!base || !internalToken) return;
-    if (!Number.isInteger(maxRevision) || maxRevision < 0) {
-      throw new Error('Skill access cleanup requires a valid revision bound');
+    const hasRevision = Number.isInteger(maxRevision) && maxRevision >= 0;
+    if (!hasRevision && onlyIfMissing !== true) {
+      throw new Error('Skill access cleanup requires a valid revision bound or onlyIfMissing');
     }
     const response = await fetch(new URL('/internal/skill-bot-access/remove-workflow', base), {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${internalToken}` },
-      body: JSON.stringify({ id, maxRevision }),
+      body: JSON.stringify(hasRevision ? { id, maxRevision } : { id, onlyIfMissing: true }),
       redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });

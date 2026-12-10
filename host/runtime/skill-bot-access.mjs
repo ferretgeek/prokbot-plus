@@ -11,6 +11,7 @@ const MAX_FAILED_REMOVALS = 256;
 const MAX_CONCURRENT_FLUSH = 4;
 
 const defaultDataDir = () => process.env.GROKBOT_DATA_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';
+const defaultHostDataDir = () => process.env.SAND_DATA_ROOT ?? null;
 const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 function managedRevisionPrefix(skill) {
@@ -31,6 +32,37 @@ function managedRevisionPrefix(skill) {
     }
   }
   return null;
+}
+
+function revisionsFromManagedIndex(index) {
+  if (!index || !Array.isArray(index.skills)) return null;
+  const map = new Map();
+  for (const entry of index.skills) {
+    if (!entry || typeof entry.id !== 'string') continue;
+    const rev = managedRevisionPrefix(entry);
+    if (rev) map.set(entry.id, rev);
+  }
+  return map;
+}
+
+function resolveManagedRevisions(skills, policy, { managedIndex, hostDataDir } = {}) {
+  if (!policy?.ok) return null;
+  const needsLookup = skills.some(skill =>
+    skill?.source === 'managed' &&
+    managedRevisionPrefix(skill) === null &&
+    ((policy.retiredManaged && Object.hasOwn(policy.retiredManaged, skill.id)) ||
+      (policy.managedVersionCaps && Object.hasOwn(policy.managedVersionCaps, skill.id))),
+  );
+  if (!needsLookup) return null;
+  if (managedIndex) return revisionsFromManagedIndex(managedIndex);
+  const root = hostDataDir ?? defaultHostDataDir();
+  if (!root) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(join(root, 'managed-skills', 'cache.json'), 'utf8'));
+    return revisionsFromManagedIndex(parsed);
+  } catch {
+    return null;
+  }
 }
 
 /** Read per-Bot skill visibility policy synchronously; missing file allows all Bots, corrupt file fails closed. */
@@ -64,11 +96,11 @@ export function readSkillBotAccess(dataDir = defaultDataDir()) {
   }
 }
 
-export function isSkillAllowedForBot(skill, agentId, policy) {
+export function isSkillAllowedForBot(skill, agentId, policy, managedRevisions = null) {
   if (!skill || !SCOPED_SOURCES.has(skill.source)) return true;
   if (!policy?.ok) return false;
   if (skill.source === 'managed') {
-    const rev = managedRevisionPrefix(skill);
+    const rev = managedRevisionPrefix(skill) ?? (managedRevisions instanceof Map ? managedRevisions.get(skill.id) ?? null : null);
     if (policy.retiredManaged && Object.hasOwn(policy.retiredManaged, skill.id)) {
       const retired = policy.retiredManaged[skill.id];
       if (!Array.isArray(retired)) return false;
@@ -102,37 +134,78 @@ export function isSkillAllowedForBot(skill, agentId, policy) {
   return typeof agentId === 'string' && agentId.length > 0 && allowed.includes(agentId);
 }
 
-export function filterSkillsForBot(skills, agentId, dataDir = defaultDataDir()) {
+export function filterSkillsForBot(skills, agentId, dataDir = defaultDataDir(), options = {}) {
   if (!Array.isArray(skills)) return skills;
   const policy = readSkillBotAccess(dataDir);
-  return skills.filter(skill => isSkillAllowedForBot(skill, agentId, policy));
+  const managedRevisions = resolveManagedRevisions(skills, policy, options);
+  return skills.filter(skill => isSkillAllowedForBot(skill, agentId, policy, managedRevisions));
 }
 
-/** Wrap a Runner's FileSkillStore so list(), listAll(), and get() reflect per-Bot skill visibility. */
-export function withSkillBotAccess(store, { getAgentId, dataDir } = {}) {
+/** Wrap a Runner's FileSkillStore so list(), listAll(), get(), update(), and remove() enforce per-Bot visibility. */
+export function withSkillBotAccess(store, { getAgentId, dataDir, hostDataDir } = {}) {
   if (!store || store[SKILL_BOT_SCOPED]) return store;
   const resolveDir = () => dataDir ?? defaultDataDir();
+  const readIndex = receiverStore => (typeof receiverStore?.readManagedSkillsIndex === 'function'
+    ? receiverStore.readManagedSkillsIndex()
+    : null);
+  const isItemVisible = (item, receiverStore) => {
+    if (!item) return false;
+    const policy = readSkillBotAccess(resolveDir());
+    const managedRevisions = resolveManagedRevisions([item], policy, {
+      managedIndex: readIndex(receiverStore),
+      hostDataDir,
+    });
+    return isSkillAllowedForBot(item, getAgentId?.(), policy, managedRevisions);
+  };
   const proxy = new Proxy(store, {
     get(target, key, receiver) {
       if (key === SKILL_BOT_SCOPED) return true;
       if (key === 'list') {
         return function list() {
-          const items = Reflect.apply(target.list, this === proxy ? target : this, []);
-          return filterSkillsForBot(items, getAgentId?.(), resolveDir());
+          const receiverStore = this === proxy ? target : this;
+          const items = Reflect.apply(target.list, receiverStore, []);
+          return filterSkillsForBot(items, getAgentId?.(), resolveDir(), {
+            managedIndex: readIndex(receiverStore),
+            hostDataDir,
+          });
         };
       }
       if (key === 'listAll') {
         return function listAll() {
-          const items = Reflect.apply(target.listAll, this === proxy ? target : this, []);
-          return filterSkillsForBot(items, getAgentId?.(), resolveDir());
+          const receiverStore = this === proxy ? target : this;
+          const items = Reflect.apply(target.listAll, receiverStore, []);
+          return filterSkillsForBot(items, getAgentId?.(), resolveDir(), {
+            managedIndex: readIndex(receiverStore),
+            hostDataDir,
+          });
         };
       }
       if (key === 'get') {
         return function get(id) {
-          const item = Reflect.apply(target.get, this === proxy ? target : this, [id]);
+          const receiverStore = this === proxy ? target : this;
+          const item = Reflect.apply(target.get, receiverStore, [id]);
           if (!item) return item;
-          const policy = readSkillBotAccess(resolveDir());
-          return isSkillAllowedForBot(item, getAgentId?.(), policy) ? item : null;
+          return isItemVisible(item, receiverStore) ? item : null;
+        };
+      }
+      if (key === 'update' && typeof target.update === 'function') {
+        return function update(id, ...rest) {
+          const receiverStore = this === proxy ? target : this;
+          if (typeof target.get === 'function') {
+            const existing = Reflect.apply(target.get, receiverStore, [id]);
+            if (existing && !isItemVisible(existing, receiverStore)) return null;
+          }
+          return Reflect.apply(target.update, receiverStore, [id, ...rest]);
+        };
+      }
+      if (key === 'remove' && typeof target.remove === 'function') {
+        return function remove(id, ...rest) {
+          const receiverStore = this === proxy ? target : this;
+          if (typeof target.get === 'function') {
+            const existing = Reflect.apply(target.get, receiverStore, [id]);
+            if (existing && !isItemVisible(existing, receiverStore)) return false;
+          }
+          return Reflect.apply(target.remove, receiverStore, [id, ...rest]);
         };
       }
       const value = Reflect.get(target, key, receiver === proxy ? target : receiver);
@@ -142,18 +215,74 @@ export function withSkillBotAccess(store, { getAgentId, dataDir } = {}) {
   return proxy;
 }
 
-/** Bind each Runner's skillStore to its Bot identity; subagents inherit the parent's scoped store. */
-export function withSkillBotAccessRunner(Base, { dataDir } = {}) {
+/** Wrap Runner agentState so update_state skill.write (with id) and skill.delete cannot mutate hidden skills. */
+export function withSkillBotAccessAgentState(agentState, { getAgentId, getSkillStore, dataDir } = {}) {
+  if (!agentState || agentState[SKILL_BOT_SCOPED]) return agentState;
+  const resolveDir = () => dataDir ?? defaultDataDir();
+  const isSkillVisible = id => {
+    const store = getSkillStore?.();
+    if (store && typeof store.get === 'function') return store.get(id) != null;
+    const policy = readSkillBotAccess(resolveDir());
+    return isSkillAllowedForBot({ id, source: 'workflow' }, getAgentId?.(), policy);
+  };
+  return new Proxy(agentState, {
+    get(target, key, receiver) {
+      if (key === SKILL_BOT_SCOPED) return true;
+      if (key === 'writeSkill' && typeof target.writeSkill === 'function') {
+        return async function writeSkill(args, ...rest) {
+          if (args?.id != null && !isSkillVisible(args.id)) {
+            return {
+              ok: false,
+              reason: `no skill with id "${args.id}" exists, or the new fields were invalid. Cursor-managed skills cannot be edited.`,
+            };
+          }
+          return Reflect.apply(target.writeSkill, target, [args, ...rest]);
+        };
+      }
+      if (key === 'deleteSkill' && typeof target.deleteSkill === 'function') {
+        return async function deleteSkill(args, ...rest) {
+          if (args?.id != null && !isSkillVisible(args.id)) {
+            return {
+              ok: false,
+              reason: `no skill with id "${args.id}" exists, or it is a Cursor-managed skill, which cannot be deleted.`,
+            };
+          }
+          return Reflect.apply(target.deleteSkill, target, [args, ...rest]);
+        };
+      }
+      const value = Reflect.get(target, key, receiver === target ? target : target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/** Bind each Runner's skillStore and agentState to its Bot identity; subagents inherit the parent's scoped views. */
+export function withSkillBotAccessRunner(Base, { dataDir, hostDataDir } = {}) {
   return class extends Base {
     #identity;
+    #storeRef;
     constructor(options) {
       const identity = { provider: options.getAgentId ?? (() => options.agentStore?.getId?.()) };
       const getBot = () => identity.provider?.();
-      super({ ...options, skillStore: withSkillBotAccess(options.skillStore, { getAgentId: getBot, dataDir }) });
+      const scopedStore = withSkillBotAccess(options.skillStore, { getAgentId: getBot, dataDir, hostDataDir });
+      const storeRef = { current: scopedStore };
+      const scopedAgentState = withSkillBotAccessAgentState(options.agentState, {
+        getAgentId: getBot,
+        getSkillStore: () => storeRef.current,
+        dataDir,
+      });
+      super({ ...options, skillStore: scopedStore, agentState: scopedAgentState });
       this.#identity = identity;
+      this.#storeRef = storeRef;
     }
     setSkillStore(store) {
-      super.setSkillStore(withSkillBotAccess(store, { getAgentId: () => this.#identity.provider?.(), dataDir }));
+      const scoped = withSkillBotAccess(store, {
+        getAgentId: () => this.#identity.provider?.(),
+        dataDir,
+        hostDataDir,
+      });
+      this.#storeRef.current = scoped;
+      super.setSkillStore(scoped);
     }
     setAgentIdProvider(provider) {
       this.#identity.provider = provider;
@@ -221,9 +350,20 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
 
   async function runWithWorkflowRemovalCapture(id, fn) {
     if (typeof id !== 'string' || !id) return fn();
-    const context = { id, task: null };
+    const context = { id, hooked: false, task: null };
     const result = await removalScope.run(context, fn);
-    if (context.task) await context.task;
+    // Cold-start fallback: if GlobalSkillLibrary.remove was not hooked yet when deleteAgentWorkflow
+    // ran, still schedule policy cleanup when the workflow is gone from the post-delete list.
+    if (!context.hooked && Array.isArray(result) && !result.some(item => item?.id === id)) {
+      removalScope.run(context, () => scheduleWorkflowCleanup(id));
+    }
+    // The folder on disk is already removed; wait for fast cleanup, but defer failures/timeouts
+    // to background retries and startup reconciliation rather than reporting a false delete error.
+    if (context.task) {
+      await context.task.catch(error => {
+        console.warn(`[skill-bot-access] deferred workflow policy cleanup for ${id}: ${error?.message ?? error}`);
+      });
+    }
     return result;
   }
 
@@ -233,17 +373,31 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
     return { value, createdIds: [...context.ids] };
   }
 
-  function mergeFailedRevision(id, maxRevision) {
-    if (!Number.isInteger(maxRevision) || maxRevision < 0) return;
+  function mergeFailedSpec(id, spec) {
+    const isRev = Number.isInteger(spec?.maxRevision) && spec.maxRevision >= 0;
+    const normalized = isRev ? { maxRevision: spec.maxRevision } : { onlyIfMissing: true };
     if (failedWorkflowRemovals.has(id)) {
-      failedWorkflowRemovals.set(id, Math.max(failedWorkflowRemovals.get(id), maxRevision));
+      const existing = failedWorkflowRemovals.get(id);
+      if (isRev && Number.isInteger(existing?.maxRevision)) {
+        failedWorkflowRemovals.set(id, { maxRevision: Math.max(existing.maxRevision, spec.maxRevision) });
+      } else if (isRev) {
+        failedWorkflowRemovals.set(id, normalized);
+      }
       return;
     }
     if (failedWorkflowRemovals.size >= MAX_FAILED_REMOVALS) {
       const oldestKey = failedWorkflowRemovals.keys().next().value;
       if (oldestKey !== undefined) failedWorkflowRemovals.delete(oldestKey);
     }
-    failedWorkflowRemovals.set(id, maxRevision);
+    failedWorkflowRemovals.set(id, normalized);
+  }
+
+  function specCovers(inFlightSpec, nextSpec) {
+    if (!inFlightSpec || !nextSpec) return false;
+    if (Number.isInteger(inFlightSpec.maxRevision) && Number.isInteger(nextSpec.maxRevision)) {
+      return inFlightSpec.maxRevision >= nextSpec.maxRevision;
+    }
+    return Boolean(inFlightSpec.onlyIfMissing && nextSpec.onlyIfMissing);
   }
 
   function scheduleRetry() {
@@ -255,10 +409,10 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
     retryTimer.unref?.();
   }
 
-  function runCleanup(id, maxRevision) {
+  function runCleanup(id, spec) {
     const inFlight = pendingWorkflowRemovals.get(id);
-    const inFlightRev = pendingRevisions.get(id);
-    if (inFlight && Number.isInteger(inFlightRev) && inFlightRev >= maxRevision) {
+    const inFlightSpec = pendingRevisions.get(id);
+    if (inFlight && specCovers(inFlightSpec, spec)) {
       return inFlight;
     }
     const prior = inFlight ?? Promise.resolve();
@@ -266,13 +420,13 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
       .catch(() => {})
       .then(async () => {
         try {
-          await withCleanupSlot(() => onWorkflowRemoved({ id, maxRevision }));
+          await withCleanupSlot(() => onWorkflowRemoved({ id, ...spec }));
           const queued = failedWorkflowRemovals.get(id);
-          if (failedWorkflowRemovals.has(id) && Number.isInteger(queued) && queued <= maxRevision) {
+          if (failedWorkflowRemovals.has(id) && specCovers(spec, queued)) {
             failedWorkflowRemovals.delete(id);
           }
         } catch (error) {
-          mergeFailedRevision(id, maxRevision);
+          mergeFailedSpec(id, spec);
           scheduleRetry();
           throw error;
         }
@@ -283,24 +437,25 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
         pendingRevisions.delete(id);
       }
     });
-    // Avoid unhandled rejections on fire-and-forget Bot deletions while letting callers await errors.
+    // Avoid unhandled rejections on fire-and-forget deletions while letting flush callers observe errors.
     tracked.catch(() => {});
     pendingWorkflowRemovals.set(id, tracked);
-    pendingRevisions.set(id, maxRevision);
+    pendingRevisions.set(id, spec);
     return tracked;
   }
 
   function scheduleWorkflowCleanup(id) {
     if (typeof id !== 'string' || !id || typeof onWorkflowRemoved !== 'function') return;
     const active = removalScope.getStore();
+    if (active && active.id === id) active.hooked = true;
     const bindToCall = promise => {
       if (active && active.id === id && active.task === null) active.task = promise;
     };
     const policy = readSkillBotAccess(resolveDir());
     if (!policy.ok) {
-      const failed = Promise.reject(new Error('Skill access policy is unreadable; cleanup cannot verify revision'));
-      failed.catch(() => {});
-      bindToCall(failed);
+      // Policy file unreadable: queue disk-verified cleanup (onlyIfMissing) so recovery prunes
+      // the deleted rule without risking a recreated skill's new policy.
+      bindToCall(runCleanup(id, { onlyIfMissing: true }));
       return;
     }
     if (!Object.hasOwn(policy.workflow, id)) return;
@@ -309,7 +464,7 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
       : undefined;
     const maxRevision = Number.isInteger(entryRev) && entryRev >= 0 ? entryRev : policy.revision;
     // Bind only to the active deleteAgentWorkflow call's AsyncLocalStorage context.
-    bindToCall(runCleanup(id, maxRevision));
+    bindToCall(runCleanup(id, { maxRevision }));
   }
 
   async function flushWorkflowRemovals(targetIds) {
@@ -343,9 +498,9 @@ export function installSkillBotAccessHost(host, { dataDir, onWorkflowRemoved, re
     if (failedWorkflowRemovals.size === 0) return;
     const entries = [...failedWorkflowRemovals.entries()];
     let firstError = null;
-    await Promise.all(entries.map(async ([id, maxRevision]) => {
+    await Promise.all(entries.map(async ([id, spec]) => {
       try {
-        await runCleanup(id, maxRevision);
+        await runCleanup(id, spec);
       } catch (error) {
         firstError ??= error;
       }
@@ -519,7 +674,7 @@ export function decorateSkillBotAccessApi({
           const all = await api.getAgentWorkflows({ id: agentId });
           skill = Array.isArray(all) ? all.find(item => item?.id === workflowId) ?? null : null;
         }
-        if (skill && !isSkillAllowedForBot(skill, agentId, policy)) {
+        if (skill && !isSkillAllowedForBot(skill, agentId, policy, resolveManagedRevisions([skill], policy))) {
           throw new Error('Skill access denied for this Bot.');
         }
       }

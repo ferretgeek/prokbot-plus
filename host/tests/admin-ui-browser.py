@@ -187,6 +187,17 @@ class AdminUI(unittest.TestCase):
                 self.saved = req.post_data_json
                 entry.update(self.saved)
             return route.fulfill(json=entry)
+        if key == 'skills' and req.method == 'POST':
+            self.saved = req.post_data_json
+            entry = next((item for item in self.skills if item['id'] == self.saved['id']), None)
+            if entry is not None:
+                entry.update({k: v for k, v in self.saved.items() if k in ('name', 'description', 'allowedBotIds')})
+                return route.fulfill(status=201, json=entry)
+            created = {'id': self.saved['id'], 'source': 'host', 'enabled': True, 'current': '99999999abcd',
+                       'name': self.saved['name'], 'description': self.saved['description'],
+                       'allowedBotIds': self.saved.get('allowedBotIds')}
+            self.skills.append(created)
+            return route.fulfill(status=201, json=created)
         if key.startswith('skills/'):
             skill_id = key.removeprefix('skills/')
             entry = next((item for item in self.skills if item['id'] == skill_id), None)
@@ -651,6 +662,18 @@ class AdminUI(unittest.TestCase):
         self.assertEqual(self.saved, {'allowedBotIds': ['demo-bot']})
         self.assertIn(('PATCH', 'skills/code-review'), self.requests)
         expect(host_row).to_contain_text('1 Bot only')
+
+        # Adding/re-importing an existing restricted Host skill with default "All Bots" must NOT send allowedBotIds: null.
+        page.locator('#skill-new').click()
+        expect(sform).to_be_visible()
+        sform.locator('input[name=id]').fill('code-review')
+        sform.locator('input[name=name]').fill('Code Review v2')
+        sform.locator('input[name=description]').fill('Updated checklist')
+        sform.locator('textarea[name=markdown]').fill('# Updated\n')
+        sform.locator('[type=submit]').click()
+        expect(sform).to_be_hidden()
+        self.assertNotIn('allowedBotIds', self.saved)
+        self.assertIn(('POST', 'skills'), self.requests)
 
 
 if __name__ == '__main__':

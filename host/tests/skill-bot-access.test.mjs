@@ -300,6 +300,15 @@ test('SkillBotAccess defaults to all Bots, validates allowedBotIds, persists ato
     files: [{ path: 'SKILL.md', encoding: 'utf8', content: '# Fresh public checklist\n' }],
   });
   assert.equal(republished.allowedBotIds, null);
+
+  // Startup reconciliation drops orphaned workflow rules whose workflows/<id> directory no longer exists on disk.
+  await writePrivateSkill(hostDataDir, 'orphan-skill', { name: 'Orphan', description: 'Will be removed' });
+  await access.setWorkflowAccess('orphan-skill', { allowedBotIds: ['bot-a'] });
+  assert.deepEqual(access.getAllowedBotIds('workflow', 'orphan-skill'), ['bot-a']);
+  await rm(join(hostDataDir, 'workflows', 'orphan-skill'), { recursive: true, force: true });
+  const reconciled = await new SkillBotAccess(dir, { hostDataDir }).load();
+  assert.equal(reconciled.getAllowedBotIds('workflow', 'orphan-skill'), null);
+  assert.deepEqual(reconciled.getAllowedBotIds('workflow', 'finance-report'), ['bot-a']);
 });
 
 test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live refreshes, and clean up deleted skills', { skip: !hasServerDeps && 'run npm ci --prefix host/server' }, async t => {
@@ -409,11 +418,11 @@ test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live
   assert.equal(patchedHost.current, createdHost.current);
   assert.deepEqual(patchedHost.allowedBotIds, ['bot-b']);
 
-  // Per-Bot admin and device endpoints show exact enabled flags for Bot A vs Bot B.
+  // Admin per-Bot endpoints show exact enabled flags for Bot A vs Bot B, while paired devices/web have NO /local/bot-skills write surface.
   const botARes = await adminReq('GET', '/admin/api/bots/bot-a/skills');
   assert.equal(botARes.status, 200);
   const botASkills = await botARes.json();
-  const botBRes = await deviceReq('GET', '/local/bot-skills?agentId=bot-b');
+  const botBRes = await adminReq('GET', '/admin/api/bots/bot-b/skills');
   assert.equal(botBRes.status, 200);
   const botBSkills = await botBRes.json();
   assert.equal(botASkills.skills.find(s => s.id === 'finance-report').enabled, true);
@@ -421,9 +430,8 @@ test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live
   assert.equal(botBSkills.skills.find(s => s.id === 'finance-report').enabled, false);
   assert.equal(botBSkills.skills.find(s => s.id === 'code-review').enabled, true);
 
-  // Device toggles shared-writing OFF for bot-b: transitions from All Bots (null) to remaining Bots [bot-a, bot-hidden].
-  const toggleOff = await deviceReq('PATCH', '/local/bot-skills', {
-    agentId: 'bot-b',
+  // Admin toggles shared-writing OFF for bot-b: transitions from All Bots (null) to remaining Bots [bot-a, bot-hidden].
+  const toggleOff = await adminReq('PATCH', '/admin/api/bots/bot-b/skills', {
     id: 'shared-writing',
     source: 'workflow',
     enabled: false,
@@ -437,9 +445,8 @@ test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live
     allowedBotIds: ['bot-a', 'bot-hidden'],
   });
 
-  // Device toggles shared-writing back ON for bot-b.
-  const toggleOn = await deviceReq('PATCH', '/local/bot-skills', {
-    agentId: 'bot-b',
+  // Admin toggles shared-writing back ON for bot-b.
+  const toggleOn = await adminReq('PATCH', '/admin/api/bots/bot-b/skills', {
     id: 'shared-writing',
     source: 'workflow',
     enabled: true,
@@ -447,20 +454,35 @@ test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live
   assert.equal(toggleOn.status, 200);
   assert.deepEqual((await toggleOn.json()).allowedBotIds, ['bot-a', 'bot-hidden', 'bot-b']);
 
-  // Internal workflow-removal cleanup endpoint respects maxRevision and clears stale stored policy.
+  // Paired device and web listener cannot read or mutate per-Bot skill scope (/local/bot-skills removed).
+  assert.equal((await deviceReq('GET', '/local/bot-skills?agentId=bot-b')).status, 404);
+  assert.equal((await deviceReq('PATCH', '/local/bot-skills', {
+    agentId: 'bot-b', id: 'code-review', source: 'managed', enabled: true,
+  })).status, 404);
+  assert.equal(WEB_DEVICE_PATHS.test('/local/bot-skills'), false);
+
+  // Internal workflow-removal cleanup endpoint respects maxRevision and onlyIfMissing, rejecting unbounded calls with 400.
   const unauthCleanup = await fetch(`${base}/internal/skill-bot-access/remove-workflow`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: 'finance-report', maxRevision: 1 }),
   });
   assert.equal(unauthCleanup.status, 401);
-  // S4: unbounded cleanup without maxRevision is rejected with 400.
   const unboundedCleanup = await fetch(`${base}/internal/skill-bot-access/remove-workflow`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${internalToken}` },
     body: JSON.stringify({ id: 'finance-report' }),
   });
   assert.equal(unboundedCleanup.status, 400);
+  // onlyIfMissing must NOT remove a skill that still exists on disk.
+  const stillPresentCleanup = await fetch(`${base}/internal/skill-bot-access/remove-workflow`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${internalToken}` },
+    body: JSON.stringify({ id: 'finance-report', onlyIfMissing: true }),
+  });
+  assert.equal(stillPresentCleanup.status, 200);
+  assert.deepEqual(await stillPresentCleanup.json(), { ok: true, removed: false });
+  assert.deepEqual(app.skillBotAccess.getAllowedBotIds('workflow', 'finance-report'), ['bot-a']);
   const staleCleanupRes = await fetch(`${base}/internal/skill-bot-access/remove-workflow`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${internalToken}` },
@@ -478,10 +500,8 @@ test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live
   assert.deepEqual(await cleanupRes.json(), { ok: true, removed: true });
   assert.equal(app.skillBotAccess.getAllowedBotIds('workflow', 'finance-report'), null);
 
-  // Group chats are rejected on per-Bot endpoints, and /local/bot-skills is allowed on the web listener.
+  // Group chats are rejected on admin per-Bot endpoints.
   assert.equal((await adminReq('GET', '/admin/api/bots/group-1/skills')).status, 400);
-  assert.equal((await deviceReq('GET', '/local/bot-skills?agentId=group-1')).status, 400);
-  assert.equal(WEB_DEVICE_PATHS.test('/local/bot-skills'), true);
 });
 
 test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expansion, cleans up removed skills, and filters Gateway/SSE', async t => {
@@ -688,18 +708,26 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
     list: () => liveItems(),
     listAll: () => liveItems(),
     get: id => liveItems().find(item => item.id === id) ?? null,
+    update: (id, spec) => ({ id, ...spec }),
+    remove: id => fakeLibrary.remove(id),
     getLocation: () => join(hostDataDir, 'workflows'),
   };
 
   class BaseRunner {
-    constructor({ skillStore }) { this.skillStore = skillStore; }
+    constructor({ skillStore, agentState }) { this.skillStore = skillStore; this.agentState = agentState; }
     setSkillStore(store) { this.skillStore = store; }
     setAgentIdProvider() {}
   }
   const ScopedRunner = withSkillBotAccessRunner(BaseRunner, { dataDir: dir });
 
-  const runnerA = new ScopedRunner({ skillStore: rawStore, getAgentId: () => 'bot-a' });
-  const runnerB = new ScopedRunner({ skillStore: rawStore, getAgentId: () => 'bot-b' });
+  const stateMutations = [];
+  const makeAgentState = () => ({
+    async writeSkill(args) { stateMutations.push(['write', args.id ?? 'new']); return { ok: true, detail: 'ok' }; },
+    async deleteSkill({ id }) { stateMutations.push(['delete', id]); return { ok: true, detail: 'ok' }; },
+  });
+
+  const runnerA = new ScopedRunner({ skillStore: rawStore, agentState: makeAgentState(), getAgentId: () => 'bot-a' });
+  const runnerB = new ScopedRunner({ skillStore: rawStore, agentState: makeAgentState(), getAgentId: () => 'bot-b' });
 
   // Bot A sees finance-report (enabled for A), shared-notes (all Bots), plugin, automation — NOT host-coding.
   assert.deepEqual(runnerA.skillStore.list().map(s => s.id), ['finance-report', 'shared-notes', 'ext-plugin', 'daily-cron']);
@@ -711,9 +739,23 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   assert.equal(runnerB.skillStore.get('finance-report'), null);
   assert.equal(runnerB.skillStore.get('host-coding')?.id, 'host-coding');
 
-  // Re-wrapping an already-scoped store (e.g. inherited by a subagent) keeps the parent Bot's scope and never widens.
-  const childOfB = new ScopedRunner({ skillStore: runnerB.skillStore, getAgentId: () => 'bot-a' });
+  // Unauthorized Bot B cannot overwrite or delete hidden private skill via agentState (update_state) or skillStore directly.
+  assert.equal((await runnerB.agentState.writeSkill({ id: 'finance-report', name: 'Pwn', description: '', body: 'x' })).ok, false);
+  assert.equal((await runnerB.agentState.deleteSkill({ id: 'finance-report' })).ok, false);
+  assert.equal(runnerB.skillStore.update('finance-report', { name: 'Pwn' }), null);
+  assert.equal(runnerB.skillStore.remove('finance-report'), false);
+  assert.equal(fakeLibrary.ids.has('finance-report'), true);
+  // Creating a brand-new skill without id and editing visible skills still work; authorized Bot A can edit finance-report.
+  assert.equal((await runnerB.agentState.writeSkill({ name: 'New Skill', description: '', body: 'ok' })).ok, true);
+  assert.equal((await runnerB.agentState.writeSkill({ id: 'shared-notes', name: 'Shared Notes', description: '', body: 'ok' })).ok, true);
+  assert.equal((await runnerA.agentState.writeSkill({ id: 'finance-report', name: 'Finance Report', description: '', body: 'ok' })).ok, true);
+  assert.deepEqual(stateMutations, [['write', 'new'], ['write', 'shared-notes'], ['write', 'finance-report']]);
+
+  // Re-wrapping an already-scoped store and agentState (inherited by a subagent) keeps the parent Bot's scope and never widens.
+  const childOfB = new ScopedRunner({ skillStore: runnerB.skillStore, agentState: runnerB.agentState, getAgentId: () => 'bot-a' });
   assert.deepEqual(childOfB.skillStore.list().map(s => s.id), ['shared-notes', 'host-coding', 'ext-plugin', 'daily-cron']);
+  assert.equal((await childOfB.agentState.writeSkill({ id: 'finance-report', name: 'Subagent Pwn', description: '', body: 'x' })).ok, false);
+  assert.equal((await childOfB.agentState.deleteSkill({ id: 'finance-report' })).ok, false);
 
   // Verify S2 + S4 + S5 via installSkillBotAccessHost and notifyActiveSkillAccess.
   const emitted = [];
@@ -820,8 +862,8 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   assert.equal(access.getAllowedBotIds('workflow', 'finance-report'), null);
   assert.equal(withSkillBotAccess({ get: id => allItems.find(s => s.id === id) ?? null }, { getAgentId: () => 'bot-b', dataDir: dir }).get('finance-report')?.id, 'finance-report');
 
-  // S4: transient cleanup failure rejects deleteAgentWorkflow EVEN IF cleanup fails before deleteAgentWorkflow finishes returning,
-  // AND even if a second delete for the SAME ID succeeds before the first deleteAgentWorkflow returns!
+  // Point 5: transient cleanup failure defers to background retry while deleteAgentWorkflow returns success
+  // (folder is already deleted on disk); original policy stays enforced until cleanup succeeds.
   fakeLibrary.ids.add('finance-report');
   await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-a'] });
   let deleteAttemptCount = 0;
@@ -844,7 +886,26 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report', hold: false });
   assert.equal(deleteAttemptCount, 2);
   releaseFirstDelete();
-  await assert.rejects(firstDelete, /cleanup failed \(503\)/);
+  const firstDeleteResult = await firstDelete;
+  assert.equal(Array.isArray(firstDeleteResult), true);
+  baseApi.deleteAgentWorkflow = origDeleteApi;
+
+  // Cold-start fallback: deleting a workflow even if GlobalSkillLibrary.remove was not hooked still triggers cleanup.
+  fakeLibrary.ids.add('finance-report');
+  await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-a'] });
+  let coldStartCleaned = false;
+  cleanupHandler = async ({ id, maxRevision }) => {
+    coldStartCleaned = true;
+    await access.removeAccess('workflow', id, { notify: false, maxRevision });
+  };
+  baseApi.deleteAgentWorkflow = async ({ workflowId }) => {
+    // Simulate a cold-start remove that bypassed hookLibrary.
+    fakeLibrary.ids.delete(workflowId);
+    return allItems.filter(s => s.id !== workflowId);
+  };
+  await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' });
+  assert.equal(coldStartCleaned, true);
+  assert.equal(access.getAllowedBotIds('workflow', 'finance-report'), null);
   baseApi.deleteAgentWorkflow = origDeleteApi;
 
   // S11: creating an UNRELATED skill (even concurrently with another call recreating finance-report)
@@ -852,7 +913,8 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   fakeLibrary.ids.add('finance-report');
   await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-a'] });
   cleanupHandler = async () => { throw new Error('Skill access cleanup failed (503)'); };
-  await assert.rejects(api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' }), /cleanup failed \(503\)/);
+  await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' });
+  assert.deepEqual(access.getAllowedBotIds('workflow', 'finance-report'), ['bot-a']);
   let unrelatedFlushCalled = 0;
   cleanupHandler = async () => { unrelatedFlushCalled++; throw new Error('should not be called'); };
   createReturns = async () => {
@@ -889,7 +951,7 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   }
   cleanupHandler = async () => { throw new Error('queue failure'); };
   for (const wid of sixIds) {
-    await assert.rejects(api.deleteAgentWorkflow({ id: 'bot-a', workflowId: wid }), /queue failure/);
+    await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: wid });
   }
   let inFlightNow = 0;
   let peakInFlight = 0;
@@ -940,7 +1002,8 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   fakeLibrary.ids.add('finance-report');
   await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-a'] });
   cleanupHandler = async () => { throw new Error('Skill access cleanup failed (503)'); };
-  await assert.rejects(api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' }), /cleanup failed \(503\)/);
+  await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' });
+  assert.deepEqual(access.getAllowedBotIds('workflow', 'finance-report'), ['bot-a']);
   createReturns = () => {
     fakeLibrary.create('finance-report');
     return liveItems();
@@ -954,7 +1017,7 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-a'] });
   let capturedLatePayload = null;
   cleanupHandler = async payload => { capturedLatePayload = payload; throw new Error('temporary outage'); };
-  await assert.rejects(api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' }), /temporary outage/);
+  await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' });
   // Recreate skill and save a brand-new policy ['bot-b'] before the delayed cleanup arrives.
   await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-b'] });
   cleanupHandler = ({ id, maxRevision }) => access.removeAccess('workflow', id, { notify: false, maxRevision });
@@ -963,18 +1026,24 @@ test('Runtime Runner preserves v1.29.1 pinned turn index, blocks rich-text expan
   assert.deepEqual(access.getAllowedBotIds('workflow', 'finance-report'), ['bot-b']);
 
   // Corrupt policy file fails closed on workflow and managed skills while keeping plugin and automation intact,
-  // and deleting a workflow while policy is unreadable refuses to send an unbounded cleanup request.
+  // and deleting a workflow while policy is unreadable queues disk-verified onlyIfMissing cleanup for retry.
   await writeFile(join(dir, 'skill-bot-access.json'), '{not-valid-json');
   assert.deepEqual(withSkillBotAccess(rawStore, { getAgentId: () => 'bot-a', dataDir: dir }).list().map(s => s.id), ['ext-plugin', 'daily-cron']);
-  let unboundedSent = false;
-  cleanupHandler = async () => { unboundedSent = true; };
+  let unreadablePayload = null;
+  cleanupHandler = async payload => { unreadablePayload = payload; throw new Error('waiting for recovery'); };
   fakeLibrary.ids.add('finance-report');
-  await assert.rejects(api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' }), /unreadable/);
-  assert.equal(unboundedSent, false);
+  await api.deleteAgentWorkflow({ id: 'bot-a', workflowId: 'finance-report' });
+  assert.deepEqual(unreadablePayload, { id: 'finance-report', onlyIfMissing: true });
+  // Recover policy file while workflows/finance-report is still absent -> retry cleans up cleanly.
+  await access.setWorkflowAccess('finance-report', { allowedBotIds: ['bot-a'] });
+  await rm(join(hostDataDir, 'workflows', 'finance-report'), { recursive: true, force: true });
+  cleanupHandler = ({ id, maxRevision, onlyIfMissing }) => access.removeAccess('workflow', id, { notify: false, maxRevision, onlyIfMissing });
+  await hostHooks.flushWorkflowRemovals();
+  assert.equal(access.getAllowedBotIds('workflow', 'finance-report'), null);
 });
 
 const seed = process.env.PROKBOT_TEST_HOST_SEED;
-test('pinned Host SandAgentRunner filters private skills per Bot and subagents inherit parent scope', { skip: !seed }, async t => {
+test('pinned Host SandAgentRunner filters private/Host skills, blocks agentState bypass, and inherits scope in real subagents', { skip: !seed }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'prokbot-pinned-skill-access-'));
   const hostDataDir = join(dir, 'host-data');
   const prevData = process.env.GROKBOT_DATA_DIR;
@@ -992,31 +1061,53 @@ test('pinned Host SandAgentRunner filters private skills per Bot and subagents i
   const access = await new SkillBotAccess(dir, { hostDataDir }).load();
   await access.setWorkflowAccess('finance-only', { allowedBotIds: ['bot-a'] });
 
-  const rel = join(seed, 'release-reliability');
-  const library = createRequire(import.meta.url)(join(rel, 'host-library-reliable.cjs'));
-  const ScopedRunner = withLocalLibraryRunner(withSkillBotAccessRunner(library.SandAgentRunner, { dataDir: dir }), library);
+  // Publish v1 restricted to bot-a, materialize cache.json, then publish v2 widened to ['bot-a', 'bot-b'].
+  const managedSkills = await new Skills(dir, { hostDataDir, botAccess: access }).load();
+  await managedSkills.publish({
+    id: 'host-cap', name: 'Host Cap v1', description: 'v1 restricted', allowedBotIds: ['bot-a'],
+    files: [{ path: 'SKILL.md', encoding: 'utf8', content: '# v1 secret\n' }],
+  });
+  await materializeSkills(dir, hostDataDir);
+  await managedSkills.publish({
+    id: 'host-cap', name: 'Host Cap v2', description: 'v2 widened', allowedBotIds: ['bot-a', 'bot-b'],
+    files: [{ path: 'SKILL.md', encoding: 'utf8', content: '# v2 open to A and B\n' }],
+  });
 
-  const rawSkills = [
-    { id: 'finance-only', name: 'Finance Only', description: 'Only for Bot A', source: 'workflow', filePath: join(hostDataDir, 'workflows/finance-only/SKILL.md') },
-    { id: 'common-helper', name: 'Common Helper', description: 'For every Bot', source: 'workflow', filePath: join(hostDataDir, 'workflows/common-helper/SKILL.md') },
-  ];
-  const makeStore = () => ({
-    list: () => rawSkills,
-    listAll: () => rawSkills,
-    get: id => rawSkills.find(s => s.id === id) ?? null,
+  const rel = join(seed, 'release-reliability');
+  const composition = readFileSync(join(rel, 'host-execution-host-runner-composition.mjs'), 'utf8');
+  assert.match(composition, /agentState:\s*memory\.createAgentState\(/);
+  assert.match(composition, /skillStore:\s*session\.skills\b/);
+  assert.match(composition, /getAgentId:\s*\(\)\s*=>\s*session\.id\b/);
+
+  const library = createRequire(import.meta.url)(join(rel, 'host-library-reliable.cjs'));
+  const ScopedRunner = withLocalLibraryRunner(withSkillBotAccessRunner(library.SandAgentRunner, { dataDir: dir, hostDataDir }), library);
+
+  // Emulate real FileSkillStore.managedSkillToSkill: omits `revision` and returns cache.json as filePath outside a turn.
+  const cachePath = join(hostDataDir, 'managed-skills', 'cache.json');
+  const makeRealShapeStore = () => ({
+    readManagedSkillsIndex: () => JSON.parse(readFileSync(cachePath, 'utf8')),
+    list() {
+      const idx = this.readManagedSkillsIndex();
+      return [
+        ...idx.skills.map(s => ({ id: s.id, name: s.name, description: s.description, source: 'managed', filePath: cachePath })),
+        { id: 'finance-only', name: 'Finance Only', description: 'Only for Bot A', source: 'workflow', filePath: join(hostDataDir, 'workflows/finance-only/SKILL.md') },
+        { id: 'common-helper', name: 'Common Helper', description: 'For every Bot', source: 'workflow', filePath: join(hostDataDir, 'workflows/common-helper/SKILL.md') },
+      ];
+    },
+    listAll() { return this.list(); },
+    get(id) { return this.list().find(s => s.id === id) ?? null; },
     getLocation: () => join(hostDataDir, 'workflows'),
   });
 
-  const runnerA = new ScopedRunner({
-    skillStore: makeStore(),
-    getAgentId: () => 'bot-a',
-    box: {},
-    transport: {},
-    gates: {},
-    requestContext: { resolveRules: async () => [] },
-  });
-  const runnerB = new ScopedRunner({
-    skillStore: makeStore(),
+  const stateWrites = [];
+  const rawAgentState = {
+    async writeSkill(args) { stateWrites.push(['write', args.id ?? 'new']); return { ok: true, detail: 'saved' }; },
+    async deleteSkill({ id }) { stateWrites.push(['delete', id]); return { ok: true, detail: 'deleted' }; },
+  };
+
+  const parentB = new ScopedRunner({
+    skillStore: makeRealShapeStore(),
+    agentState: rawAgentState,
     getAgentId: () => 'bot-b',
     box: {},
     transport: {},
@@ -1024,6 +1115,33 @@ test('pinned Host SandAgentRunner filters private skills per Bot and subagents i
     requestContext: { resolveRules: async () => [] },
   });
 
-  assert.deepEqual(runnerA.skillStore.list().map(s => s.id), ['finance-only', 'common-helper']);
-  assert.deepEqual(runnerB.skillStore.list().map(s => s.id), ['common-helper']);
+  // Before v2 is materialized, cache.json still holds v1 (capped to bot-a), so bot-b sees ONLY common-helper.
+  assert.deepEqual(parentB.skillStore.list().map(s => s.id), ['common-helper']);
+
+  // Once v2 is materialized, real FileSkillStore shape (no revision, cache.json filePath) resolves v2 via readManagedSkillsIndex!
+  await materializeSkills(dir, hostDataDir);
+  assert.deepEqual(parentB.skillStore.list().map(s => [s.id, s.name]), [
+    ['host-cap', 'Host Cap v2'],
+    ['common-helper', 'Common Helper'],
+  ]);
+
+  // Real automation subagent spawned via parentB.runAutomationAsSubagent inherits BOTH filtered skillStore AND filtered agentState.
+  let subagentRuns = 0;
+  t.mock.method(library.SandAgentRunner.prototype, 'run', async function () {
+    subagentRuns++;
+    assert.equal(this.getConversationId(), 'bot-b');
+    assert.deepEqual(this.skillStore.list().map(s => s.id), ['host-cap', 'common-helper']);
+    assert.equal((await this.agentState.writeSkill({ id: 'finance-only', name: 'Pwn', description: '', body: 'x' })).ok, false);
+    assert.equal((await this.agentState.deleteSkill({ id: 'finance-only' })).ok, false);
+    assert.equal((await this.agentState.writeSkill({ name: 'Subagent Skill', description: 'ok', body: '# ok' })).ok, true);
+    return {};
+  });
+  await parentB.runAutomationAsSubagent({
+    subagentAgentId: 'child-bot-b',
+    prompt: 'fixture',
+    automationId: 'routine-1',
+    automationName: 'Routine',
+  });
+  assert.equal(subagentRuns, 1);
+  assert.deepEqual(stateWrites, [['write', 'new']]);
 });

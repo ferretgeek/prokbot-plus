@@ -267,14 +267,13 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-10)
    - Per-Bot visibility for shared private skills (workflows/) and Host
      skills (allowedBotIds stored in skill-bot-access.json, defaulting to null
      for every Bot): host/server/skill-bot-access.mjs, skill-markdown.mjs
-     frontmatter name/description extraction, admin APIs
+     frontmatter name/description extraction, admin-only APIs
      (/admin/api/private-skills, /admin/api/bots/:id/skills, PATCH
      /admin/api/skills/:id), internal removal cleanup
-     (/internal/skill-bot-access/remove-workflow), device/web API
-     (/local/bot-skills), bilingual admin Skills page updates
-     (host/server/public/skills.js), and runtime Runner/expandSkillReferences/
-     Gateway/SSE filtering in host/runtime/skill-bot-access.mjs
-     (recovered-host-execution.mjs, host.mjs).
+     (/internal/skill-bot-access/remove-workflow), bilingual admin Skills page
+     updates (host/server/public/skills.js), and runtime Runner
+     (skillStore + agentState)/expandSkillReferences/Gateway/SSE filtering in
+     host/runtime/skill-bot-access.mjs (recovered-host-execution.mjs, host.mjs).
 
 8. Linux deployment, ARM64, backup and recovery
    - host/deploy.py and host/release/: one operator entry point for checks,

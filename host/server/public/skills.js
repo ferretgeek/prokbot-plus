@@ -20,9 +20,9 @@ function createBotScopeControl({ api, act, fieldset, status, statusText, retry, 
       summary.textContent = t('当前和未来新建的 Bot 均可使用此技能。');
       return;
     }
-    if (!selectedBotIds.size) summary.textContent = t('没有 Bot 可使用此技能。');
-    else if (selectedBotIds.size === 1) summary.textContent = t('仅 1 个 Bot 可使用此技能。');
-    else summary.textContent = t('仅 {0} 个 Bot 可使用此技能。', selectedBotIds.size);
+    if (!selectedBotIds.size) summary.textContent = t('没有 Bot 可使用此技能，新建 Bot 默认也不会获得权限。');
+    else if (selectedBotIds.size === 1) summary.textContent = t('仅 1 个 Bot 可使用此技能，新建 Bot 默认不可用。');
+    else summary.textContent = t('仅 {0} 个 Bot 可使用此技能，新建 Bot 默认不可用。', selectedBotIds.size);
   }
 
   function renderStatus() {
@@ -126,7 +126,9 @@ function createBotScopeControl({ api, act, fieldset, status, statusText, retry, 
     },
     cancel() { loadSeq++; },
     isTouched: () => touched,
-    shouldSend: () => enabled && (!editing || touched),
+    // In "Add skill" mode, leaving the default "All Bots" omits allowedBotIds so re-importing an
+    // existing restricted Host skill preserves its current allowlist instead of widening to null.
+    shouldSend: () => enabled && (editing ? touched : mode === 'selected'),
     value: () => (mode === 'all' ? null : [...selectedBotIds]),
   };
 }

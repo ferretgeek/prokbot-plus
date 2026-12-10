@@ -186,7 +186,57 @@ export class SkillBotAccess {
     this.store.value.managed ??= {};
     this.store.value.retiredManaged ??= {};
     this.store.value.managedVersionCaps ??= {};
+    await this.reconcileWorkflows();
     return this;
+  }
+
+  async #workflowDiskState(id) {
+    if (!this.hostDataDir) return 'unknown';
+    let hostStat;
+    try { hostStat = await lstat(this.hostDataDir); } catch (error) {
+      if (error.code === 'ENOENT') return 'unknown';
+      throw error;
+    }
+    if (!hostStat.isDirectory() || hostStat.isSymbolicLink()) return 'unknown';
+    const workflowsDir = join(this.hostDataDir, 'workflows');
+    let rootStat;
+    try { rootStat = await lstat(workflowsDir); } catch (error) {
+      if (error.code === 'ENOENT') return 'missing';
+      throw error;
+    }
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return 'unknown';
+    try {
+      const skill = await readWorkflowSkillDir(workflowsDir, id);
+      return skill ? 'present' : 'missing';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /** Drop stale workflow policies whose workflows/<id> directory no longer exists on disk. */
+  async reconcileWorkflows() {
+    const ids = Object.keys(this.store.value.workflow ?? {});
+    if (!ids.length || !this.hostDataDir) return [];
+    const missing = [];
+    for (const id of ids) {
+      if ((await this.#workflowDiskState(id)) === 'missing') missing.push(id);
+    }
+    if (!missing.length) return [];
+    const pruned = [];
+    await this.store.mutate(async state => {
+      state.workflow ??= {};
+      state.workflowRevisions ??= {};
+      for (const id of missing) {
+        if (!Object.hasOwn(state.workflow, id)) continue;
+        if ((await this.#workflowDiskState(id)) !== 'missing') continue;
+        deleteOwnEntry(state.workflow, id);
+        deleteOwnEntry(state.workflowRevisions, id);
+        this.#bumpEntryVersion('workflow', id);
+        pruned.push(id);
+      }
+      if (pruned.length) state.revision = (state.revision ?? 0) + 1;
+    });
+    return pruned;
   }
 
   #bumpEntryVersion(source, id) {
@@ -323,18 +373,23 @@ export class SkillBotAccess {
     return changed;
   }
 
-  async removeAccess(source, id, { notify = true, maxRevision } = {}) {
+  async removeAccess(source, id, { notify = true, maxRevision, onlyIfMissing = false } = {}) {
     if (!SKILL_SOURCES.has(source)) return false;
+    const hasRevisionBound = Number.isInteger(maxRevision) && maxRevision >= 0;
     if (source === 'workflow') {
-      check(Number.isInteger(maxRevision) && maxRevision >= 0, 400, 'Invalid revision');
+      check(hasRevisionBound || onlyIfMissing === true, 400, 'Invalid revision');
     }
     let removed = false;
-    await this.store.mutate(state => {
+    await this.store.mutate(async state => {
       const map = state[source];
       if (!map || !Object.hasOwn(map, id)) return;
       if (source === 'workflow') {
-        const entryRevision = getOwnEntry(state.workflowRevisions, id) ?? 0;
-        if (entryRevision > maxRevision) return;
+        if (onlyIfMissing === true) {
+          if ((await this.#workflowDiskState(id)) !== 'missing') return;
+        } else {
+          const entryRevision = getOwnEntry(state.workflowRevisions, id) ?? 0;
+          if (entryRevision > maxRevision) return;
+        }
       }
       deleteOwnEntry(map, id);
       if (source === 'workflow') deleteOwnEntry(state.workflowRevisions, id);
