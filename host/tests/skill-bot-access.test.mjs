@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -306,9 +306,22 @@ test('SkillBotAccess defaults to all Bots, validates allowedBotIds, persists ato
   await access.setWorkflowAccess('orphan-skill', { allowedBotIds: ['bot-a'] });
   assert.deepEqual(access.getAllowedBotIds('workflow', 'orphan-skill'), ['bot-a']);
   await rm(join(hostDataDir, 'workflows', 'orphan-skill'), { recursive: true, force: true });
+  // A folder that still exists but has no readable SKILL.md (half-edited by hand) keeps its scope.
+  await writePrivateSkill(hostDataDir, 'half-edited', { name: 'Half edited', description: 'SKILL.md is being rewritten' });
+  await access.setWorkflowAccess('half-edited', { allowedBotIds: ['bot-a'] });
+  await rm(join(hostDataDir, 'workflows', 'half-edited', 'SKILL.md'));
   const reconciled = await new SkillBotAccess(dir, { hostDataDir }).load();
   assert.equal(reconciled.getAllowedBotIds('workflow', 'orphan-skill'), null);
   assert.deepEqual(reconciled.getAllowedBotIds('workflow', 'finance-report'), ['bot-a']);
+  assert.deepEqual(reconciled.getAllowedBotIds('workflow', 'half-edited'), ['bot-a']);
+
+  // Startup cleanup is best effort: a hand-edited policy with an invalid ID does not stop the admin service.
+  const policyPath = join(dir, 'skill-bot-access.json');
+  const policy = JSON.parse(await readFile(policyPath, 'utf8'));
+  policy.workflow['../escape'] = ['bot-a'];
+  await writeFile(policyPath, JSON.stringify(policy));
+  const tolerant = await new SkillBotAccess(dir, { hostDataDir }).load();
+  assert.deepEqual(tolerant.getAllowedBotIds('workflow', 'finance-report'), ['bot-a']);
 });
 
 test('Admin, device, and internal HTTP APIs manage per-Bot visibility, push live refreshes, and clean up deleted skills', { skip: !hasServerDeps && 'run npm ci --prefix host/server' }, async t => {

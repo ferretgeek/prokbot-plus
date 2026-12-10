@@ -186,7 +186,12 @@ export class SkillBotAccess {
     this.store.value.managed ??= {};
     this.store.value.retiredManaged ??= {};
     this.store.value.managedVersionCaps ??= {};
-    await this.reconcileWorkflows();
+    // Startup cleanup is best effort: an unreadable skill folder must not keep the admin service down.
+    try {
+      await this.reconcileWorkflows();
+    } catch (error) {
+      console.warn(`[skill-bot-access] skipped startup cleanup of deleted private skills: ${error?.message ?? error}`);
+    }
     return this;
   }
 
@@ -205,11 +210,13 @@ export class SkillBotAccess {
       throw error;
     }
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return 'unknown';
+    // Only a deleted folder drops the scope. A folder whose SKILL.md is missing, empty or being
+    // edited keeps it, so a restricted skill is never opened to every Bot when it comes back.
     try {
-      const skill = await readWorkflowSkillDir(workflowsDir, id);
-      return skill ? 'present' : 'missing';
-    } catch {
-      return 'unknown';
+      await lstat(directChildPath(workflowsDir, id));
+      return 'present';
+    } catch (error) {
+      return error?.code === 'ENOENT' ? 'missing' : 'unknown';
     }
   }
 
