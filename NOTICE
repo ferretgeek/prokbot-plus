@@ -779,7 +779,8 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-10)
       recovered-harness.mjs: reuse the read-only host-data/plugins mount on
       same-machine Boxes or sync checksum-verified, O_NOFOLLOW FD-anchored
       plugin trees via uploaded manifests to /home/box/.grokbot-plugins/<id>-<rev12>/
-      (0555 dirs / 0444 files, revision-cached, fail-open on Box sync errors,
+      (0555 dirs / 0444 files, revision-cached with a per-turn stat and
+      seal check that re-verifies changed or deleted copies, fail-open on Box sync errors,
       idle-only reclamation) on remote/unmounted Boxes with per-turn pinned
       skill snapshots and filePath rewriting, and generically register plugin
       agents/*.md (checked against built-in subagent names from the pinned
