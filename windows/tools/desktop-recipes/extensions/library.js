@@ -1,5 +1,5 @@
 
-// Appended to the original 1.10.0 Bot library module; the recipe names its React and JSX runtime
+// Appended to the original 1.10.1 Bot library module; the recipe names its React and JSX runtime
 // GrokReact and GrokJsx and exports its library view as GrokLibraryFiles. The original adds files
 // by dropping them; this button feeds the same intake.
 function GrokLibraryUpload({ upload, disabled }) {

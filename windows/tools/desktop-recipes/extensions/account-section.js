@@ -1,5 +1,5 @@
 
-// Appended to the original 1.10.0 account section module (Settings > General). $ and Q are its
+// Appended to the original 1.10.1 account section module (Settings > General). $ and Q are its
 // JSX runtime and React (the same in every build); the recipe imports GrokToggle, GrokButton and
 // GrokDialog by their exported names.
 // The dialogs reuse the original modal parts.

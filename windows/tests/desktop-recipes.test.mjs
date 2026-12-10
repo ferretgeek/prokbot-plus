@@ -62,10 +62,10 @@ test('every extension source is carried verbatim by a recipe', async () => {
     }
   }
   const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.10.0 update-view must render inside the imported settings section, not focus wrapper t');
+  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.10.1 update-view must render inside the imported settings section, not focus wrapper t');
   const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.10.0 computer-view must preserve official bot-computer anchorId');
-  for (const target of ['windows', 'mac-arm64']) {
+  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.10.1 computer-view must preserve official bot-computer anchorId');
+  for (const target of Object.keys(PLATFORM_CHUNKS)) {
     const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
     const computerSpec = spec.find(entry => entry.path.endsWith(chunks.computerView));
     assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[p,_,v,(0,h.jsx)(GrokRemoteDesktop,{})]')),
@@ -79,10 +79,10 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountSection));
     assert.ok(accountSpec?.edits.some(edit => /^\((de|ue)=\(0,\$\.jsx\)\(GrokHostConnection,\{\}\),$/.test(edit.text ?? '')),
       `${target}: account card must offer the Host connection instead of adding a cloud account`);
-    // Imports by exported name must come from the build's own shared module: the macOS arm64
-    // renderer of 1.10.0 exports other names (vv is its DEV marker, not the dialog).
+    // Imports by exported name must come from the build's own shared module. 1.10.1 minifies the
+    // five renderers alike (the 1.10.0 macOS arm64 renderer had its own names).
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    const expected = target === 'mac-arm64' ? ['hy as GrokButton', 'Jh as GrokToggle', 'Ev as GrokDialog', 'Hy as GrokType'] : ['sy as GrokButton', 'Bh as GrokToggle', 'vv as GrokDialog', 'Py as GrokType'];
+    const expected = ['ay as GrokButton', 'Rh as GrokToggle', 'gv as GrokDialog', 'My as GrokType'];
     for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
   }
 });

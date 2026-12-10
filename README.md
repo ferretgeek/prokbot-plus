@@ -6,10 +6,10 @@
 
 <p>
 <!-- client-badges:start -->
-  <a href="#client-versions"><img alt="Windows 官方 1.10.0 x64" src="https://img.shields.io/badge/Windows%20%E5%AE%98%E6%96%B9-1.10.0%20x64-0078D4?logo=windows&logoColor=white"></a>
-  <a href="#client-versions"><img alt="Windows 补丁接受 1.10.0 x64（推荐）、1.9.0、1.7.0、1.6.0、1.4.0、1.3.0、1.2.3、1.1.0、0.71.2" src="https://img.shields.io/badge/Windows%20%E8%A1%A5%E4%B8%81%E6%8E%A5%E5%8F%97-1.10.0%20x64%EF%BC%88%E6%8E%A8%E8%8D%90%EF%BC%89%E3%80%811.9.0%E3%80%811.7.0%E3%80%811.6.0%E3%80%811.4.0%E3%80%811.3.0%E3%80%811.2.3%E3%80%811.1.0%E3%80%810.71.2-237E55?logo=windows&logoColor=white"></a>
-  <a href="#client-versions"><img alt="Linux 官方 1.10.0 x64 / ARM64" src="https://img.shields.io/badge/Linux%20%E5%AE%98%E6%96%B9-1.10.0%20x64%20%2F%20ARM64-237E55?logo=linux&logoColor=white"></a>
-  <a href="#client-versions"><img alt="macOS 官方 1.10.0 ARM64 / Intel" src="https://img.shields.io/badge/macOS%20%E5%AE%98%E6%96%B9-1.10.0%20ARM64%20%2F%20Intel-111111?logo=apple&logoColor=white"></a>
+  <a href="#client-versions"><img alt="Windows 官方 1.10.1 x64" src="https://img.shields.io/badge/Windows%20%E5%AE%98%E6%96%B9-1.10.1%20x64-0078D4?logo=windows&logoColor=white"></a>
+  <a href="#client-versions"><img alt="Windows 补丁接受 1.10.1 x64（推荐）、1.10.0、1.9.0、1.7.0、1.6.0、1.4.0、1.3.0、1.2.3、1.1.0、0.71.2" src="https://img.shields.io/badge/Windows%20%E8%A1%A5%E4%B8%81%E6%8E%A5%E5%8F%97-1.10.1%20x64%EF%BC%88%E6%8E%A8%E8%8D%90%EF%BC%89%E3%80%811.10.0%E3%80%811.9.0%E3%80%811.7.0%E3%80%811.6.0%E3%80%811.4.0%E3%80%811.3.0%E3%80%811.2.3%E3%80%811.1.0%E3%80%810.71.2-237E55?logo=windows&logoColor=white"></a>
+  <a href="#client-versions"><img alt="Linux 官方 1.10.1 x64 / ARM64" src="https://img.shields.io/badge/Linux%20%E5%AE%98%E6%96%B9-1.10.1%20x64%20%2F%20ARM64-237E55?logo=linux&logoColor=white"></a>
+  <a href="#client-versions"><img alt="macOS 官方 1.10.1 ARM64 / Intel" src="https://img.shields.io/badge/macOS%20%E5%AE%98%E6%96%B9-1.10.1%20ARM64%20%2F%20Intel-111111?logo=apple&logoColor=white"></a>
   <a href="#client-versions"><img alt="iOS 官方 1.30.0" src="https://img.shields.io/badge/iOS%20%E5%AE%98%E6%96%B9-1.30.0-111111?logo=apple&logoColor=white"></a>
   <a href="#client-versions"><img alt="Android shell 1.1.0" src="https://img.shields.io/badge/%E8%87%AA%E5%BC%80%E5%8F%91%20Android-1.1.0-237E55?logo=android&logoColor=white"></a>
   <a href="#client-versions"><img alt="网页版 1.1.0" src="https://img.shields.io/badge/%E7%BD%91%E9%A1%B5%E7%89%88-1.1.0-237E55?logo=googlechrome&logoColor=white"></a>
@@ -80,14 +80,14 @@ Grok Bot 是 xAI 的 AI 助手应用。它的 Bot 除了聊天，还有自己的
 
 <a id="client-versions"></a>
 <!-- client-versions:start -->
-**下载哪个版本的官方安装包？** 按右栏下载，补丁只认这些版本。列了两个版本时先用推荐的新版，用不了再换旧版。左栏是官方当前最新版（2026-12-09 核对），比右栏新时要等本项目适配。
+**下载哪个版本的官方安装包？** 按右栏下载，补丁只认这些版本。列了两个版本时先用推荐的新版，用不了再换旧版。左栏是官方当前最新版（2026-12-10 核对），比右栏新时要等本项目适配。
 
 | 平台 | 官方最新版 | 本项目需要的版本 |
 | --- | --- | --- |
-| Windows x64 | [1.10.0](https://api2.cursor.sh/updates/api/download/stable/win32-x64-user/sand) | **1.10.0**（推荐）；用不了再用 1.9.0、1.7.0、1.6.0、1.4.0、1.3.0、1.2.3、1.1.0、0.71.2 |
-| Linux x64 / ARM64 | [1.10.0](https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand) | 1.10.0（.deb 原包；1.10.0 尚未实测；1.6.0 曾在 Ubuntu 24.04 x64 的容器（虚拟显示）里实测，原生桌面和 ARM64 未实测） |
-| macOS ARM64 | [1.10.0](https://api2.cursor.sh/updates/api/download/stable/darwin-arm64/sand) | 1.10.0（1.10.0 未在 Mac 真机上测试；1.3.0 曾在 Apple 芯片 Mac 上实测可用） |
-| macOS Intel (x64) | [1.10.0](https://api2.cursor.sh/updates/api/download/stable/darwin-x64/sand) | 1.10.0（1.10.0 未在 Mac 真机上测试；1.3.0 曾在 Intel Mac 上实测可用） |
+| Windows x64 | [1.10.1](https://api2.cursor.sh/updates/api/download/stable/win32-x64-user/sand) | **1.10.1**（推荐）；用不了再用 1.10.0、1.9.0、1.7.0、1.6.0、1.4.0、1.3.0、1.2.3、1.1.0、0.71.2 |
+| Linux x64 / ARM64 | [1.10.1](https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand) | 1.10.1（.deb 原包；1.10.1 尚未实测；1.6.0 曾在 Ubuntu 24.04 x64 的容器（虚拟显示）里实测，原生桌面和 ARM64 未实测） |
+| macOS ARM64 | [1.10.1](https://api2.cursor.sh/updates/api/download/stable/darwin-arm64/sand) | 1.10.1（1.10.1 未在 Mac 真机上测试；1.3.0 曾在 Apple 芯片 Mac 上实测可用） |
+| macOS Intel (x64) | [1.10.1](https://api2.cursor.sh/updates/api/download/stable/darwin-x64/sand) | 1.10.1（1.10.1 未在 Mac 真机上测试；1.3.0 曾在 Intel Mac 上实测可用） |
 | iOS | [1.30.0](https://apps.apple.com/us/app/grok-bot/id6794501026)（此补丁不支持） | 1.28.0（构建 29649；已在 iPhone 上实测 1.28.0 可用） |
 | Android 9+（自开发，非官方） | 不用官方 Android 版 | App **1.1.0**（构建 10100），界面取自 Windows **1.1.0** 安装包（推荐；用不了再用 0.71.2） |
 | 网页版（浏览器，非官方） | 不用安装 | 界面取自 Windows **1.1.0** 安装包（推荐；用不了再用 0.71.2），生成后上传到你的 Host |
