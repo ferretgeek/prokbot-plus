@@ -175,6 +175,8 @@ The full package format, runnable examples and OAuth examples are in [server/app
 
 **Restrict a remote connector to specific Bots.** In the admin **Apps** page, edit a remote MCP connector you added manually. Under **Allowed Bots**, choose **Selected Bots only**, select the Bots and save. From the next turn, only those Bots and their subagents can see its tools, status and custom instructions or call its tools. No restart or reauthorization is needed. Selecting no Bots denies all access; newly created Bots are not added automatically. Switch back to **All Bots** to restore the default. The connector must still be enabled and installed.
 
+**Enable or disable shared private skills and Host skills per Bot.** In the admin **Skills** page, **Private skills** lists the shared private skills created in clients or by Bots — click **Allowed Bots** to pick which Bots can use each skill; editing a **Host skill** also lets you update **Allowed Bots** alone without publishing a new version. From the next turn, disabled skills are omitted from that Bot's (and its subagents') skill catalog, system prompt and client skill list, without restarting the Host. Existing and newly created skills stay enabled for all Bots by default. All Bots still share one Box, so this is not file isolation.
+
 Connected Apps in the client remains a Host-wide management view. The allowlist stays on this Host and is not exported. Imported app packages, built-in apps and local stdio services in `mcp.json` are unaffected. All Bots still share one Box; use separate Hosts to isolate files, networks or untrusted code.
 
 <a id="common-remote-mcp-urls"></a>

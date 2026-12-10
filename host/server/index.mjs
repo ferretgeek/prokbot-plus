@@ -17,6 +17,7 @@ import { Voice } from './voice.mjs';
 import { pcmWav } from './voice-audio.mjs';
 import { HarnessSettings } from './harness-settings.mjs';
 import { Skills } from './skills.mjs';
+import { SkillBotAccess, validateWorkflowSkillId } from './skill-bot-access.mjs';
 import { ExecutionNode } from './execution-node.mjs';
 import { TailcatNetwork, tailcatAdmin } from './tailcat.mjs';
 import { Plugins } from './plugins.mjs';
@@ -166,7 +167,13 @@ export async function createSelfHostServer(options = {}) {
   const mediaServices = await new MediaServices(dataDir).load(), webServices = new WebServices(dataDir);
   const harness = await new HarnessSettings(dataDir).load();
   const prompts = await new PromptSettings(dataDir).load();
-  const skills = await new Skills(dataDir, { hostDataDir }).load();
+  const skillBotAccess = await new SkillBotAccess(dataDir, {
+    hostDataDir,
+    onChanged: () => internalHostClient(hostUrl, internalToken)('localApplicationRpc', {
+      action: 'grokbot.refresh-skill-access',
+    }).catch(() => {}),
+  }).load();
+  const skills = await new Skills(dataDir, { hostDataDir, botAccess: skillBotAccess }).load();
   await provisionTeachSkill(skills);
   const network = await new TailcatNetwork(dataDir, options.tailcatOptions).load();
   const executionNode = await new ExecutionNode(dataDir, { network }).load();
@@ -390,7 +397,7 @@ export async function createSelfHostServer(options = {}) {
     if (await applicationsAdmin(request, response, path, applications, origin, { kind: 'admin', hash: hash(cookie(request, adminCookie)) }, {
       checkProbeLimit: () => limiter.check(`apps-probe:${request.socket.remoteAddress}`, 30),
     })) return;
-    if (await adminExtensions(request, response, path, { harness, skills, executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
+    if (await adminExtensions(request, response, path, { harness, skills, skillBotAccess, botRoster: () => hostStatus({ includeHidden: true }), executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
     if (method === 'GET' && path === '/admin/api/speech')
       return sendJson(response, 200, speech.publicConfig());
     if (method === 'PUT' && path === '/admin/api/speech')
@@ -607,6 +614,20 @@ export async function createSelfHostServer(options = {}) {
       if (path === '/internal/webhooks/claim') return sendJson(response, 200, await webhooks.claim(body.worker));
       if (path === '/internal/webhooks/finish') return sendJson(response, 200, await webhooks.finish(body));
       throw new HttpError(404, 'Unknown webhook operation');
+    }
+    if (request.method === 'POST' && path === '/internal/skill-bot-access/remove-workflow') {
+      check(internalToken && equal(bearer(request), internalToken), 401, '内部凭证无效');
+      const body = await jsonBody(request, 8192);
+      const id = validateWorkflowSkillId(body?.id);
+      const maxRevision = body?.maxRevision;
+      const onlyIfMissing = body?.onlyIfMissing === true;
+      check(
+        (Number.isInteger(maxRevision) && maxRevision >= 0) || onlyIfMissing,
+        400,
+        'Invalid revision',
+      );
+      const removed = await skillBotAccess.removeAccess('workflow', id, { notify: false, maxRevision, onlyIfMissing });
+      return sendJson(response, 200, { ok: true, removed });
     }
     if (request.method === 'POST' && path.startsWith('/internal/sharing/')) {
       check(internalToken && equal(bearer(request), internalToken), 401, 'Invalid internal credential');
@@ -925,6 +946,7 @@ export async function createSelfHostServer(options = {}) {
     harness,
     prompts,
     skills,
+    skillBotAccess,
     executionNode,
     plugins, applications,
     webhooks,
@@ -988,6 +1010,7 @@ export async function createSelfHostServer(options = {}) {
         harness.store.tail,
         prompts.store.tail,
         skills.store.tail,
+        skillBotAccess.store.tail,
         executionNode.store.tail,
         plugins.store.tail, plugins.operations,
         webhooks.store.tail,

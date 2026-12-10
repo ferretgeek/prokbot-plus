@@ -12,6 +12,12 @@ import { observeHostComputers } from './host-computers.mjs';
 import { loadExecutionNode, connectExecutionNode } from '../server/execution-node.mjs';
 import { writePrivate } from '../server/storage.mjs';
 import { decorateLocalSharingApi } from './sharing-import.mjs';
+import {
+  decorateSkillBotAccessApi,
+  filterSkillEventForBot,
+  installSkillBotAccessHost,
+  notifyActiveSkillAccess,
+} from './skill-bot-access.mjs';
 import { installLocalPromptPolicy } from './prompt-runtime.mjs';
 import { summarizeAgent } from './host-summarize.mjs';
 import { withChatCommands } from './chat-commands.mjs';
@@ -59,7 +65,7 @@ if (recovered) core.reliability = repaired.status;
 library.activateHostLocale();
 const prompts = await installLocalPromptPolicy(process.env.GROKBOT_DATA_DIR ?? stateDir, library, { revision });
 const host = new library.SandHost({ startExtensions: createExtensionStarter(library, model) });
-let gateway, computers;
+let gateway, computers, skillAccessHost;
 let stopping = false;
 async function saveHostStatus(status) {
   const destination = join(stateDir, 'host-status.json');
@@ -72,6 +78,7 @@ async function stop(signal) {
   stopping = true;
   console.log(`[local-host] stopping (${signal})`);
   computers?.close();
+  skillAccessHost?.dispose();
   const deadline = setTimeout(() => process.exit(1), 10_000);
   deadline.unref();
   await gateway?.close();
@@ -90,8 +97,27 @@ process.once('SIGINT', () => void stop('SIGINT'));
 try {
   await host.start();
   computers = observeHostComputers(host.getLocalExecBridge());
+  const removeWorkflowAccess = async ({ id, maxRevision, onlyIfMissing }) => {
+    const base = process.env.GROKBOT_CONNECTORS_URL;
+    if (!base || !internalToken) return;
+    const hasRevision = Number.isInteger(maxRevision) && maxRevision >= 0;
+    if (!hasRevision && onlyIfMissing !== true) {
+      throw new Error('Skill access cleanup requires a valid revision bound or onlyIfMissing');
+    }
+    const response = await fetch(new URL('/internal/skill-bot-access/remove-workflow', base), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${internalToken}` },
+      body: JSON.stringify(hasRevision ? { id, maxRevision } : { id, onlyIfMissing: true }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`Skill access cleanup failed (${response.status})`);
+  };
+  skillAccessHost = installSkillBotAccessHost(host, { onWorkflowRemoved: removeWorkflowAccess });
   const localApplicationRpc = args => {
     if (args?.action === 'grokbot.manual-summary') return summarizeAgent(host, library, args.agentId);
+    if (args?.action === 'grokbot.refresh-skill-access') return notifyActiveSkillAccess(host);
     return host.requireHostExtensions().api('mcp').applicationRpc(args);
   };
   let api = { ...withLibraryCleanup(host.getApi(), host, library), localApplicationRpc };
@@ -99,7 +125,18 @@ try {
   // chat commands are only enabled with that core.
   if (recovered) api = withChatCommands(api, host, library);
   gateway = await library.startGatewayServer({
-    api: decorateLocalSharingApi({ api, host }), subscribe: listener => host.subscribe(listener),
+    api: decorateLocalSharingApi({
+      api: decorateSkillBotAccessApi({
+        api,
+        host,
+        runWithWorkflowRemovalCapture: skillAccessHost.runWithWorkflowRemovalCapture,
+        runWithWorkflowCreationCapture: skillAccessHost.runWithWorkflowCreationCapture,
+        awaitWorkflowRemoval: skillAccessHost.awaitWorkflowRemoval,
+        flushWorkflowRemovals: skillAccessHost.flushWorkflowRemovals,
+      }),
+      host,
+    }),
+    subscribe: listener => host.subscribe(event => listener(filterSkillEventForBot(event))),
     getHealth: () => host.getHealth(), startedAt: host.startedAt,
     host: process.env.GROKBOT_HOST_BIND ?? '0.0.0.0', port: Number(process.env.GROKBOT_HOST_PORT ?? 1340),
     ...(internalToken ? { authToken: internalToken } : {}),
