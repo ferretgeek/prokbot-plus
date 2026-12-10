@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-为 Grok Bot 1.10.0 macOS 客户端连接自己的 Host，支持 Apple 芯片（Apple Silicon）和 Intel 芯片。需要 Node.js 22.12+。
+为 Grok Bot 1.10.1 macOS 客户端连接自己的 Host，支持 Apple 芯片（Apple Silicon）和 Intel 芯片。需要 Node.js 22.12+。
 
 完整的部署步骤见[部署手册](../docs/AI-INSTALL.md#client-packages)，实现原理见[技术文档](../docs/ARCHITECTURE.md#mac-client)。`clients/desktop/` 是客户端主进程，Windows、Linux 和 Android 客户端也用到这里的代码。
 
@@ -12,9 +12,9 @@
 node patchers/desktop/patch.mjs
 ```
 
-工具按本机芯片自动下载并校验 1.10.0 原版（Apple 芯片用 ARM64 版，Intel 用 x64 版），生成 `output.noindex/Grok Bot.app`。移入「应用程序」，填写 Host 地址和 6 位配对码。连接页的 Tailcat 开关只在粘贴 Host 管理页「远程访问」里的连接链接时打开，填局域网或 HTTPS 地址时保持关闭。给另一种芯片的 Mac 生成时，加 `--arch arm64` 或 `--arch x64`。
+工具按本机芯片自动下载并校验 1.10.1 原版（Apple 芯片用 ARM64 版，Intel 用 x64 版），生成 `output.noindex/Grok Bot.app`。移入「应用程序」，填写 Host 地址和 6 位配对码。连接页的 Tailcat 开关只在粘贴 Host 管理页「远程访问」里的连接链接时打开，填局域网或 HTTPS 地址时保持关闭。给另一种芯片的 Mac 生成时，加 `--arch arm64` 或 `--arch x64`。
 
-**Apple 芯片与 Intel Mac**：官方为 Apple 芯片和 Intel 分别提供了 1.10.0 安装包。两者的预加载模块和业务逻辑一致，构建哈希和本机模块不同；1.10.0 的 Apple 芯片版界面代码是单独压缩的，局部名和导出名也不一样。`patchers/desktop/recipes/` 与 `patchers/desktop/x64/recipes/` 均由 `windows/tools/desktop-recipes/build.mjs`（`--target mac-arm64` / `--target mac-x64`）按同一套锚点规则生成，注入的本项目代码除了这些压缩名之外完全相同；Tailcat 分别提供 arm64（`dist/network/`）与 x86_64（`dist/network/x64/`）版本。1.10.0 只通过了离线校验，还没在 Mac 真机上实测（Apple 芯片版补丁后的界面放进 Linux 外壳连测试用 Host 跑过一遍）；1.3.0 曾在 Apple 芯片与 Intel Mac 真机上实测可用。如果 1.10.0 在你的 Mac 上用不了，可以从 Releases 下载 **v1.27.2** 的 Mac 发布包生成 `1.9.0`，下载 **v1.26.1** 的生成 `1.7.0`，下载 **v1.22.2** 的生成 `1.6.0`，下载 **v1.20.0** 的生成 `1.4.0`，下载 **v1.19.1** 的生成 `1.3.0`，下载 **v1.15.0** 的生成 `1.2.3`，或下载 **v1.7.0** 的生成 `0.71.2` 回退版。
+**Apple 芯片与 Intel Mac**：官方为 Apple 芯片和 Intel 分别提供了 1.10.1 安装包。两者的预加载模块和业务逻辑一致，仅构建哈希和本机模块不同（1.10.0 的 Apple 芯片版界面代码曾单独压缩，1.10.1 又和其他平台一致）。`patchers/desktop/recipes/` 与 `patchers/desktop/x64/recipes/` 均由 `windows/tools/desktop-recipes/build.mjs`（`--target mac-arm64` / `--target mac-x64`）按同一套锚点规则生成，注入的本项目代码完全相同；Tailcat 分别提供 arm64（`dist/network/`）与 x86_64（`dist/network/x64/`）版本。1.10.1 只通过了离线校验，还没在 Mac 真机上实测（界面代码与 Linux 版是同一份压缩，Linux 版连测试用 Host 跑过一遍）；1.3.0 曾在 Apple 芯片与 Intel Mac 真机上实测可用。如果 1.10.1 在你的 Mac 上用不了，可以从 Releases 下载 **v1.30.0** 的 Mac 发布包生成 `1.10.0`，下载 **v1.27.2** 的生成 `1.9.0`，下载 **v1.26.1** 的生成 `1.7.0`，下载 **v1.22.2** 的生成 `1.6.0`，下载 **v1.20.0** 的生成 `1.4.0`，下载 **v1.19.1** 的生成 `1.3.0`，下载 **v1.15.0** 的生成 `1.2.3`，或下载 **v1.7.0** 的生成 `0.71.2` 回退版。
 
 已有原版 `.app` 或 `.dmg` 时，可增加 `--source "/path/to/Grok Bot.app"`。DMG 按文件大小识别是哪种芯片的版本；`.app` 不是本机芯片的版本时，再加 `--arch`。
 
