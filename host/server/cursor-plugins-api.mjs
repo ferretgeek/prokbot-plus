@@ -11,7 +11,7 @@ export async function cursorPluginAdmin(request, response, path, cursorPlugins) 
   } else if (path === '/admin/api/cursor-plugins/sync' && method === 'POST') {
     result = await cursorPlugins.sync();
   } else {
-    const match = /^\/admin\/api\/cursor-plugins(?:\/([a-z][a-z0-9-]{0,63}))?$/.exec(path);
+    const match = /^\/admin\/api\/cursor-plugins(?:\/([a-z0-9][a-z0-9-]{0,63}))?$/.exec(path);
     check(match, 404, 'Cursor plugin not found');
     const id = match[1];
     if (method === 'GET') result = id ? cursorPlugins.get(id) : cursorPlugins.list();

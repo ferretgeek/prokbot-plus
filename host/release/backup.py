@@ -28,12 +28,6 @@ DATA_TREES = ('agents', 'user-memory', 'workflows', 'plugins', 'managed-skills')
 DATA_SOURCE_ROOT = PurePosixPath('runtime/host-data')
 BOX_DATA_ROOTS = (PurePosixPath('/data/runtime/host-data'),)
 BOX_DATA_TARGETS = {str(root / tree): tree for root in BOX_DATA_ROOTS for tree in DATA_TREES}
-HOST_PLUGIN_SOURCE_ROOT = PurePosixPath('/cursor-plugins')
-
-
-def is_host_plugin_source_mount(dest):
-    path = PurePosixPath(dest)
-    return path == HOST_PLUGIN_SOURCE_ROOT or path.is_relative_to(HOST_PLUGIN_SOURCE_ROOT)
 
 
 def run(*args, **kwargs):
@@ -337,9 +331,6 @@ def project_services(project, services, *, host_data=None, legacy_writable=False
             # Inherited image VOLUMEs may create anonymous scratch space outside managed data.
             anonymous = (mount['Type'] == 'volume' and re.fullmatch(r'[0-9a-f]{64}', mount.get('Name', '')) and
                          str(dest) in (c.get('Declared') or {}))
-            if (service == 'host' and mount.get('Type') == 'bind' and mount.get('RW') is False and
-                    is_host_plugin_source_mount(dest)):
-                continue
             if (any(dest.is_relative_to(root) or root.is_relative_to(dest) for root in roots) or
                     (mount['Type'] != 'tmpfs' and not anonymous)):
                 raise ValueError(f'Unmanaged mount on {service} at {dest} would be omitted; refusing this operation.')

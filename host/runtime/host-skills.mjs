@@ -40,7 +40,9 @@ export function withSkillDependencies(store, dataOrOptions = process.env.GROKBOT
     return currentCursorPlugins()?.paths ?? explicitPluginPaths;
   }
   function rewritePluginSkill(skill, pluginPaths = activePluginPaths()) {
-    if (!skill || skill.source !== 'plugin' || !pluginPaths.size) return skill;
+    if (!skill || skill.source !== 'plugin') return skill;
+    const hasTurnOverride = currentCursorPlugins() !== undefined;
+    if (!hasTurnOverride && !pluginPaths.size) return skill;
     const entry = pluginPaths.get(skill.pluginId);
     const localCursorRoot = resolve(join(host, 'plugins', 'cursor-plugins'));
     const skillPath = resolve(skill.filePath);

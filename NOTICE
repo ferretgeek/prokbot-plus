@@ -747,25 +747,24 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-10)
 
 38. Native .cursor-plugin channel and generic plugin subagent loader.
     - host/server/cursor-plugins.mjs (new), cursor-plugins-api.mjs (new),
-      admin-extensions.mjs, index.mjs, host/tools/host-admin.mjs,
-      host/deploy.py, host/release/backup.py and host/release/compose*.yaml:
-      import or read-only directory-sync .cursor-plugin/plugin.json packages
-      (GROKBOT_CURSOR_PLUGINS_DIRS with managed read-only /cursor-plugins bind
-      mounts on host, excluded from volume backups), parse YAML frontmatter
-      fail-closed with the yaml package, preserve full directory trees
-      read-only under host-data/plugins/cursor-plugins/<id>/<rev12>/ (with
-      retired-revision grace retention), and publish the official FileSkillStore
-      index at host-data/plugin-skills/cache.json plus Host-only sync and agent
-      indexes from the admin service alone.
+      admin-extensions.mjs, index.mjs and host/tools/host-admin.mjs:
+      import .cursor-plugin/plugin.json packages via the admin API and CLI
+      (retaining current and previous versions per plugin), parse YAML
+      frontmatter fail-closed with the yaml package, preserve full directory
+      trees read-only under host-data/plugins/cursor-plugins/<id>/<rev12>/
+      (with retired-revision grace retention), publish only cache.json under
+      host-data/plugin-skills/ for FileSkillStore, and store Host-only
+      accounting, locks, and manifests under <GROKBOT_DATA_DIR>/cursor-plugins-state/.
     - host/runtime/cursor-plugin-files.mjs (new), host-skills.mjs,
       host-library-files.mjs, cursor-plugin-subagents.mjs (new) and
       recovered-harness.mjs: reuse the read-only host-data/plugins mount on
       same-machine Boxes or sync checksum-verified, O_NOFOLLOW FD-anchored
       plugin trees via uploaded manifests to /home/box/.grokbot-plugins/<id>-<rev12>/
-      (0555 dirs / 0444 files, idle-only reclamation) on remote/unmounted Boxes
-      with per-turn pinned skill snapshots and filePath rewriting, and
-      generically register plugin agents/*.md (using official subagent-name
-      normalization) into every Bot's customSubagents with inherited model
+      (0555 dirs / 0444 files, revision-cached, fail-open on Box sync errors,
+      idle-only reclamation) on remote/unmounted Boxes with per-turn pinned
+      skill snapshots and filePath rewriting, and generically register plugin
+      agents/*.md (checked against built-in subagent names from the pinned
+      Harness bindings) into every Bot's customSubagents with inherited model
       routing, Box-readable plugin roots, and strict read-only tool allowlist
       enforcement.
 
