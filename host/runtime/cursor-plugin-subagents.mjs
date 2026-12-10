@@ -6,9 +6,11 @@ import {
   PERMISSION_MODE_DEFAULT,
   PERMISSION_MODE_READONLY,
   RESERVED_SUBAGENT_NAMES,
+  resolveCursorPluginStateDir,
 } from '../server/cursor-plugins.mjs';
 import {
   acquireHostLeases,
+  allRevisionDirsExist,
   currentCursorPlugins,
   currentPinnedPluginManifest,
   isPluginSubagentShadowedInTurn,
@@ -28,6 +30,10 @@ const READONLY_ALLOWED_TOOL_NAMES = new Set([
   'WebFetch',
 ]);
 
+export const DEFAULT_READONLY_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_DETACHED_LEASE_POLL_MS = 1000;
+const DETACHED_LEASE_FALLBACK_MS = 30 * 60 * 1000;
+
 const manifestCacheByPath = new Map();
 const readonlySessionsCacheByPath = new Map();
 
@@ -37,6 +43,28 @@ function defaultHostDataDir(env = process.env) {
 
 function resolvedHostDataDir(options = {}) {
   return options.hostDataDir ? resolve(options.hostDataDir) : defaultHostDataDir(options.env);
+}
+
+function resolvedStateDir(options = {}) {
+  return resolveCursorPluginStateDir({
+    stateDir: options.stateDir,
+    dataDir: options.dataDir,
+    hostDataDir: resolvedHostDataDir(options),
+    env: options.env ?? process.env,
+  });
+}
+
+function reservedKeysFor(options = {}) {
+  if (!options.reservedSubagentKeys || options.reservedSubagentKeys.size === 0) {
+    return RESERVED_SUBAGENT_NAMES;
+  }
+  return new Set([...RESERVED_SUBAGENT_NAMES, ...options.reservedSubagentKeys]);
+}
+
+function isBuiltinSubagentType(subagentType, options = {}) {
+  if (typeof subagentType !== 'string' || !subagentType.trim()) return false;
+  const key = normalizeSubagentKey(subagentType);
+  return Boolean(key && reservedKeysFor(options).has(key));
 }
 
 function isAllowedReadonlyTool(tool) {
@@ -66,39 +94,56 @@ function readJsonStatCached(filePath, cacheMap) {
 }
 
 function readonlySessionsPath(options = {}) {
-  return join(resolvedHostDataDir(options), 'plugin-skills', 'readonly-subagent-sessions.json');
+  return join(resolvedStateDir(options), 'readonly-subagent-sessions.json');
 }
 
-function parseReadonlySessionsPayload(raw) {
+function parseReadonlySessionsPayload(raw, now = Date.now()) {
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
     throw new Error(`Corrupt plugin readonly session lock store: ${error.message}`);
   }
-  if (
-    !parsed
-    || typeof parsed !== 'object'
-    || Array.isArray(parsed)
-    || parsed.version !== 1
-    || !Array.isArray(parsed.sessions)
-  ) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) {
     throw new Error('Invalid or unsupported plugin readonly session lock store schema');
   }
-  const set = new Set();
-  for (const item of parsed.sessions) {
-    if (typeof item !== 'string' || !item) {
+  const map = new Map();
+  if (Array.isArray(parsed.sessions)) {
+    for (const item of parsed.sessions) {
+      if (typeof item !== 'string' || !item) {
+        throw new Error('Invalid session entry in plugin readonly session lock store');
+      }
+      map.set(item, now);
+    }
+    return map;
+  }
+  if (!parsed.sessions || typeof parsed.sessions !== 'object') {
+    throw new Error('Invalid or unsupported plugin readonly session lock store schema');
+  }
+  for (const [id, ts] of Object.entries(parsed.sessions)) {
+    if (!id || typeof ts !== 'number' || !Number.isFinite(ts) || ts < 0) {
       throw new Error('Invalid session entry in plugin readonly session lock store');
     }
-    set.add(item);
+    map.set(id, ts);
   }
-  return set;
+  return map;
+}
+
+function writeReadonlySessionsMap(filePath, sessionsMap) {
+  const dir = join(filePath, '..');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const serialized = Object.fromEntries(sessionsMap.entries());
+  const temp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temp, `${JSON.stringify({ version: 1, sessions: serialized }, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(temp, 0o600);
+  renameSync(temp, filePath);
+  readonlySessionsCacheByPath.delete(filePath);
 }
 
 /**
- * Read durable plugin-only readonly session IDs from `<hostDataDir>/plugin-skills/readonly-subagent-sessions.json`.
+ * Read durable plugin-only readonly session IDs from `<stateDir>/readonly-subagent-sessions.json`.
  * Returns an empty Set ONLY when the file does not yet exist (ENOENT); fails closed on any
- * read, parse, or schema error so a corrupted lock store can never downgrade a resumed session.
+ * read, parse, or schema error so a corrupted lock store can never downgrade a resumed plugin session.
  */
 export function readPersistedReadonlySessions(options = {}) {
   const filePath = readonlySessionsPath(options);
@@ -124,7 +169,7 @@ export function readPersistedReadonlySessions(options = {}) {
   } catch (error) {
     throw new Error(`Unable to read plugin readonly session lock store: ${error.message}`);
   }
-  const sessions = parseReadonlySessionsPayload(raw);
+  const sessions = new Set(parseReadonlySessionsPayload(raw).keys());
   readonlySessionsCacheByPath.set(filePath, { key: cacheKey, value: sessions });
   return sessions;
 }
@@ -132,22 +177,32 @@ export function readPersistedReadonlySessions(options = {}) {
 function recordPersistedReadonlySession(sessionId, options = {}) {
   if (typeof sessionId !== 'string' || !sessionId) return;
   const filePath = readonlySessionsPath(options);
-  let existing = new Set();
+  const now = typeof options.now === 'function' ? options.now() : Date.now();
+  const ttlMs = options.readonlySessionTtlMs ?? DEFAULT_READONLY_SESSION_TTL_MS;
+  let existing = new Map();
   try {
-    existing = parseReadonlySessionsPayload(readFileSync(filePath, 'utf8'));
+    existing = parseReadonlySessionsPayload(readFileSync(filePath, 'utf8'), now);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (existing.has(sessionId)) return;
-  existing.add(sessionId);
-  const next = [...existing];
-  const dir = join(filePath, '..');
-  mkdirSync(dir, { recursive: true, mode: 0o755 });
-  const temp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(temp, `${JSON.stringify({ version: 1, sessions: next }, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(temp, 0o600);
-  renameSync(temp, filePath);
-  readonlySessionsCacheByPath.delete(filePath);
+  for (const [id, lastSeen] of existing.entries()) {
+    if (id !== sessionId && now - lastSeen > ttlMs) existing.delete(id);
+  }
+  existing.set(sessionId, now);
+  writeReadonlySessionsMap(filePath, existing);
+}
+
+function removePersistedReadonlySession(sessionId, options = {}) {
+  if (typeof sessionId !== 'string' || !sessionId) return;
+  const filePath = readonlySessionsPath(options);
+  let existing;
+  try {
+    existing = parseReadonlySessionsPayload(readFileSync(filePath, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!existing.delete(sessionId)) return;
+  writeReadonlySessionsMap(filePath, existing);
 }
 
 /**
@@ -160,19 +215,17 @@ function readPluginManifestSnapshot(options = {}) {
   if (pinned && typeof pinned === 'object') return pinned;
   const activeTurnManifest = currentCursorPlugins()?.manifest;
   if (activeTurnManifest && typeof activeTurnManifest === 'object') return activeTurnManifest;
-  const hostData = resolvedHostDataDir(options);
-  const manifestPath = join(hostData, 'plugin-skills', 'cursor-plugins-manifest.json');
-  const manifest = readJsonStatCached(manifestPath, manifestCacheByPath);
-  if (manifest && Array.isArray(manifest.agents)) return manifest;
-  const agentsPath = join(hostData, 'plugin-skills', 'cursor-agents.json');
-  const legacyAgents = readJsonStatCached(agentsPath, manifestCacheByPath);
-  if (legacyAgents && Array.isArray(legacyAgents.agents)) {
-    return { ...(manifest ?? { plugins: [] }), agents: legacyAgents.agents };
-  }
-  return manifest ?? { plugins: [], agents: [] };
+  const manifestPath = join(resolvedStateDir(options), 'cursor-plugins-manifest.json');
+  return readJsonStatCached(manifestPath, manifestCacheByPath) ?? { plugins: [], agents: [] };
 }
 
-function normalizePluginAgents(rawAgents, resolvedHostData, env) {
+function readLatestPluginManifestFromDisk(options = {}) {
+  const manifestPath = join(resolvedStateDir(options), 'cursor-plugins-manifest.json');
+  manifestCacheByPath.delete(manifestPath);
+  return readJsonStatCached(manifestPath, manifestCacheByPath) ?? { plugins: [], agents: [] };
+}
+
+function normalizePluginAgents(rawAgents, resolvedHostData, env, reserved) {
   const seen = new Set();
   const agents = [];
   for (const entry of Array.isArray(rawAgents) ? rawAgents : []) {
@@ -181,7 +234,7 @@ function normalizePluginAgents(rawAgents, resolvedHostData, env) {
     if (typeof entry.prompt !== 'string' || !entry.prompt.trim()) continue;
     if (typeof entry.pluginId !== 'string' || !entry.pluginId.trim()) continue;
     const key = normalizeSubagentKey(entry.name);
-    if (!key || RESERVED_SUBAGENT_NAMES.has(key) || seen.has(key)) continue;
+    if (!key || reserved.has(key) || seen.has(key)) continue;
     seen.add(key);
 
     const readonly = entry.readonly === true || entry.permissionMode === PERMISSION_MODE_READONLY;
@@ -216,19 +269,18 @@ function normalizePluginAgents(rawAgents, resolvedHostData, env) {
 }
 
 /**
- * Load active .cursor-plugin subagents from the single-generation manifest snapshot
- * (falling back to `<hostDataDir>/plugin-skills/cursor-agents.json`).
+ * Load active .cursor-plugin subagents from the single-generation manifest snapshot.
  */
 export function loadPluginSubagents(options = {}) {
   const resolvedHostData = resolvedHostDataDir(options);
   const env = options.env ?? process.env;
   const manifest = readPluginManifestSnapshot(options);
-  return normalizePluginAgents(manifest?.agents, resolvedHostData, env);
+  return normalizePluginAgents(manifest?.agents, resolvedHostData, env, reservedKeysFor(options));
 }
 
 export function findPluginSubagent(subagentType, options = {}) {
   const key = normalizeSubagentKey(subagentType);
-  if (!key || RESERVED_SUBAGENT_NAMES.has(key)) return null;
+  if (!key || reservedKeysFor(options).has(key)) return null;
   return loadPluginSubagents(options).find(agent => agent.key === key) ?? null;
 }
 
@@ -304,16 +356,52 @@ async function releaseHandoffLease(handoff) {
   if (!handoff || handoff.released) return;
   handoff.released = true;
   if (handoff.cleanupAbort) handoff.cleanupAbort();
+  if (handoff.cleanupDetached) handoff.cleanupDetached();
   if (handoff.revKeys.length) {
-    await releaseHostLeases(handoff.hostDataDir, handoff.revKeys);
+    await releaseHostLeases(handoff.hostDataDir, handoff.revKeys, { stateDir: handoff.stateDir });
+  }
+}
+
+/**
+ * Acquire leases for a subagent's manifest, refreshing to the current disk manifest if a resumed
+ * session's earlier revisions were pruned past retentionMs. Never fails a resume because an old
+ * revision was retired.
+ */
+async function acquireManifestLeasesWithRefresh(hostDataDir, stateDir, initialManifest, options) {
+  let manifest = initialManifest;
+  let revKeys = manifestRevisionKeys(manifest);
+  if (revKeys.length && !await allRevisionDirsExist(hostDataDir, revKeys)) {
+    manifest = readLatestPluginManifestFromDisk(options);
+    revKeys = manifestRevisionKeys(manifest);
+  }
+  if (!revKeys.length) return { manifest, revKeys: [] };
+  try {
+    await acquireHostLeases(hostDataDir, revKeys, { stateDir });
+    return { manifest, revKeys };
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !/unavailable/i.test(error.message)) {
+      throw error;
+    }
+    const refreshed = readLatestPluginManifestFromDisk(options);
+    const refreshedKeys = manifestRevisionKeys(refreshed);
+    if (!refreshedKeys.length) return { manifest: refreshed, revKeys: [] };
+    try {
+      await acquireHostLeases(hostDataDir, refreshedKeys, { stateDir });
+      return { manifest: refreshed, revKeys: refreshedKeys };
+    } catch (retryError) {
+      const log = options.log ?? console.warn;
+      log(`[cursor-plugins] continuing subagent without pruned plugin revisions: ${retryError.message}`);
+      return { manifest: { plugins: [], skillCache: { fetchedAt: Date.now(), currentUserId: null, skills: [], authBlocked: [] }, agents: [] }, revKeys: [] };
+    }
   }
 }
 
 /**
  * Pin one single-generation plugin manifest ONLY for confirmed plugin subagents, tie runner-bound
  * snapshots to WeakMap<runner, manifest> so they release automatically with the runner, hold a
- * Host revision lease from creation through runSession (or cancellation), and persist readonly
- * locks per confirmed plugin session ID so hot edits, disables, or restarts never widen permissions.
+ * Host revision lease from creation through runSession / detached completion (or cancellation),
+ * refresh stale manifests on resume after revision pruning, and persist readonly locks per
+ * confirmed plugin session ID without impacting built-in subagents.
  */
 export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, options = {}) {
   if (typeof OriginalAdapter !== 'function') {
@@ -322,12 +410,52 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
   const runnerManifests = new WeakMap();
   const wrappedRunners = new WeakSet();
   const pendingCreationHandoffs = new Map();
+  const detachedHandoffs = new Map();
+  const unstartedReadonlyIds = new Set();
 
   const clearPendingHandoff = async agentId => {
     const handoff = typeof agentId === 'string' ? pendingCreationHandoffs.get(agentId) : undefined;
-    if (!handoff) return;
-    pendingCreationHandoffs.delete(agentId);
-    await releaseHandoffLease(handoff);
+    if (handoff) {
+      pendingCreationHandoffs.delete(agentId);
+      await releaseHandoffLease(handoff);
+    }
+  };
+
+  const clearDetachedHandoff = async agentId => {
+    const handoff = typeof agentId === 'string' ? detachedHandoffs.get(agentId) : undefined;
+    if (handoff) {
+      detachedHandoffs.delete(agentId);
+      await releaseHandoffLease(handoff);
+    }
+  };
+
+  const watchDetachedHandoff = (agentId, handoff, detached) => {
+    const previous = detachedHandoffs.get(agentId);
+    if (previous) void releaseHandoffLease(previous);
+    detachedHandoffs.set(agentId, handoff);
+    const pollMs = options.detachedLeasePollMs ?? DEFAULT_DETACHED_LEASE_POLL_MS;
+    if (typeof detached?.getRunning === 'function') {
+      let timer = null;
+      const cleanup = () => {
+        if (timer) { clearInterval(timer); timer = null; }
+      };
+      handoff.cleanupDetached = cleanup;
+      timer = setInterval(() => {
+        let running = false;
+        try { running = Boolean(detached.getRunning(agentId)); }
+        catch { running = false; }
+        if (!running) {
+          void clearDetachedHandoff(agentId);
+        }
+      }, pollMs);
+      timer.unref();
+      return;
+    }
+    const fallbackTimer = setTimeout(() => {
+      void clearDetachedHandoff(agentId);
+    }, options.detachedLeaseFallbackMs ?? DETACHED_LEASE_FALLBACK_MS);
+    fallbackTimer.unref();
+    handoff.cleanupDetached = () => clearTimeout(fallbackTimer);
   };
 
   const attachRunnerLifecycle = (agentId, runner, fallbackManifest) => {
@@ -350,15 +478,19 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
 
   return class PluginAwareSandSubagentHostAdapter extends OriginalAdapter {
     async createOrResumeSession(ctx, args) {
-      // Fail closed immediately if the readonly lock store exists and is corrupt/unreadable.
-      const persistedReadonly = readPersistedReadonlySessions(options);
       const resumeId = typeof args?.resumeAgentId === 'string' && args.resumeAgentId ? args.resumeAgentId : '';
+      if (isBuiltinSubagentType(args?.subagentType, options)) {
+        return super.createOrResumeSession(ctx, args);
+      }
       const liveRunner = resumeId ? this.sessions?.get?.(resumeId) : undefined;
       const existingPinned = (liveRunner && runnerManifests.get(liveRunner))
         || (resumeId ? pendingCreationHandoffs.get(resumeId)?.manifest : undefined);
-      const manifest = existingPinned ?? readPluginManifestSnapshot(options);
+      const initialManifest = existingPinned ?? readPluginManifestSnapshot(options);
       const shadowed = !existingPinned && isShadowedCustomSubagent(args?.subagentType, args, options);
-      const pluginAgent = shadowed ? null : findPluginSubagent(args?.subagentType, { ...options, manifest });
+      let pluginAgent = shadowed ? null : findPluginSubagent(args?.subagentType, { ...options, manifest: initialManifest });
+      // Only consult persisted readonly locks when resuming a non-builtin session or creating a plugin session.
+      const shouldCheckPersisted = Boolean(resumeId || existingPinned || pluginAgent);
+      const persistedReadonly = shouldCheckPersisted ? readPersistedReadonlySessions(options) : new Set();
       const lockedByPersisted = Boolean(resumeId && persistedReadonly.has(resumeId));
       const isPluginSession = Boolean(existingPinned || pluginAgent || lockedByPersisted);
 
@@ -366,11 +498,8 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         return super.createOrResumeSession(ctx, args);
       }
 
-      const locked = lockedByPersisted || Boolean(pluginAgent && (pluginAgent.readonly === true || args?.readonly === true));
-      const effectiveArgs = withEnforcedReadonlyArgs(args, locked, SubagentArgs);
       const hostData = resolvedHostDataDir(options);
-      const revKeys = manifestRevisionKeys(manifest);
-      const handoff = { manifest, hostDataDir: hostData, revKeys, released: false, cleanupAbort: null };
+      const stateDir = resolvedStateDir(options);
 
       let abortedDuringCreate = Boolean(ctx?.signal?.aborted);
       let earlyAbortCleanup = null;
@@ -380,8 +509,28 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         earlyAbortCleanup = () => ctx.signal.removeEventListener('abort', onEarlyAbort);
       }
 
-      if (revKeys.length && !abortedDuringCreate) await acquireHostLeases(hostData, revKeys);
-      else handoff.released = true;
+      let manifest = initialManifest;
+      let revKeys = [];
+      if (!abortedDuringCreate) {
+        const leased = await acquireManifestLeasesWithRefresh(hostData, stateDir, initialManifest, options);
+        manifest = leased.manifest;
+        revKeys = leased.revKeys;
+        if (manifest !== initialManifest && !shadowed) {
+          pluginAgent = findPluginSubagent(args?.subagentType, { ...options, manifest }) ?? pluginAgent;
+        }
+      }
+      const handoff = {
+        manifest,
+        hostDataDir: hostData,
+        stateDir,
+        revKeys,
+        released: revKeys.length === 0,
+        cleanupAbort: null,
+        cleanupDetached: null,
+      };
+
+      const locked = lockedByPersisted || Boolean(pluginAgent && (pluginAgent.readonly === true || args?.readonly === true));
+      const effectiveArgs = withEnforcedReadonlyArgs(args, locked, SubagentArgs);
 
       let agentId;
       let runnerCreated = false;
@@ -393,7 +542,9 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         );
         runnerCreated = Boolean(!hadBefore && typeof agentId === 'string' && this.sessions?.has?.(agentId));
         if (locked && typeof agentId === 'string' && agentId) {
+          const alreadyPersisted = persistedReadonly.has(agentId);
           recordPersistedReadonlySession(agentId, options);
+          if (!alreadyPersisted) unstartedReadonlyIds.add(agentId);
         }
       } catch (error) {
         if (earlyAbortCleanup) earlyAbortCleanup();
@@ -427,19 +578,24 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
     }
 
     async runSession(ctx, agentId, args, runOptions) {
+      if (isBuiltinSubagentType(args?.subagentType, options)) {
+        return super.runSession(ctx, agentId, args, runOptions);
+      }
+      const isDetached = this.detached !== undefined;
       const liveRunner = typeof agentId === 'string' ? this.sessions?.get?.(agentId) : undefined;
-      const runnerOwnsHandoff = Boolean(liveRunner && wrappedRunners.has(liveRunner));
+      const runnerOwnsHandoff = Boolean(!isDetached && liveRunner && wrappedRunners.has(liveRunner));
       const inlineHandoff = !runnerOwnsHandoff && typeof agentId === 'string'
         ? pendingCreationHandoffs.get(agentId)
         : undefined;
       if (inlineHandoff) pendingCreationHandoffs.delete(agentId);
+      let handoffTransferredToDetached = false;
 
       try {
-        const persistedReadonly = readPersistedReadonlySessions(options);
         const pendingManifest = typeof agentId === 'string' ? pendingCreationHandoffs.get(agentId)?.manifest : undefined;
         let manifest = inlineHandoff?.manifest ?? pendingManifest ?? (liveRunner ? runnerManifests.get(liveRunner) : undefined);
+        const shadowed = !manifest && isShadowedCustomSubagent(args?.subagentType, args, options);
+        const persistedReadonly = readPersistedReadonlySessions(options);
         const lockedByPersisted = Boolean(typeof agentId === 'string' && agentId && persistedReadonly.has(agentId));
-        const shadowed = !manifest && !lockedByPersisted && isShadowedCustomSubagent(args?.subagentType, args, options);
         if (!manifest && !shadowed) {
           const candidate = readPluginManifestSnapshot(options);
           if (lockedByPersisted || findPluginSubagent(args?.subagentType, { ...options, manifest: candidate })) {
@@ -463,6 +619,7 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         const locked = lockedByPersisted || Boolean(pluginAgent && (pluginAgent.readonly === true || args?.readonly === true));
         if (locked && typeof agentId === 'string' && agentId) {
           recordPersistedReadonlySession(agentId, options);
+          unstartedReadonlyIds.delete(agentId);
         }
         const effectiveArgs = withEnforcedReadonlyArgs(args, locked, SubagentArgs);
         const result = await withPinnedPluginManifest(
@@ -471,18 +628,27 @@ export function wrapSandSubagentHostAdapter(OriginalAdapter, SubagentArgs, optio
         );
         if (runnerOwnsHandoff && result?.status === 'error') {
           await clearPendingHandoff(agentId);
+        } else if (isDetached && inlineHandoff && result?.status === 'background' && typeof agentId === 'string' && agentId) {
+          handoffTransferredToDetached = true;
+          watchDetachedHandoff(agentId, inlineHandoff, this.detached);
         }
         return result;
       } catch (error) {
         if (runnerOwnsHandoff) await clearPendingHandoff(agentId);
         throw error;
       } finally {
-        await releaseHandoffLease(inlineHandoff);
+        if (!handoffTransferredToDetached) {
+          await releaseHandoffLease(inlineHandoff);
+        }
       }
     }
 
     releaseSession(agentId, ...rest) {
+      if (typeof agentId === 'string' && unstartedReadonlyIds.delete(agentId)) {
+        removePersistedReadonlySession(agentId, options);
+      }
       void clearPendingHandoff(agentId);
+      void clearDetachedHandoff(agentId);
       if (typeof super.releaseSession === 'function') {
         return super.releaseSession(agentId, ...rest);
       }
@@ -496,7 +662,7 @@ export function wrapBuildSandSubagentSystemPrompt(originalBuildSandSubagentSyste
     throw new TypeError('Missing Harness dependency: buildSandSubagentSystemPrompt');
   }
   return function buildSandSubagentSystemPromptWithPluginRole(args = {}) {
-    if (isShadowedCustomSubagent(args.subagentType, args, options)) {
+    if (isBuiltinSubagentType(args.subagentType, options) || isShadowedCustomSubagent(args.subagentType, args, options)) {
       return originalBuildSandSubagentSystemPrompt(args);
     }
     const agent = findPluginSubagent(args.subagentType, options);
@@ -523,6 +689,7 @@ export function wrapBuildTurnTools(originalBuildTurnTools, options = {}) {
   return function buildTurnToolsWithPluginBoundaries(host, turn, props) {
     const tools = originalBuildTurnTools(host, turn, props);
     if (!host?.isSubagentRunner) return tools;
+    if (isBuiltinSubagentType(host.subagentType, options)) return tools;
     const transcriptId = typeof host.getTranscriptId === 'function' ? host.getTranscriptId() : host.subagentTranscriptId;
     const persisted = readPersistedReadonlySessions(options);
     const lockedBySession = typeof transcriptId === 'string' && transcriptId.length > 0 && persisted.has(transcriptId);

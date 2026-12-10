@@ -6,7 +6,6 @@ import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { EFFORTS, effortLevels } from '../runtime/model-policy.mjs';
 import { API_FORMATS } from '../runtime/model-session.mjs';
-import { readCursorPluginDirectory } from '../server/cursor-plugins.mjs';
 
 const HELP = `用法：node tools/host-admin.mjs <命令> [选项]
 
@@ -24,12 +23,12 @@ const HELP = `用法：node tools/host-admin.mjs <命令> [选项]
   model-catalog            列出接口提供的模型、思考强度与上下文长度
   model-set                测试并保存模型配置，等待 Host 应用
   pair                     生成一次性配对码（6 位，5 分钟有效）
-  cursor-plugin-list       列出已安装或挂载同步的 .cursor-plugin 插件
+  cursor-plugin-list       列出已导入的 .cursor-plugin 插件
   cursor-plugin-show       查看指定 .cursor-plugin 插件详情（--id）
   cursor-plugin-install    从本地目录导入 .cursor-plugin 目录包（--dir，可选 --id / --disabled）
   cursor-plugin-update     启停或回滚已导入的 .cursor-plugin 插件（--id，可选 --enabled / --restore）
   cursor-plugin-remove     删除已导入的 .cursor-plugin 插件（--id）
-  cursor-plugin-sync       立即重新同步并物化 .cursor-plugin 缓存与子代理索引
+  cursor-plugin-sync       重新物化 .cursor-plugin 缓存并清理已退休版本
 
 model-catalog / model-set 选项
   --format <openai|openai-responses|anthropic>   接口格式（默认沿用当前配置）
@@ -101,7 +100,7 @@ function parseOptions() {
   if (['cursor-plugin-show', 'cursor-plugin-update', 'cursor-plugin-remove'].includes(command) && !values.id) {
     fail('请用 --id 指定插件 ID');
   }
-  if (values.id && !/^[a-z][a-z0-9-]{0,63}$/.test(values.id)) fail('--id 需要有效的小写插件 ID');
+  if (values.id && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(values.id)) fail('--id 需要有效的小写插件 ID');
   if (command === 'cursor-plugin-install' && !values.dir) fail('请用 --dir 指定本地 .cursor-plugin 目录');
   if (values.dir && values.dir.includes('\0')) fail('--dir 需要有效的目录路径');
   if (values.enabled !== undefined) {
@@ -283,8 +282,10 @@ switch (command) {
     break;
   case 'cursor-plugin-install': {
     let pkg;
-    try { pkg = await readCursorPluginDirectory(options.dir, { ...(options.id ? { id: options.id } : {}) }); }
-    catch (error) { fail(`读取插件目录失败：${error.message}`); }
+    try {
+      const { readCursorPluginDirectory } = await import('../server/cursor-plugins.mjs');
+      pkg = await readCursorPluginDirectory(options.dir, { ...(options.id ? { id: options.id } : {}) });
+    } catch (error) { fail(`读取插件目录失败：${error.message}`); }
     await login();
     print(await api('/admin/api/cursor-plugins', 'POST', {
       id: pkg.id,

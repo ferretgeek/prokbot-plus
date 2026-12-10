@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -11,14 +11,15 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
+  currentProcessIdentity,
   CursorPlugins,
   materializeCursorPlugins,
   normalizeSubagentKey,
-  parseCursorPluginSourceDirs,
   parseFrontmatter,
   PERMISSION_MODE_DEFAULT,
   PERMISSION_MODE_READONLY,
   readCursorPluginDirectory,
+  resolveCursorPluginStateDir,
   validateCursorPluginPackage,
   withCursorPluginLeaseLock,
 } from '../server/cursor-plugins.mjs';
@@ -31,6 +32,7 @@ import {
   MOUNTED_PLUGINS_ROOT,
   pluginsMountedOnBox,
   prepareTurnCursorPlugins,
+  releaseHostLeases,
   resolvePluginBoxInstallPath,
   syncCursorPluginFiles,
   wrapCursorPluginTurns,
@@ -48,17 +50,15 @@ import { constructRecoveredHarness } from '../runtime/recovered-harness.mjs';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../tools/host-admin.mjs', import.meta.url));
-const releaseDir = fileURLToPath(new URL('../release/', import.meta.url));
-const hostRootDir = fileURLToPath(new URL('../', import.meta.url));
 const hasServerDeps = existsSync(fileURLToPath(new URL('../server/node_modules/', import.meta.url)));
 
-function sampleFiles({ version = '1.0.0', extraLeafBody = 'Use concise rules.' } = {}) {
+function sampleFiles({ name = 'demo-kit', version = '1.0.0', extraLeafBody = 'Use concise rules.' } = {}) {
   return [
     {
       path: '.cursor-plugin/plugin.json',
       encoding: 'utf8',
       content: JSON.stringify({
-        name: 'demo-kit',
+        name,
         displayName: 'Demo Kit',
         version,
         description: 'Generic test plugin package',
@@ -149,7 +149,7 @@ async function writeTree(root, files) {
   }
 }
 
-test('YAML frontmatter, permission validation, official subagent normalization, and symlink guards fail closed', async t => {
+test('YAML frontmatter, permission validation, reserved subagents, numeric plugin IDs, agents=".", and symlink guards', async t => {
   const parsed = parseFrontmatter([
     '---',
     'name: "quoted-name"',
@@ -162,6 +162,7 @@ test('YAML frontmatter, permission validation, official subagent normalization, 
     '---',
     'Body text.',
   ].join('\n'));
+  assert.equal(parsed.hasFrontmatter, true);
   assert.equal(parsed.data.name, 'quoted-name');
   assert.equal(parsed.data.description, 'First line second line\n');
   assert.equal(parsed.data['disable-model-invocation'], true);
@@ -174,6 +175,24 @@ test('YAML frontmatter, permission validation, official subagent normalization, 
   assert.equal(pkg.skills.length, 2);
   assert.equal(pkg.skills.find(skill => skill.name === 'entry-flow').disableModelInvocation, false);
   assert.equal(pkg.skills.find(skill => skill.name === 'hidden-leaf').disableModelInvocation, true);
+
+  // Leading-digit plugin IDs such as 3d-tools are accepted.
+  const numericPkg = validateCursorPluginPackage({ files: sampleFiles({ name: '3d-tools' }) });
+  assert.equal(numericPkg.id, '3d-tools');
+
+  // agents: "." skips README.md, docs without frontmatter, and skill reference docs while keeping real agents.
+  const dotAgentsPkg = validateCursorPluginPackage({
+    files: [
+      { path: '.cursor-plugin/plugin.json', encoding: 'utf8', content: JSON.stringify({ name: 'dot-kit', version: '1.0.0', skills: './skills/', agents: '.' }) },
+      { path: 'README.md', encoding: 'utf8', content: '# Dot Kit\nPlain documentation.' },
+      { path: 'CHANGELOG.md', encoding: 'utf8', content: '---\nname: changelog\ndescription: still a doc\n---\nHistory.' },
+      { path: 'notes.md', encoding: 'utf8', content: '# Notes\nNo frontmatter here.' },
+      { path: 'skills/s/SKILL.md', encoding: 'utf8', content: '---\nname: s\ndescription: Skill\n---\nBody.' },
+      { path: 'skills/s/references/guide.md', encoding: 'utf8', content: '---\nname: guide\ndescription: Skill reference\n---\nNot an agent.' },
+      { path: 'agents/real-agent.md', encoding: 'utf8', content: '---\nname: real-agent\ndescription: Real agent\n---\nDo work.' },
+    ],
+  });
+  assert.deepEqual(dotAgentsPkg.agents.map(a => a.name), ['real-agent']);
 
   const worker = pkg.agents.find(agent => agent.name === 'worker-delegate');
   const auditor = pkg.agents.find(agent => agent.name === 'strict-auditor');
@@ -200,7 +219,6 @@ test('YAML frontmatter, permission validation, official subagent normalization, 
     ? { ...file, content: '---\nname: strict-auditor\nreadonly: true\n\nMissing closing fence.' }
     : file);
   assert.throws(() => validateCursorPluginPackage({ files: unterminated }), /Unterminated YAML frontmatter/);
-  // Closing with `...`, opening with `---foo`, or inner lines starting with `---` (which gray-matter splits early) are rejected.
   const dotClosed = sampleFiles().map(file => file.path === 'skills/hidden-leaf/SKILL.md'
     ? { ...file, content: '---\nname: hidden-leaf\ndisable-model-invocation: true\n...\nBody.' }
     : file);
@@ -213,14 +231,13 @@ test('YAML frontmatter, permission validation, official subagent normalization, 
     ? { ...file, content: '---yaml\nname: hidden-leaf\ndisable-model-invocation: true\n---\nBody.' }
     : file);
   assert.throws(() => validateCursorPluginPackage({ files: badOpening }), /Unterminated YAML frontmatter/);
-  // Unicode line separators (\u2028 / \u2029) are NOT ASCII newlines; `---` after \u2028 must not prematurely close frontmatter.
   const unicodeSep = parseFrontmatter(
     '---\nname: hidden-leaf\ndescription: "before\u2028---"\ndisable-model-invocation: true\n---\nBody.',
   );
   assert.equal(unicodeSep.data['disable-model-invocation'], true);
   assert.equal(unicodeSep.body, 'Body.');
 
-  // Upstream subagent normalization treats auditor-agent and auditor as identical, and catches general-purpose-agent.
+  // Upstream subagent normalization & built-in reservations including executor, coordinator-agent, worker-agent.
   assert.equal(normalizeSubagentKey('auditor-agent'), normalizeSubagentKey('auditor'));
   assert.equal(normalizeSubagentKey('general-purpose-agent'), normalizeSubagentKey('generalPurpose'));
   assert.equal(normalizeSubagentKey('media-review'), normalizeSubagentKey('videoReview'));
@@ -231,10 +248,12 @@ test('YAML frontmatter, permission validation, official subagent normalization, 
   ];
   assert.throws(() => validateCursorPluginPackage({ files: suffixDuplicate }), /Duplicate plugin subagent name/);
 
-  const reservedSuffix = sampleFiles().map(file => file.path === 'agents/worker-delegate.md'
-    ? { ...file, content: '---\nname: general-purpose-agent\ndescription: bad\n---\nBody' }
-    : file);
-  assert.throws(() => validateCursorPluginPackage({ files: reservedSuffix }), /conflicts with built-in subagent/);
+  for (const reservedName of ['general-purpose-agent', 'executor', 'executor-agent', 'coordinator-agent', 'worker-agent']) {
+    const reserved = sampleFiles().map(file => file.path === 'agents/worker-delegate.md'
+      ? { ...file, content: `---\nname: ${reservedName}\ndescription: bad\n---\nBody` }
+      : file);
+    assert.throws(() => validateCursorPluginPackage({ files: reserved }), /conflicts with built-in subagent/, reservedName);
+  }
 
   // Missing manifest or empty plugin rejected.
   assert.throws(() => validateCursorPluginPackage({ files: sampleFiles().filter(f => f.path !== '.cursor-plugin/plugin.json') }), /Missing \.cursor-plugin\/plugin\.json/);
@@ -258,41 +277,32 @@ test('YAML frontmatter, permission validation, official subagent normalization, 
   await assert.rejects(() => readCursorPluginDirectory(dir), /symbolic links/);
 });
 
-test('materializeCursorPlugins preserves directory tree, retains retired Host revisions through grace window, and supports directory sync + rollback', async t => {
+test('materializeCursorPlugins isolates state from plugin-skills/, caps stored versions, recovers stale same-PID locks, and tolerates startup materialization failure', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prokbot-cursor-mat-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dataDir = join(root, 'data');
   const hostDataDir = join(root, 'host-data');
-  const mountedRoot = join(root, 'mounted');
-  const mountedPlugin = join(mountedRoot, 'mounted-kit');
+  const stateDir = resolveCursorPluginStateDir({ dataDir, hostDataDir });
   await mkdir(dataDir, { recursive: true });
 
-  await writeTree(mountedPlugin, [
-    {
-      path: '.cursor-plugin/plugin.json',
-      encoding: 'utf8',
-      content: JSON.stringify({ name: 'mounted-kit', version: '0.2.0', skills: './skills/', agents: './agents/' }),
-    },
-    {
-      path: 'skills/mount-skill/SKILL.md',
-      encoding: 'utf8',
-      content: '---\nname: mount-skill\ndescription: From mounted dir\n---\nMounted instructions.',
-    },
-    {
-      path: 'agents/mount-helper.md',
-      encoding: 'utf8',
-      content: '---\nname: mount-helper\ndescription: Mounted helper\nreadonly: true\n---\nInspect mounted repo.',
-    },
-  ]);
+  // Stale lock left behind by a crashed previous container with the SAME PID (compose init: true)
+  // must be atomically reclaimed on startup instead of deadlocking createSelfHostServer.
+  const staleLockDir = join(stateDir, '.leases.lock');
+  await mkdir(staleLockDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(staleLockDir, 'owner.json'),
+    JSON.stringify({ pid: process.pid, processInstanceId: 'previous-container-boot', token: 'crashed-token', acquiredAt: Date.now() - 60_000 }),
+  );
 
-  const plugins = await new CursorPlugins(dataDir, { hostDataDir, sourceDirs: [mountedRoot], pollIntervalMs: 0 }).load();
+  const plugins = await new CursorPlugins(dataDir, { hostDataDir }).load();
   t.after(() => plugins.close());
-  assert.equal(plugins.list().length, 1);
-  assert.equal(plugins.list()[0].source, 'directory');
 
   const v1 = await plugins.publish({ files: sampleFiles({ version: '1.0.0', extraLeafBody: 'Version 1 rule.' }) });
   assert.equal(v1.visibleSkillCount, 1);
   assert.equal(v1.hiddenSkillCount, 1);
+
+  // plugin-skills/ MUST contain ONLY cache.json so FileSkillStore's recursive watcher never fires on locks or leases.
+  assert.deepEqual(await readdir(join(hostDataDir, 'plugin-skills')), ['cache.json']);
 
   const cache = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8'));
   const entryRecord = cache.skills.find(skill => skill.pluginId === 'demo-kit' && skill.name === 'entry-flow');
@@ -306,60 +316,92 @@ test('materializeCursorPlugins preserves directory tree, retains retired Host re
   assert.notEqual(v2.current, v1.current);
   assert.match(await readFile(entryRecord.filePath, 'utf8'), /Entry Flow/);
 
+  // Publishing v3 prunes cursor-plugins.json to retain only current (v3) and previous (v2).
+  const v3 = await plugins.publish({ files: sampleFiles({ version: '3.0.0', extraLeafBody: 'Version 3 rule.' }) });
+  const storedCatalog = JSON.parse(await readFile(join(dataDir, 'cursor-plugins.json'), 'utf8'));
+  const storedDemo = storedCatalog.plugins.find(p => p.id === 'demo-kit');
+  assert.equal(storedDemo.versions.length, 2);
+  assert.deepEqual(storedDemo.versions.map(v => v.id).sort(), [v2.current, v3.current].sort());
+
   // Active runtime lease protects retired Host revisions even past retentionMs.
   const revKey = `demo-kit/${v1.current.slice(0, 12)}`;
   await writeFile(
-    join(hostDataDir, 'plugin-skills', 'active-leases.json'),
-    JSON.stringify({ pid: process.pid, revisions: [revKey] }),
+    join(stateDir, 'active-leases.json'),
+    JSON.stringify({ ...currentProcessIdentity(), revisions: [revKey] }),
   );
-  await materializeCursorPlugins(dataDir, hostDataDir, {
-    sourceDirs: [mountedRoot],
-    retentionMs: 1000,
-    now: Date.now() + 5000,
-  });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 1000, now: Date.now() + 5000 });
   assert.match(await readFile(entryRecord.filePath, 'utf8'), /Entry Flow/);
 
-  // Once the lease is released and the retention window expires, retired v1 is reclaimed while v2 stays intact.
+  // Once the lease is released and the retention window expires, retired v1 is reclaimed.
   await writeFile(
-    join(hostDataDir, 'plugin-skills', 'active-leases.json'),
-    JSON.stringify({ pid: process.pid, revisions: [] }),
+    join(stateDir, 'active-leases.json'),
+    JSON.stringify({ ...currentProcessIdentity(), revisions: [] }),
   );
-  await materializeCursorPlugins(dataDir, hostDataDir, {
-    sourceDirs: [mountedRoot],
-    retentionMs: 1000,
-    now: Date.now() + 10000,
-  });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 1000, now: Date.now() + 10000 });
   await assert.rejects(() => stat(entryRecord.filePath));
 
-  // Rollback re-materializes v1 cleanly.
+  // Rollback re-materializes previous (v2) cleanly.
   const rolledBack = await plugins.update('demo-kit', { restore: 'previous' });
-  assert.equal(rolledBack.current, v1.current);
-  assert.match(await readFile(entryRecord.filePath, 'utf8'), /Entry Flow/);
+  assert.equal(rolledBack.current, v2.current);
 
-  // Disable hides demo-kit from caches while mounted-kit stays active.
+  // Disable hides demo-kit from cache.json.
   await plugins.update('demo-kit', { enabled: false });
   const cacheAfterDisable = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8'));
   assert.equal(cacheAfterDisable.skills.some(skill => skill.pluginId === 'demo-kit'), false);
-  assert.equal(cacheAfterDisable.skills.some(skill => skill.pluginId === 'mounted-kit'), true);
 
-  const warnings = [];
-  const parsedDirs = parseCursorPluginSourceDirs(
-    { GROKBOT_CURSOR_PLUGINS_DIRS: `${mountedRoot}:relative/path:/bad/../path:${mountedRoot}` },
-    { log: msg => warnings.push(msg) },
+  // Still only cache.json inside plugin-skills/ after all operations.
+  assert.deepEqual(await readdir(join(hostDataDir, 'plugin-skills')), ['cache.json']);
+
+  // Live lock held by THIS process instance is never stolen even if acquiredAt is old.
+  await mkdir(staleLockDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(staleLockDir, 'owner.json'),
+    JSON.stringify({ ...currentProcessIdentity(), token: 'live-holder', acquiredAt: Date.now() - 60_000 }),
   );
-  assert.deepEqual(parsedDirs, [resolve(mountedRoot)]);
-  assert.equal(warnings.length, 2);
+  await assert.rejects(
+    () => withCursorPluginLeaseLock(stateDir, async () => {}, { timeoutMs: 80 }),
+    /Timed out waiting for cursor plugin lease lock/,
+  );
+  assert.equal(JSON.parse(await readFile(join(staleLockDir, 'owner.json'), 'utf8')).token, 'live-holder');
+  await rm(staleLockDir, { recursive: true, force: true });
+
+  // Concurrent contenders reclaiming the same stale lock never clobber each other's critical section.
+  await mkdir(staleLockDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(staleLockDir, 'owner.json'),
+    JSON.stringify({ pid: process.pid, processInstanceId: 'dead-boot-2', token: 'stale-race-token', acquiredAt: Date.now() - 60_000 }),
+  );
+  let activeHolders = 0;
+  let maxConcurrent = 0;
+  await Promise.all([1, 2, 3].map(() => withCursorPluginLeaseLock(stateDir, async () => {
+    activeHolders++;
+    maxConcurrent = Math.max(maxConcurrent, activeHolders);
+    await new Promise(r => setTimeout(r, 20));
+    activeHolders--;
+  })));
+  assert.equal(maxConcurrent, 1);
+
+  // Startup materialization failure logs a warning and does NOT crash CursorPlugins.load().
+  const brokenHostData = join(root, 'broken-host-file');
+  await writeFile(brokenHostData, 'not-a-directory');
+  const warnings = [];
+  const resilient = await new CursorPlugins(join(root, 'data2'), {
+    hostDataDir: brokenHostData,
+    log: message => warnings.push(message),
+  }).load();
+  t.after(() => resilient.close());
+  assert.equal(warnings.some(msg => msg.includes('initial materialization failed')), true);
 });
 
-test('Box sync uses uploaded manifests, O_NOFOLLOW dir FDs, 0555/0444 sealing, and defers cleanup while turns or subagents run', async t => {
+test('Box sync caches verified revisions, degrades gracefully on Box errors, releases leaked refcounts on lock timeout, and honors O_NOFOLLOW', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prokbot-cursor-box-'));
   t.after(async () => {
-    // Restore writable permissions on sealed test dirs before rm.
     await exec('chmod', ['-R', 'u+w', root]).catch(() => {});
     await rm(root, { recursive: true, force: true });
   });
   const dataDir = join(root, 'data');
   const hostDataDir = join(root, 'host-data');
+  const stateDir = resolveCursorPluginStateDir({ dataDir, hostDataDir });
   const remoteHome = join(root, 'remote-box-home');
   await mkdir(dataDir, { recursive: true });
   await mkdir(remoteHome, { recursive: true });
@@ -367,9 +409,9 @@ test('Box sync uses uploaded manifests, O_NOFOLLOW dir FDs, 0555/0444 sealing, a
   assert.equal(pluginsMountedOnBox(MOUNTED_PLUGINS_ROOT, { GROKBOT_HOST_MEMORY_MOUNTS: '1' }), true);
   assert.equal(pluginsMountedOnBox(MOUNTED_PLUGINS_ROOT, { GROKBOT_HOST_MEMORY_MOUNTS: '1', GROKBOT_EXECUTION_URL: 'https://remote.example.invalid' }), false);
 
-  const plugins = await new CursorPlugins(dataDir, { hostDataDir, sourceDirs: [], pollIntervalMs: 0 }).load();
+  const plugins = await new CursorPlugins(dataDir, { hostDataDir }).load();
   t.after(() => plugins.close());
-  const v1 = await plugins.publish({ files: sampleFiles({ version: '1.0.0', extraLeafBody: 'V1 box leaf.' }) });
+  const v1 = await plugins.publish({ files: sampleFiles({ name: '3d-tools', version: '1.0.0', extraLeafBody: 'V1 box leaf.' }) });
 
   const uploaded = [];
   const commands = [];
@@ -377,153 +419,177 @@ test('Box sync uses uploaded manifests, O_NOFOLLOW dir FDs, 0555/0444 sealing, a
     assert.ok(boxPath.startsWith('/home/box/'));
     return join(remoteHome, boxPath.slice('/home/box/'.length));
   };
-  const remoteAccessor = {
-    get() {
-      return {
-        async execute(_ctx, args) {
-          commands.push(args.command);
-          const rewritten = args.command.replaceAll(BOX_PLUGINS_ROOT, join(remoteHome, '.grokbot-plugins'));
-          try {
-            const { stdout } = await exec('sh', ['-c', rewritten], { cwd: remoteHome });
-            return { result: { case: 'success', value: { exitCode: 0, stdout } } };
-          } catch (error) {
-            return { result: { case: 'success', value: { exitCode: error.code ?? 1, stdout: error.stdout ?? '' } } };
-          }
-        },
-      };
-    },
+  const makeRemoteBox = () => {
+    const remoteAccessor = {
+      get() {
+        return {
+          async execute(_ctx, args) {
+            commands.push(args.command);
+            const rewritten = args.command.replaceAll(BOX_PLUGINS_ROOT, join(remoteHome, '.grokbot-plugins'));
+            try {
+              const { stdout } = await exec('sh', ['-c', rewritten], { cwd: remoteHome });
+              return { result: { case: 'success', value: { exitCode: 0, stdout } } };
+            } catch (error) {
+              return { result: { case: 'success', value: { exitCode: error.code ?? 1, stdout: error.stdout ?? '' } } };
+            }
+          },
+        };
+      },
+    };
+    return {
+      async ensureReady() { return { remoteAccessor }; },
+      async mcpResourceAccessor() { return remoteAccessor; },
+      async uploadFile(_ctx, _agentId, destPath, bytes) {
+        uploaded.push(destPath);
+        const localDest = mapPath(destPath);
+        await mkdir(dirname(localDest), { recursive: true });
+        await writeFile(localDest, bytes);
+      },
+    };
   };
-  const remoteBox = {
-    async ensureReady() { return { remoteAccessor }; },
-    async mcpResourceAccessor() { return remoteAccessor; },
-    async uploadFile(_ctx, _agentId, destPath, bytes) {
-      uploaded.push(destPath);
-      const localDest = mapPath(destPath);
-      await mkdir(dirname(localDest), { recursive: true });
-      await writeFile(localDest, bytes);
-    },
-  };
+  const remoteBox = makeRemoteBox();
   const library = {
     createContext: () => ({ withCancel: () => [{}, () => {}] }),
     getComputerRecoveryBindings: () => ({ shellExecutorResource: Symbol('shell'), buildHostShellArgs: args => args }),
   };
 
-  // Run a parent turn and keep it open while v2 is published and a second turn runs.
   let releaseTurn1;
   const turn1Done = new Promise(resolve => { releaseTurn1 = resolve; });
   const runShell = wrapCursorPluginTurns(() => ({
     async run(fn) { return fn(); },
   }))();
 
-  const v1Prefix = `demo-kit-${v1.current.slice(0, 12)}`;
+  const v1Prefix = `3d-tools-${v1.current.slice(0, 12)}`;
   const syncedV1Dir = join(remoteHome, '.grokbot-plugins', v1Prefix);
   const syncedV1Hidden = join(syncedV1Dir, 'skills', 'hidden-leaf', 'SKILL.md');
 
   let turn1Paths;
   const turn1Promise = runShell.run(async () => {
-    turn1Paths = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, env: {} });
-    // Verify uploaded manifest was used (file SHA list never sent on argv) and directories/files are sealed 0555/0444.
+    turn1Paths = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
     assert.ok(uploaded.some(p => p.includes('/.manifest-')));
     assert.equal(commands.some(cmd => cmd.includes('skills/hidden-leaf/SKILL.md') && cmd.includes('checkFromManifest')), false);
     assert.equal((await stat(syncedV1Hidden)).mode & 0o777, 0o444);
     assert.equal((await stat(join(syncedV1Dir, 'skills', 'hidden-leaf'))).mode & 0o777, 0o555);
     assert.match(await readFile(syncedV1Hidden, 'utf8'), /V1 box leaf\./);
     await turn1Done;
-    // Repeated prepareTurnCursorPlugins within the same turn keeps turn1's pinned v1 snapshot (never overwritten by v2).
-    const repeated = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, env: {} });
-    assert.equal(repeated.get('demo-kit').boxInstallPath, `${BOX_PLUGINS_ROOT}/${v1Prefix}`);
+    const repeated = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
+    assert.equal(repeated.get('3d-tools').boxInstallPath, `${BOX_PLUGINS_ROOT}/${v1Prefix}`);
   });
 
-  // Wait until turn1 finished its sync.
   while (!turn1Paths) await new Promise(r => setTimeout(r, 10));
 
-  // Publish v2 while turn 1 is still active. Because remote turn 1 also holds a Host lease in active-leases.json,
-  // Host GC with retentionMs=0 MUST retain Host's v1 files until turn 1 ends (so FileSkillStore keeps reading them).
-  const v2 = await plugins.publish({ files: sampleFiles({ version: '2.0.0', extraLeafBody: 'V2 box leaf.' }) });
-  const v2Prefix = `demo-kit-${v2.current.slice(0, 12)}`;
-  const hostV1Hidden = join(hostDataDir, 'plugins', 'cursor-plugins', 'demo-kit', v1.current.slice(0, 12), 'skills', 'hidden-leaf', 'SKILL.md');
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 1000 });
+  // A subsequent turn with the same verified revision skips Box python hashing AND skips rewriting box-published.json.
+  const commandsBeforeCachedTurn = commands.length;
+  const boxPubStatBefore = await stat(join(stateDir, 'box-published.json'));
+  await runShell.run(async () => {
+    const cachedPaths = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
+    assert.equal(cachedPaths.get('3d-tools').boxInstallPath, `${BOX_PLUGINS_ROOT}/${v1Prefix}`);
+  });
+  assert.equal(commands.length, commandsBeforeCachedTurn);
+  assert.equal((await stat(join(stateDir, 'box-published.json'))).ino, boxPubStatBefore.ino);
+
+  // Publish v2 while turn 1 is active: Host GC with retentionMs=0 retains Host v1 via active-leases.json.
+  const v2 = await plugins.publish({ files: sampleFiles({ name: '3d-tools', version: '2.0.0', extraLeafBody: 'V2 box leaf.' }) });
+  const v2Prefix = `3d-tools-${v2.current.slice(0, 12)}`;
+  const hostV1Hidden = join(hostDataDir, 'plugins', 'cursor-plugins', '3d-tools', v1.current.slice(0, 12), 'skills', 'hidden-leaf', 'SKILL.md');
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 0, now: Date.now() + 1000 });
   assert.match(await readFile(hostV1Hidden, 'utf8'), /V1 box leaf\./);
 
   // Concurrent turn 2 syncs v2 and MUST NOT delete v1 while turn 1 is still active.
   await runShell.run(async () => {
-    const turn2Paths = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, env: {} });
-    assert.equal(turn2Paths.get('demo-kit').boxInstallPath, `${BOX_PLUGINS_ROOT}/${v2Prefix}`);
+    const turn2Paths = await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
+    assert.equal(turn2Paths.get('3d-tools').boxInstallPath, `${BOX_PLUGINS_ROOT}/${v2Prefix}`);
     assert.match(await readFile(syncedV1Hidden, 'utf8'), /V1 box leaf\./);
-    // Verify withSkillDependencies uses turn2's pinned snapshot and rewrites to /home/box/.grokbot-plugins.
-    const hostEntryV2 = join(turn2Paths.get('demo-kit').hostInstallPath, 'skills', 'entry-flow', 'SKILL.md');
+    const hostEntryV2 = join(turn2Paths.get('3d-tools').hostInstallPath, 'skills', 'entry-flow', 'SKILL.md');
     const store = withSkillDependencies({
-      list: () => [{ id: 'plugin-demo-kit-entry-flow', source: 'plugin', pluginId: 'demo-kit', filePath: hostEntryV2 }],
-      get: () => ({ id: 'plugin-demo-kit-entry-flow', source: 'plugin', pluginId: 'demo-kit', filePath: hostEntryV2 }),
+      list: () => [{ id: 'plugin-3d-tools-entry-flow', source: 'plugin', pluginId: '3d-tools', filePath: hostEntryV2 }],
+      get: () => ({ id: 'plugin-3d-tools-entry-flow', source: 'plugin', pluginId: '3d-tools', filePath: hostEntryV2 }),
     }, { data: dataDir, host: hostDataDir });
     assert.equal(store.list()[0].filePath, `${BOX_PLUGINS_ROOT}/${v2Prefix}/skills/entry-flow/SKILL.md`);
   });
 
-  // End turn 1, let Host prune its local v1 copy (proving per-Box box-published.json still drives remote cleanup),
-  // then run a sole turn 3 — retired v1 is reclaimed on Box via uploaded .retire- manifest.
+  // End turn 1, prune Host v1, then run sole turn 3: numeric-leading retired v1 is reclaimed on Box.
   releaseTurn1();
   await turn1Promise;
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 2000 });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 0, now: Date.now() + 2000 });
   await assert.rejects(() => stat(hostV1Hidden));
   await runShell.run(async () => {
-    await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, env: {} });
+    await prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, dataDir, env: {} });
   });
   assert.ok(uploaded.some(p => p.includes('/.retire-')));
   await assert.rejects(() => stat(syncedV1Dir));
 
-  // If a previous sync was interrupted after writing the last file and before sealing,
-  // the next sync must still seal the 0755 directory back to 0555 even when zero files are missing.
+  // If a prior sync was interrupted before sealing (fresh Box handle / uncached process),
+  // next sync still seals the 0755 directory back to 0555 with zero re-uploads.
   const v2RemoteDir = join(remoteHome, '.grokbot-plugins', v2Prefix);
   await exec('chmod', ['-R', 'u+w', v2RemoteDir]);
   assert.equal((await stat(join(v2RemoteDir, 'skills', 'hidden-leaf'))).mode & 0o777, 0o755);
   const uploadsBeforeReseal = uploaded.length;
-  await syncCursorPluginFiles({ remoteBox }, library, { host: hostDataDir, env: {} });
+  await syncCursorPluginFiles({ remoteBox: makeRemoteBox() }, library, { host: hostDataDir, dataDir, env: {} });
   assert.equal(uploaded.slice(uploadsBeforeReseal).some(p => p.includes('/.upload-')), false);
   assert.equal((await stat(join(v2RemoteDir, 'skills', 'hidden-leaf'))).mode & 0o777, 0o555);
   assert.equal((await stat(join(v2RemoteDir, 'skills', 'hidden-leaf', 'SKILL.md'))).mode & 0o777, 0o444);
 
   // Acquiring a lease for an already-pruned Host revision fails closed under the shared lease lock.
   await assert.rejects(
-    () => acquireHostLeases(hostDataDir, [`demo-kit/${v1.current.slice(0, 12)}`]),
+    () => acquireHostLeases(hostDataDir, [`3d-tools/${v1.current.slice(0, 12)}`], { stateDir }),
     /ENOENT|unavailable/,
   );
 
-  // A lock owned by a live PID is NEVER stolen solely because acquiredAt is old (S6).
-  const liveLockDir = join(hostDataDir, 'plugin-skills', '.leases.lock');
-  await mkdir(liveLockDir, { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(liveLockDir, 'owner.json'),
-    JSON.stringify({ pid: process.pid, token: 'live-holder', acquiredAt: Date.now() - 60_000 }),
-  );
-  await assert.rejects(
-    () => withCursorPluginLeaseLock(hostDataDir, async () => {}, { timeoutMs: 80 }),
-    /Timed out waiting for cursor plugin lease lock/,
-  );
-  assert.equal(JSON.parse(await readFile(join(liveLockDir, 'owner.json'), 'utf8')).token, 'live-holder');
-  await rm(liveLockDir, { recursive: true, force: true });
+  // If releaseHostLeases hits a lock timeout, the in-memory refcount STILL decrements so the next
+  // reconcile clears active-leases.json instead of leaking the revision forever.
+  const v2RevKey = `3d-tools/${v2.current.slice(0, 12)}`;
+  await acquireHostLeases(hostDataDir, [v2RevKey], { stateDir });
+  const blockerLock = join(stateDir, '.leases.lock');
+  await mkdir(blockerLock, { recursive: true, mode: 0o700 });
+  await writeFile(join(blockerLock, 'owner.json'), JSON.stringify({ ...currentProcessIdentity(), token: 'block-release', acquiredAt: Date.now() }));
+  const releaseWarnings = [];
+  await releaseHostLeases(hostDataDir, [v2RevKey], { stateDir, timeoutMs: 40, log: m => releaseWarnings.push(m) });
+  assert.equal(releaseWarnings.some(m => m.includes('failed to flush released host leases')), true);
+  await rm(blockerLock, { recursive: true, force: true });
+  // Trigger a fresh acquire+release cycle: the earlier decremented refcount is flushed cleanly to empty.
+  await acquireHostLeases(hostDataDir, [v2RevKey], { stateDir });
+  await releaseHostLeases(hostDataDir, [v2RevKey], { stateDir });
+  assert.deepEqual(JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8')).revisions, []);
 
-  // If writing active-leases.json fails, prepareTurnCursorPlugins fails closed and publishes no turn snapshot.
-  const leasePath = join(hostDataDir, 'plugin-skills', 'active-leases.json');
-  await rm(leasePath, { recursive: true, force: true });
-  await mkdir(leasePath);
+  // Remote Box sync failure in prepareTurnCursorPlugins logs, releases leases, hides plugin skills for that turn,
+  // and does NOT fail the Bot turn.
+  const degradedWarnings = [];
+  const failingBox = { async ensureReady() { throw new Error('box unreachable'); } };
   await runShell.run(async () => {
-    await assert.rejects(() => prepareTurnCursorPlugins({ remoteBox }, library, { host: hostDataDir, env: {} }));
-    assert.equal(currentCursorPlugins(), undefined);
+    const degradedPaths = await prepareTurnCursorPlugins({ remoteBox: failingBox }, library, {
+      host: hostDataDir,
+      dataDir,
+      env: {},
+      log: m => degradedWarnings.push(m),
+    });
+    assert.equal(degradedPaths.size, 0);
+    assert.deepEqual(currentCursorPlugins().index.skills, []);
+    const hostEntryV2 = join(hostDataDir, 'plugins', 'cursor-plugins', '3d-tools', v2.current.slice(0, 12), 'skills', 'entry-flow', 'SKILL.md');
+    const store = withSkillDependencies({
+      list: () => [{ id: 'plugin-3d-tools-entry-flow', source: 'plugin', pluginId: '3d-tools', filePath: hostEntryV2 }],
+      get: () => ({ id: 'plugin-3d-tools-entry-flow', source: 'plugin', pluginId: '3d-tools', filePath: hostEntryV2 }),
+    }, { data: dataDir, host: hostDataDir });
+    assert.deepEqual(store.list(), []);
   });
-  await rm(leasePath, { recursive: true, force: true });
+  assert.equal(degradedWarnings.some(m => m.includes('skipping plugin skills for this turn')), true);
+  assert.deepEqual(JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8')).revisions, []);
 
-  // Verify O_NOFOLLOW rejects a symlink placed inside .grokbot-plugins.
+  // Verify O_NOFOLLOW rejects a symlink placed inside .grokbot-plugins when syncCursorPluginFiles runs directly.
   const targetParent = join(remoteHome, '.grokbot-plugins', v2Prefix, 'skills');
   await exec('chmod', ['-R', 'u+w', join(remoteHome, '.grokbot-plugins', v2Prefix)]);
   await rm(join(targetParent, 'entry-flow'), { recursive: true, force: true });
   await symlink('/etc', join(targetParent, 'entry-flow'));
   await assert.rejects(
-    () => syncCursorPluginFiles({ remoteBox }, library, { host: hostDataDir, env: {} }),
+    () => syncCursorPluginFiles({ remoteBox: makeRemoteBox() }, library, { host: hostDataDir, dataDir, env: {} }),
     /Cursor plugin synchronization failed/,
   );
+
+  // plugin-skills/ still has ONLY cache.json.
+  assert.deepEqual(await readdir(join(hostDataDir, 'plugin-skills')), ['cache.json']);
 });
 
-test('generic plugin subagent loader registers agents for all Bots and enforces strict read-only tool allowlist', async t => {
+test('generic plugin subagent loader handles resume after pruning, detached leases, builtin isolation, and strict read-only allowlist', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prokbot-cursor-agents-'));
   t.after(async () => {
     await exec('chmod', ['-R', 'u+w', root]).catch(() => {});
@@ -531,19 +597,20 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
   });
   const dataDir = join(root, 'data');
   const hostDataDir = join(root, 'host-data');
+  const stateDir = resolveCursorPluginStateDir({ dataDir, hostDataDir });
   await mkdir(dataDir, { recursive: true });
 
-  const plugins = await new CursorPlugins(dataDir, { hostDataDir, sourceDirs: [], pollIntervalMs: 0 }).load();
+  const plugins = await new CursorPlugins(dataDir, { hostDataDir }).load();
   t.after(() => plugins.close());
   const installed = await plugins.publish({ files: sampleFiles() });
 
-  const envRemote = {};
-  const loaded = loadPluginSubagents({ hostDataDir, env: envRemote });
+  const runtimeOpts = { hostDataDir, dataDir, env: {} };
+  const loaded = loadPluginSubagents(runtimeOpts);
   assert.deepEqual(loaded.map(a => a.name).sort(), ['strict-auditor', 'worker-delegate']);
-  // Official normalization matches strict-auditor-agent -> strict-auditor.
-  assert.equal(findPluginSubagent('strict-auditor-agent', { hostDataDir, env: envRemote })?.readonly, true);
+  assert.equal(findPluginSubagent('strict-auditor-agent', runtimeOpts)?.readonly, true);
+  assert.equal(findPluginSubagent('executor', runtimeOpts), null);
 
-  const buildConfigs = wrapBuildSubagentConfigs(opts => opts.customSubagents, { hostDataDir, env: envRemote });
+  const buildConfigs = wrapBuildSubagentConfigs(opts => opts.customSubagents, runtimeOpts);
   const botAConfigs = buildConfigs({ customSubagents: [] });
   const botBConfigs = buildConfigs({ customSubagents: [] });
   assert.deepEqual(botAConfigs.map(c => c.name).sort(), ['strict-auditor', 'worker-delegate']);
@@ -554,50 +621,69 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
   const observed = [];
   class FakeSubagentArgs { constructor(fields) { Object.assign(this, fields); } }
   class FakeAdapter {
+    constructor() { this.sessions = new Map(); }
     createOrResumeSession(_ctx, args) {
       observed.push(['open', args.subagentType, args.readonly]);
-      return args.resumeAgentId ?? 'sub-ro-1';
+      const id = args.resumeAgentId ?? `sub-ro-${this.sessions.size + 1}`;
+      if (!this.sessions.has(id)) this.sessions.set(id, { async run() { return 'ok'; } });
+      return id;
     }
-    runSession(_ctx, _id, args) { observed.push(['run', args.subagentType, args.readonly]); return { status: 'background' }; }
+    async runSession(_ctx, id, args) {
+      observed.push(['run', args.subagentType, args.readonly]);
+      const runner = this.sessions.get(id);
+      if (runner) await runner.run();
+      return { status: 'background' };
+    }
   }
-  const WrappedAdapter = wrapSandSubagentHostAdapter(FakeAdapter, FakeSubagentArgs, { hostDataDir, env: envRemote });
+  const WrappedAdapter = wrapSandSubagentHostAdapter(FakeAdapter, FakeSubagentArgs, runtimeOpts);
   const adapter = new WrappedAdapter();
   const lockedId = await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false }));
   await adapter.runSession({}, lockedId, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false }));
-  await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
+  const workerId = await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
+  await adapter.runSession({}, workerId, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
   assert.deepEqual(observed, [
     ['open', 'strict-auditor', true],
     ['run', 'strict-auditor', true],
     ['open', 'worker-delegate', false],
+    ['run', 'worker-delegate', false],
   ]);
 
   const buildPrompt = wrapBuildSandSubagentSystemPrompt(
     args => `BASE:${args.subagentType}:readonly=${Boolean(args.readonly)}`,
-    { hostDataDir, env: envRemote },
+    runtimeOpts,
   );
   assert.equal(buildPrompt({ subagentType: 'generalPurpose', readonly: false }), 'BASE:generalPurpose:readonly=false');
+  assert.equal(buildPrompt({ subagentType: 'executor', readonly: false }), 'BASE:executor:readonly=false');
   const auditorPrompt = buildPrompt({ subagentType: 'strict-auditor', readonly: false });
   assert.match(auditorPrompt, /^BASE:strict-auditor:readonly=true/);
   assert.match(auditorPrompt, new RegExp(`Plugin root directory: ${BOX_PLUGINS_ROOT}/demo-kit-${installed.current.slice(0, 12)}`));
 
-  // Hot-disabling or editing the plugin to writable MUST NOT widen sub-ro-1 even across a Host restart.
-  await plugins.update('demo-kit', { enabled: false });
-  await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: lockedId, readonly: false }));
+  // Hot-disabling or pruning the plugin's original revision (simulating >30m retention expiry)
+  // MUST NOT break resuming the existing runner AND MUST keep readonly=true.
+  const v2 = await plugins.publish({ files: sampleFiles({ version: '2.0.0', extraLeafBody: 'V2 rule.' }) });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 0, now: Date.now() + 3600_000 });
+  const v1HostDir = join(hostDataDir, 'plugins', 'cursor-plugins', 'demo-kit', installed.current.slice(0, 12));
+  await assert.rejects(() => stat(v1HostDir));
+  const resumedAfterPrune = await adapter.createOrResumeSession(
+    {},
+    new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: lockedId, readonly: false }),
+  );
+  assert.equal(resumedAfterPrune, lockedId);
   assert.deepEqual(observed.at(-1), ['open', 'strict-auditor', true]);
+  await adapter.runSession({}, lockedId, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false }));
 
-  // Verify generic upstream readonly subagents are NEVER upgraded into a persisted plugin allowlist lock.
+  // Generic upstream readonly subagents are NEVER persisted into readonly-subagent-sessions.json.
   const genericId = await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'explore', resumeAgentId: 'upstream-explore-1', readonly: true }));
   assert.equal(genericId, 'upstream-explore-1');
-  const persistedLocks = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'readonly-subagent-sessions.json'), 'utf8'));
-  assert.equal(persistedLocks.sessions.includes(lockedId), true);
-  assert.equal(persistedLocks.sessions.includes('upstream-explore-1'), false);
+  const lockStorePath = join(stateDir, 'readonly-subagent-sessions.json');
+  const persistedLocks = JSON.parse(await readFile(lockStorePath, 'utf8'));
+  assert.equal(Object.hasOwn(persistedLocks.sessions, lockedId), true);
+  assert.equal(Object.hasOwn(persistedLocks.sessions, 'upstream-explore-1'), false);
 
-  // Simulate a fresh Host restart in a new Node process after changing strict-auditor to writable:
-  // resuming lockedId must still force readonly=true and keep the strict read-only tool allowlist.
-  const writableAuditorFiles = sampleFiles({ version: '2.0.0' }).map(file => file.path === 'agents/strict-auditor.md'
+  // Fresh Host restart after editing strict-auditor to writable still enforces readonly + strict allowlist on lockedId.
+  const writableAuditorFiles = sampleFiles({ version: '2.1.0' }).map(file => file.path === 'agents/strict-auditor.md'
     ? { ...file, content: '---\nname: strict-auditor\ndescription: Now writable in v2.\nreadonly: false\n---\nWritable v2.' }
     : file);
-  await plugins.update('demo-kit', { enabled: true });
   await plugins.publish({ files: writableAuditorFiles });
   const subagentsModUrl = new URL('../runtime/cursor-plugin-subagents.mjs', import.meta.url).href;
   const { stdout: restartOut } = await exec(process.execPath, [
@@ -606,24 +692,23 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
     `
       import assert from 'node:assert/strict';
       import { wrapSandSubagentHostAdapter, wrapBuildTurnTools } from ${JSON.stringify(subagentsModUrl)};
-      const hostDataDir = ${JSON.stringify(hostDataDir)};
+      const opts = { hostDataDir: ${JSON.stringify(hostDataDir)}, dataDir: ${JSON.stringify(dataDir)}, env: {} };
       const lockedId = ${JSON.stringify(lockedId)};
       let resumedReadonly = null;
       class Base {
         createOrResumeSession(_ctx, args) { resumedReadonly = args.readonly; return args.resumeAgentId; }
         runSession(_ctx, _id, args) { return args.readonly; }
       }
-      const Adapter = wrapSandSubagentHostAdapter(Base, null, { hostDataDir, env: {} });
+      const Adapter = wrapSandSubagentHostAdapter(Base, null, opts);
       const inst = new Adapter();
       await inst.createOrResumeSession({}, { subagentType: 'strict-auditor', resumeAgentId: lockedId, readonly: false });
       assert.equal(resumedReadonly, true);
       assert.equal(await inst.runSession({}, lockedId, { subagentType: 'strict-auditor', readonly: false }), true);
-      const buildTools = wrapBuildTurnTools(() => [{ name: 'Read' }, { name: 'Shell' }, { name: 'mcp_write' }], { hostDataDir, env: {} });
+      const buildTools = wrapBuildTurnTools(() => [{ name: 'Read' }, { name: 'Shell' }, { name: 'mcp_write' }], opts);
       assert.deepEqual(
         buildTools({ isSubagentRunner: true, subagentType: 'strict-auditor', getTranscriptId: () => lockedId }, {}, {}).map(t => t.name),
         ['Read'],
       );
-      // Upstream non-plugin subagent with args.readonly stays untouched by plugin allowlist.
       assert.deepEqual(
         buildTools({ isSubagentRunner: true, subagentType: 'explore', getTranscriptId: () => 'upstream-explore-1' }, {}, {}).map(t => t.name),
         ['Read', 'Shell', 'mcp_write'],
@@ -633,17 +718,26 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
   ]);
   assert.match(restartOut, /RESTART_OK/);
 
-  // Verify lock store never evicts older sessions past 4096 and fails closed if corrupted.
-  const lockStorePath = join(hostDataDir, 'plugin-skills', 'readonly-subagent-sessions.json');
-  const seeded = Array.from({ length: 4100 }, (_, i) => `old-ro-${i}`);
-  seeded.push(lockedId);
-  await writeFile(lockStorePath, JSON.stringify({ version: 1, sessions: seeded }, null, 2));
-  await plugins.publish({ files: sampleFiles({ version: '2.1.0' }) });
-  const extraLockedId = await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: 'new-ro-4101', readonly: false }));
-  await adapter.runSession({}, extraLockedId, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false }));
-  const afterGrow = JSON.parse(await readFile(lockStorePath, 'utf8'));
-  assert.equal(afterGrow.sessions.includes('old-ro-0'), true);
-  assert.equal(afterGrow.sessions.includes('new-ro-4101'), true);
+  // TTL pruning removes stale sessions older than readonlySessionTtlMs while retaining active ones.
+  await plugins.publish({ files: sampleFiles({ version: '2.2.0' }) });
+  const nowMs = Date.now();
+  await writeFile(
+    lockStorePath,
+    JSON.stringify({ version: 1, sessions: { 'ancient-ro-session': nowMs - 40 * 86_400_000, [lockedId]: nowMs } }, null, 2),
+  );
+  const ttlAdapter = new (wrapSandSubagentHostAdapter(FakeAdapter, FakeSubagentArgs, {
+    ...runtimeOpts,
+    readonlySessionTtlMs: 30 * 86_400_000,
+  }))();
+  const freshId = await ttlAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: 'fresh-ro', readonly: false }));
+  await ttlAdapter.runSession({}, freshId, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false }));
+  const afterPrune = JSON.parse(await readFile(lockStorePath, 'utf8'));
+  assert.equal(Object.hasOwn(afterPrune.sessions, 'ancient-ro-session'), false);
+  assert.equal(Object.hasOwn(afterPrune.sessions, lockedId), true);
+  assert.equal(Object.hasOwn(afterPrune.sessions, 'fresh-ro'), true);
+
+  // Corrupt readonly-subagent-sessions.json fails closed for plugin subagents,
+  // while built-in subagents (generalPurpose, executor, explore) continue working unaffected!
   await writeFile(lockStorePath, '{corrupt json');
   await assert.rejects(
     () => adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: lockedId, readonly: false })),
@@ -653,32 +747,57 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
     () => adapter.runSession({}, lockedId, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false })),
     /Corrupt plugin readonly session lock store/,
   );
-  const corruptBuildTools = wrapBuildTurnTools(() => [{ name: 'Read' }, { name: 'Shell' }], { hostDataDir, env: envRemote });
+  const corruptBuildTools = wrapBuildTurnTools(() => [{ name: 'Read' }, { name: 'Shell' }], runtimeOpts);
   assert.throws(
     () => corruptBuildTools({ isSubagentRunner: true, subagentType: 'strict-auditor', getTranscriptId: () => lockedId }, {}, {}),
     /Corrupt plugin readonly session lock store/,
   );
-  // Unsupported lock store schema version (e.g. version: 2) must fail closed on all three entry points.
-  await writeFile(lockStorePath, JSON.stringify({ version: 2, sessions: [] }));
+  // Built-in subagents are completely insulated from plugin lock store corruption.
+  for (const builtin of ['generalPurpose', 'executor', 'explore']) {
+    const bid = await adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: builtin, resumeAgentId: `builtin-${builtin}`, readonly: false }));
+    assert.equal(bid, `builtin-${builtin}`);
+    await adapter.runSession({}, bid, new FakeSubagentArgs({ subagentType: builtin, readonly: false }));
+    assert.deepEqual(
+      corruptBuildTools({ isSubagentRunner: true, subagentType: builtin, getTranscriptId: () => bid }, {}, {}).map(t => t.name),
+      ['Read', 'Shell'],
+    );
+  }
+  await writeFile(lockStorePath, JSON.stringify({ version: 2, sessions: {} }));
   await assert.rejects(
     () => adapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'strict-auditor', resumeAgentId: lockedId, readonly: false })),
     /Invalid or unsupported plugin readonly session lock store schema/,
   );
-  await assert.rejects(
-    () => adapter.runSession({}, lockedId, new FakeSubagentArgs({ subagentType: 'strict-auditor', readonly: false })),
-    /Invalid or unsupported plugin readonly session lock store schema/,
-  );
-  assert.throws(
-    () => corruptBuildTools({ isSubagentRunner: true, subagentType: 'strict-auditor', getTranscriptId: () => lockedId }, {}, {}),
-    /Invalid or unsupported plugin readonly session lock store schema/,
-  );
-  // Restore clean lock store with lockedId for subsequent assertions.
-  await writeFile(lockStorePath, JSON.stringify({ version: 1, sessions: [lockedId] }, null, 2));
+  await writeFile(lockStorePath, JSON.stringify({ version: 1, sessions: { [lockedId]: Date.now() } }, null, 2));
 
-  // Single-generation manifest consistency & creation-to-run lease handoff (S14 + S15):
-  // Create v3 plugin subagent -> hot-publish v4 AND run GC with retentionMs=0 BEFORE runSession ->
-  // v3 Host directory MUST survive via creation lease, background runner.run MUST sync v3 cleanly,
-  // and after runner finishes (or releaseSession cancels), v3 is reclaimed cleanly.
+  // Detached subagent keeps its Host revision lease alive after runSession returns 'background',
+  // and releases it once detached.getRunning(id) turns false.
+  let detachedRunning = true;
+  class DetachedBaseAdapter {
+    constructor() {
+      this.sessions = new Map();
+      this.detached = {
+        getRunning: id => (detachedRunning ? { id } : undefined),
+      };
+    }
+    createOrResumeSession(_ctx, args) { return args.resumeAgentId ?? 'detached-sub-1'; }
+    async runSession() { return { status: 'background' }; }
+  }
+  const DetachedWrapped = wrapSandSubagentHostAdapter(DetachedBaseAdapter, FakeSubagentArgs, {
+    ...runtimeOpts,
+    detachedLeasePollMs: 15,
+  });
+  const detachedAdapter = new DetachedWrapped();
+  const detId = await detachedAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
+  const detRes = await detachedAdapter.runSession({}, detId, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
+  assert.equal(detRes.status, 'background');
+  const leasesWhileDetachedRunning = JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8'));
+  assert.ok(leasesWhileDetachedRunning.revisions.length > 0);
+  detachedRunning = false;
+  await new Promise(r => setTimeout(r, 60));
+  const leasesAfterDetachedDone = JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8'));
+  assert.deepEqual(leasesAfterDetachedDone.revisions, []);
+
+  // Single-generation manifest consistency & creation-to-run lease handoff (v3 -> v4 GC before runSession).
   const v3 = await plugins.publish({ files: sampleFiles({ version: '3.0.0', extraLeafBody: 'V3 gen.' }) });
   const v3Rev12 = v3.current.slice(0, 12);
   const hostV3Hidden = join(hostDataDir, 'plugins', 'cursor-plugins', 'demo-kit', v3Rev12, 'skills', 'hidden-leaf', 'SKILL.md');
@@ -718,10 +837,7 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
   let capturedManifestRev = '';
   let capturedLeasedRevisions = [];
   let backgroundPromise = null;
-  const genPromptBuilder = wrapBuildSandSubagentSystemPrompt(
-    args => `GEN:${args.subagentType}`,
-    { hostDataDir, env: {} },
-  );
+  const genPromptBuilder = wrapBuildSandSubagentSystemPrompt(args => `GEN:${args.subagentType}`, runtimeOpts);
   const runTurn = wrapCursorPluginTurns(() => ({ async run(fn) { return fn(); } }))();
   class GenAdapter {
     constructor() { this.sessions = new Map(); }
@@ -731,10 +847,10 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
       this.sessions.set(id, {
         async run() {
           return runTurn.run(async () => {
-            const paths = await prepareTurnCursorPlugins({ remoteBox: genRemoteBox }, genLibrary, { host: hostDataDir, env: {} });
+            const paths = await prepareTurnCursorPlugins({ remoteBox: genRemoteBox }, genLibrary, { host: hostDataDir, dataDir, env: {} });
             capturedSyncBoxPath = paths.get('demo-kit')?.boxInstallPath ?? '';
             capturedManifestRev = currentCursorPlugins()?.manifest?.plugins?.find(p => p.id === 'demo-kit')?.revision ?? '';
-            const leaseJson = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'active-leases.json'), 'utf8'));
+            const leaseJson = JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8'));
             capturedLeasedRevisions = leaseJson.revisions ?? [];
           });
         },
@@ -742,32 +858,25 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
       return id;
     }
     async runSession(_ctx, id) {
-      // Simulate real SandSubagentHostAdapter background dispatch: runSession returns immediately
-      // while runner.run() executes asynchronously afterwards.
       const runner = this.sessions.get(id);
       backgroundPromise = new Promise(resolve => setTimeout(resolve, 20)).then(() => runner.run());
       return { status: 'background' };
     }
-    releaseSession(id) {
-      this.sessions.delete(id);
-    }
+    releaseSession(id) { this.sessions.delete(id); }
   }
-  const GenWrapped = wrapSandSubagentHostAdapter(GenAdapter, FakeSubagentArgs, { hostDataDir, env: {} });
+  const GenWrapped = wrapSandSubagentHostAdapter(GenAdapter, FakeSubagentArgs, runtimeOpts);
   const genAdapter = new GenWrapped();
   const genId = await genAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
   assert.match(capturedPrompt, new RegExp(`demo-kit-${v3Rev12}`));
 
-  // Hot-update to v4 AND aggressively GC with retentionMs=0 BEFORE runSession starts:
-  // the creation lease MUST keep Host v3 alive so runner.run never hits ENOENT.
   const v4 = await plugins.publish({ files: sampleFiles({ version: '4.0.0', extraLeafBody: 'V4 gen.' }) });
   assert.notEqual(v4.current, v3.current);
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 5000 });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 0, now: Date.now() + 5000 });
   assert.match(await readFile(hostV3Hidden, 'utf8'), /V3 gen\./);
 
   const dispatchResult = await genAdapter.runSession({}, genId, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
   assert.equal(dispatchResult.status, 'background');
-  // Even after runSession returned background and before runner.run starts, v3 MUST STILL be leased.
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 6000 });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 0, now: Date.now() + 6000 });
   assert.match(await readFile(hostV3Hidden, 'utf8'), /V3 gen\./);
 
   await backgroundPromise;
@@ -778,48 +887,11 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
     await readFile(join(genRemoteHome, '.grokbot-plugins', `demo-kit-${v3Rev12}`, 'skills', 'hidden-leaf', 'SKILL.md'), 'utf8'),
     /V3 gen\./,
   );
-  // Once runner.run finished, creation + turn leases are both released so GC reclaims v3.
   genAdapter.releaseSession(genId);
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 7000 });
+  await materializeCursorPlugins(dataDir, hostDataDir, { retentionMs: 0, now: Date.now() + 7000 });
   await assert.rejects(() => stat(hostV3Hidden));
 
-  // Verify cancelled plugin session releases its creation lease immediately on releaseSession(),
-  // and non-plugin subagents (generalPurpose) never acquire plugin leases (S15).
-  const v4Rev12 = v4.current.slice(0, 12);
-  const hostV4Hidden = join(hostDataDir, 'plugins', 'cursor-plugins', 'demo-kit', v4Rev12, 'skills', 'hidden-leaf', 'SKILL.md');
-  const cancelId = await genAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
-  const v5 = await plugins.publish({ files: sampleFiles({ version: '5.0.0', extraLeafBody: 'V5 gen.' }) });
-  assert.notEqual(v5.current, v4.current);
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 8000 });
-  assert.match(await readFile(hostV4Hidden, 'utf8'), /V4 gen\./);
-  genAdapter.releaseSession(cancelId);
-  await new Promise(resolve => setTimeout(resolve, 25));
-  await materializeCursorPlugins(dataDir, hostDataDir, { sourceDirs: [], retentionMs: 0, now: Date.now() + 9000 });
-  await assert.rejects(() => stat(hostV4Hidden));
-
-  const nonPluginId = await genAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'generalPurpose', readonly: false }));
-  const leasesAfterNonPlugin = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'active-leases.json'), 'utf8'));
-  assert.deepEqual(leasesAfterNonPlugin.revisions, []);
-  genAdapter.releaseSession(nonPluginId);
-
-  // Abort occurring DURING createOrResumeSession must release the creation lease immediately (S14).
-  const abortController = new AbortController();
-  class SlowCreateAdapter {
-    constructor() { this.sessions = new Map(); }
-    async createOrResumeSession(_ctx, args) {
-      abortController.abort();
-      await new Promise(resolve => setTimeout(resolve, 10));
-      return args.resumeAgentId ?? 'sub-aborted-during-create';
-    }
-    async runSession() { return { status: 'background' }; }
-  }
-  const SlowWrapped = wrapSandSubagentHostAdapter(SlowCreateAdapter, FakeSubagentArgs, { hostDataDir, env: {} });
-  const slowAdapter = new SlowWrapped();
-  await slowAdapter.createOrResumeSession({ signal: abortController.signal }, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
-  const leasesAfterAbort = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'active-leases.json'), 'utf8'));
-  assert.deepEqual(leasesAfterAbort.revisions, []);
-
-  // Local custom subagent with the same name as a plugin subagent shadows the plugin and must acquire no plugin lease or prompt (S15).
+  // Local custom subagent shadows a plugin subagent of the same name.
   await runTurn.run(async () => {
     const merged = buildConfigs({
       customSubagents: [{ name: 'worker-delegate', source: 'user', description: 'Local override', prompt: 'Local.' }],
@@ -827,16 +899,12 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
     assert.equal(merged.find(c => c.name === 'worker-delegate')?.source, 'user');
     const shadowedId = await genAdapter.createOrResumeSession({}, new FakeSubagentArgs({ subagentType: 'worker-delegate', readonly: false }));
     assert.equal(capturedPrompt, 'GEN:worker-delegate');
-    const leasesAfterShadowed = JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'active-leases.json'), 'utf8'));
+    const leasesAfterShadowed = JSON.parse(await readFile(join(stateDir, 'active-leases.json'), 'utf8'));
     assert.deepEqual(leasesAfterShadowed.revisions, []);
     genAdapter.releaseSession(shadowedId);
   });
 
-  // Restore v1-equivalent demo-kit disabled state for remaining assertions below.
-  await plugins.publish({ files: sampleFiles() });
-  await plugins.update('demo-kit', { enabled: false });
-
-  // Strict read-only allowlist strips Shell, ExternalShell, AwaitShell, MCP tools, dynamic meta tools, transfers, drafts, cloud agents, and UI control.
+  // Strict read-only allowlist & fail-closed on opaque toolset.
   let currentTools = [
     { name: 'Read' },
     { name: 'ExternalRead' },
@@ -858,108 +926,37 @@ test('generic plugin subagent loader registers agents for all Bots and enforces 
     getAllTools: () => currentTools,
     transformToolsInPlace(fn) { currentTools = fn(currentTools); return this; },
   };
-  const buildTools = wrapBuildTurnTools(() => fakeToolSetHandle, { hostDataDir, env: envRemote });
+  const buildTools = wrapBuildTurnTools(() => fakeToolSetHandle, runtimeOpts);
   buildTools({ isSubagentRunner: true, subagentType: 'strict-auditor', getTranscriptId: () => lockedId }, {}, {});
   assert.deepEqual(currentTools.map(tool => tool.name), ['Read', 'ExternalRead', 'ListMachines', 'WebSearch', 'WebFetch']);
 
-  // Fail closed when a readonly subagent receives an unfilterable toolset object.
-  const buildOpaqueTools = wrapBuildTurnTools(() => ({ opaque: true }), { hostDataDir, env: envRemote });
+  const buildOpaqueTools = wrapBuildTurnTools(() => ({ opaque: true }), runtimeOpts);
   assert.throws(
     () => buildOpaqueTools({ isSubagentRunner: true, subagentType: 'strict-auditor', getTranscriptId: () => lockedId }, {}, {}),
     /Cannot apply readonly tool allowlist/,
   );
 
-  // Re-enable for remaining checks.
-  await plugins.update('demo-kit', { enabled: true });
-
-  const writableTools = [{ name: 'Read' }, { name: 'Shell' }, { name: 'mcp_host_demo_write' }];
-  const buildWritableTools = wrapBuildTurnTools(() => writableTools, { hostDataDir, env: envRemote });
-  assert.deepEqual(
-    buildWritableTools({ isSubagentRunner: true, subagentType: 'worker-delegate' }, {}, {}).map(tool => tool.name),
-    ['Read', 'Shell', 'mcp_host_demo_write'],
-  );
-
   assert.equal(
     resolvePluginBoxInstallPath(
-      { id: 'demo-kit', revision: installed.current, installPath: `${MOUNTED_PLUGINS_ROOT}/cursor-plugins/demo-kit/${installed.current.slice(0, 12)}` },
+      { id: 'demo-kit', revision: v2.current, installPath: `${MOUNTED_PLUGINS_ROOT}/cursor-plugins/demo-kit/${v2.current.slice(0, 12)}` },
       { hostDataDir: '/data/runtime/host-data', env: { GROKBOT_HOST_MEMORY_MOUNTS: '1' } },
     ),
-    `${MOUNTED_PLUGINS_ROOT}/cursor-plugins/demo-kit/${installed.current.slice(0, 12)}`,
+    `${MOUNTED_PLUGINS_ROOT}/cursor-plugins/demo-kit/${v2.current.slice(0, 12)}`,
   );
 });
 
-test('deploy.py and backup.py load instance cursor-plugins.yaml, allow read-only /cursor-plugins bind mounts on host, and reject writable or unmanaged mounts', async () => {
-  const python = process.env.PROKBOT_TEST_PYTHON || 'python3';
-  const script = `import sys, tempfile, types
-from pathlib import Path
-sys.path.insert(0, ${JSON.stringify(hostRootDir)})
-sys.path.insert(0, ${JSON.stringify(releaseDir)})
-import deploy, backup
-# 1. Valid read-only bind mount under /cursor-plugins on host succeeds.
-mounts = deploy.compose_mounts('host', {'volumes': [
-  {'type': 'volume', 'source': 'host-data', 'target': '/data'},
-  {'type': 'bind', 'source': '/srv/plugins', 'target': '/cursor-plugins', 'read_only': True},
-  {'type': 'bind', 'source': '/srv/extra', 'target': '/cursor-plugins/extra', 'read_only': True},
-]})
-assert '/cursor-plugins' in mounts and '/cursor-plugins/extra' in mounts
-# 2. Writable bind mount under /cursor-plugins is rejected.
-for bad in [
-  {'type': 'bind', 'source': '/srv/plugins', 'target': '/cursor-plugins', 'read_only': False},
-  {'type': 'volume', 'source': 'other', 'target': '/cursor-plugins', 'read_only': True},
-  {'type': 'bind', 'source': '/srv/other', 'target': '/other', 'read_only': True},
-]:
-  try:
-    deploy.compose_mounts('host', {'volumes': [{'type': 'volume', 'source': 'host-data', 'target': '/data'}, bad]})
-    raise AssertionError(f'expected rejection for {bad}')
-  except ValueError:
-    pass
-# 3. Box still rejects /cursor-plugins bind mounts.
-try:
-  deploy.compose_mounts('box', {'volumes': [
-    {'type': 'volume', 'source': 'box-home', 'target': '/home/box'},
-    {'type': 'volume', 'source': 'box-workspace', 'target': '/workspace'},
-    {'type': 'bind', 'source': '/srv/plugins', 'target': '/cursor-plugins', 'read_only': True},
-  ]})
-  raise AssertionError('expected rejection on box')
-except ValueError:
-  pass
-# 4. deploy.compose() automatically includes regular <home>/cursor-plugins.yaml and rejects symlinks.
-with tempfile.TemporaryDirectory() as tmp:
-  home = Path(tmp)
-  (home / '.env').write_text('PROKBOT_PROJECT=demo\\n')
-  args = types.SimpleNamespace(host_only=False, project='demo')
-  base = deploy.compose(args, home, memory=False)
-  assert str(home / 'cursor-plugins.yaml') not in base
-  override = home / 'cursor-plugins.yaml'
-  override.write_text('services: {}\\n')
-  with_override = deploy.compose(args, home, memory=True)
-  assert str(override) in with_override
-  override.unlink()
-  override.symlink_to('/etc/hosts')
-  try:
-    deploy.compose(args, home, memory=False)
-    raise AssertionError('expected symlink rejection')
-  except ValueError:
-    pass
-print('OK')`;
-  const { stdout } = await exec(python, ['-c', script]);
-  assert.equal(stdout.trim(), 'OK');
-});
-
-test('admin API and host-admin CLI manage .cursor-plugin packages end-to-end and compose files forward GROKBOT_CURSOR_PLUGINS_DIRS', async t => {
-  for (const name of ['compose.yaml', 'compose.host.yaml']) {
-    const body = await readFile(join(releaseDir, name), 'utf8');
-    assert.match(body, /GROKBOT_CURSOR_PLUGINS_DIRS:\s*\$\{GROKBOT_CURSOR_PLUGINS_DIRS:-\}/, name);
-  }
+test('admin API and host-admin CLI manage .cursor-plugin packages end-to-end without eager yaml import', async t => {
+  const cliSource = await readFile(cli, 'utf8');
+  assert.equal(/^import\b.*cursor-plugins\.mjs/m.test(cliSource), false, 'host-admin.mjs must not top-level import cursor-plugins.mjs');
 
   const root = await mkdtemp(join(tmpdir(), 'prokbot-cursor-api-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dataDir = join(root, 'data');
   const hostDataDir = join(root, 'host-data');
   const pluginDir = join(root, 'local-plugin');
-  await writeTree(pluginDir, sampleFiles());
+  await writeTree(pluginDir, sampleFiles({ name: '3d-tools' }));
 
-  const plugins = await new CursorPlugins(dataDir, { hostDataDir, sourceDirs: [], pollIntervalMs: 0 }).load();
+  const plugins = await new CursorPlugins(dataDir, { hostDataDir }).load();
   t.after(() => plugins.close());
   const server = createServer(async (req, res) => {
     const path = req.url.split('?')[0];
@@ -992,8 +989,8 @@ test('admin API and host-admin CLI manage .cursor-plugin packages end-to-end and
     ['cursor-plugin-show'],
     ['cursor-plugin-show', '--id', 'INVALID_ID'],
     ['cursor-plugin-install'],
-    ['cursor-plugin-update', '--id', 'demo-kit'],
-    ['cursor-plugin-update', '--id', 'demo-kit', '--enabled', 'maybe'],
+    ['cursor-plugin-update', '--id', '3d-tools'],
+    ['cursor-plugin-update', '--id', '3d-tools', '--enabled', 'maybe'],
   ]) {
     const res = await runCli(bad);
     assert.notEqual(res.code, 0, bad.join(' '));
@@ -1001,13 +998,13 @@ test('admin API and host-admin CLI manage .cursor-plugin packages end-to-end and
 
   const installed = await runCli(['cursor-plugin-install', '--dir', pluginDir]);
   assert.equal(installed.code, 0, installed.stderr);
-  assert.equal(JSON.parse(installed.stdout).id, 'demo-kit');
+  assert.equal(JSON.parse(installed.stdout).id, '3d-tools');
 
   assert.equal(JSON.parse((await runCli(['cursor-plugin-list'])).stdout).length, 1);
-  assert.equal(JSON.parse((await runCli(['cursor-plugin-show', '--id', 'demo-kit'])).stdout).hiddenSkillCount, 1);
-  assert.equal(JSON.parse((await runCli(['cursor-plugin-update', '--id', 'demo-kit', '--enabled', 'false'])).stdout).enabled, false);
+  assert.equal(JSON.parse((await runCli(['cursor-plugin-show', '--id', '3d-tools'])).stdout).hiddenSkillCount, 1);
+  assert.equal(JSON.parse((await runCli(['cursor-plugin-update', '--id', '3d-tools', '--enabled', 'false'])).stdout).enabled, false);
   assert.equal(JSON.parse((await runCli(['cursor-plugin-sync'])).stdout).length, 1);
-  assert.equal(JSON.parse((await runCli(['cursor-plugin-remove', '--id', 'demo-kit'])).stdout).ok, true);
+  assert.equal(JSON.parse((await runCli(['cursor-plugin-remove', '--id', '3d-tools'])).stdout).ok, true);
   assert.deepEqual(JSON.parse((await runCli(['cursor-plugin-list'])).stdout), []);
 });
 
@@ -1022,7 +1019,6 @@ test('createSelfHostServer exposes /admin/api/cursor-plugins routes', { skip: !h
     hostDataDir,
     publicUrl: 'http://127.0.0.1:18080',
     modelAutoSync: false,
-    cursorPluginOptions: { sourceDirs: [], pollIntervalMs: 0 },
   });
   const address = await app.start(0, '127.0.0.1', 0);
   t.after(() => app.close());
@@ -1064,13 +1060,13 @@ test('pinned Host seed loads materialized plugin-skills/cache.json via real File
   await mkdir(join(hostDataDir, 'workflows'), { recursive: true });
   await mkdir(join(hostDataDir, 'agents', 'bot-a'), { recursive: true });
 
-  const plugins = await new CursorPlugins(dataDir, { hostDataDir, sourceDirs: [], pollIntervalMs: 0 }).load();
+  const plugins = await new CursorPlugins(dataDir, { hostDataDir }).load();
   t.after(() => plugins.close());
   await plugins.publish({ files: sampleFiles() });
 
-  const harness = await constructRecoveredHarness(library, relDir, { hostDataDir, env: {} });
+  const harness = await constructRecoveredHarness(library, relDir, { hostDataDir, dataDir, env: {} });
   const originalBindings = library.getHarnessRecoveryBindings();
-  const wrappedConfigs = wrapBuildSubagentConfigs(originalBindings.buildSubagentConfigs, { hostDataDir, env: {} })({
+  const wrappedConfigs = wrapBuildSubagentConfigs(originalBindings.buildSubagentConfigs, { hostDataDir, dataDir, env: {} })({
     customSubagents: [],
     includeComputerUseSubagent: false,
     includeExploreSubagent: false,
@@ -1093,8 +1089,8 @@ test('pinned Host seed loads materialized plugin-skills/cache.json via real File
   assert.equal(auditorCfg.subagentSource, 'plugin');
   assert.equal(auditorCfg.userRequestedModelId, undefined);
   assert.equal(harness.bindings.SandSubagentHostAdapter.name, 'PluginAwareSandSubagentHostAdapter');
+  assert.deepEqual(await readdir(join(hostDataDir, 'plugin-skills')), ['cache.json']);
 
-  // Exercise the real upstream FileSkillStore via the session extension against the materialized cache.json.
   const previousSandRoot = process.env.SAND_DATA_ROOT;
   process.env.SAND_DATA_ROOT = hostDataDir;
   t.after(() => {

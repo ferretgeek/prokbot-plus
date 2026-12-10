@@ -1,26 +1,42 @@
 import { randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, readFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { delimiter, dirname, join, posix, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
 import { JsonStore, readJson } from './storage.mjs';
 import { check } from './security.mjs';
-import { digest, packageId, packagePath, validateFiles, textField } from './package-files.mjs';
+import { digest, packagePath, validateFiles, textField } from './package-files.mjs';
 
 export const CURSOR_PLUGIN_MAX_FILES = 4096;
 export const CURSOR_PLUGIN_MAX_BYTES = 32 * 1024 * 1024;
 export const CURSOR_PLUGIN_MAX_COUNT = 100;
+export const CURSOR_PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const PERMISSION_MODE_DEFAULT = 1;
 export const PERMISSION_MODE_READONLY = 2;
 export const DEFAULT_RETENTION_MS = 30 * 60 * 1000;
-export const DEFAULT_POLL_INTERVAL_MS = 2000;
 
 const MANIFEST_PATH = '.cursor-plugin/plugin.json';
 const IGNORED_DIR_ENTRIES = new Set(['.git', 'node_modules', '.DS_Store']);
+const IGNORED_DOC_FILENAMES = new Set([
+  'readme.md',
+  'changelog.md',
+  'license.md',
+  'contributing.md',
+  'security.md',
+  'notice.md',
+  'agents.md',
+  'claude.md',
+]);
 const SKILL_MAX_NAME_LENGTH = 80;
 const SKILL_MAX_DESCRIPTION_LENGTH = 1536;
 const AGENT_MAX_DESCRIPTION_LENGTH = 2000;
 const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const RECLAIM_TOKEN_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function cursorPluginId(value) {
+  check(typeof value === 'string' && CURSOR_PLUGIN_ID_PATTERN.test(value), 400, 'Invalid plugin ID');
+  return value;
+}
 
 /**
  * Matches the official Harness normalizeSubagentTypeName rule so collision checks,
@@ -37,6 +53,7 @@ export function normalizeSubagentKey(name) {
 
 export const RESERVED_SUBAGENT_NAMES = new Set([
   'generalPurpose',
+  'executor',
   'computerUse',
   'browserUse',
   'explore',
@@ -55,6 +72,8 @@ export const RESERVED_SUBAGENT_NAMES = new Set([
   'securityReview',
   'fsd',
   'bestOfNRunner',
+  'coordinator-agent',
+  'worker-agent',
 ].map(normalizeSubagentKey));
 
 export function slugifySafeId(value, fallback = 'item') {
@@ -64,6 +83,18 @@ export function slugifySafeId(value, fallback = 'item') {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return slug || fallback;
+}
+
+/**
+ * Resolve the Host-only directory for plugin accounting, locks, manifests, and session state.
+ * Stays outside host-data/plugin-skills/ (watched by FileSkillStore) and host-data/plugins/ (mounted to Box).
+ */
+export function resolveCursorPluginStateDir({ dataDir, hostDataDir, stateDir, env = process.env } = {}) {
+  if (stateDir) return resolve(stateDir);
+  if (dataDir) return join(resolve(dataDir), 'cursor-plugins-state');
+  if (env?.GROKBOT_DATA_DIR) return join(resolve(env.GROKBOT_DATA_DIR), 'cursor-plugins-state');
+  if (hostDataDir) return join(resolve(hostDataDir), 'cursor-plugins-state');
+  return join(resolve(env?.GROKBOT_STATE_DIR ?? '/research/state'), 'cursor-plugins-state');
 }
 
 function clampLine(value, maximum) {
@@ -80,7 +111,7 @@ function clampLine(value, maximum) {
 export function parseFrontmatter(raw, label = 'markdown') {
   const source = String(raw ?? '').replace(/^\uFEFF/, '');
   if (!source.startsWith('---')) {
-    return { data: {}, body: source.trim() };
+    return { hasFrontmatter: false, data: {}, body: source.trim() };
   }
   const lines = source.split('\n');
   const firstLine = lines[0].endsWith('\r') ? lines[0].slice(0, -1) : lines[0];
@@ -105,7 +136,7 @@ export function parseFrontmatter(raw, label = 'markdown') {
     400,
     `Invalid frontmatter object in ${label}`,
   );
-  return { data: parsed ?? {}, body: bodyText };
+  return { hasFrontmatter: true, data: parsed ?? {}, body: bodyText };
 }
 
 function normalizeDeclaredPath(raw, label) {
@@ -181,7 +212,7 @@ export function validateCursorPluginPackage(input) {
   check(manifest && typeof manifest === 'object' && !Array.isArray(manifest), 400, `Invalid ${MANIFEST_PATH}`);
 
   const rawName = textField(manifest.name, 100, 'plugin name');
-  const id = packageId(input.id ?? slugifySafeId(rawName, ''));
+  const id = cursorPluginId(input.id ?? slugifySafeId(rawName, ''));
   const displayName = textField(manifest.displayName ?? rawName, 100, 'plugin displayName');
   const version = manifest.version === undefined ? '0.0.0' : textField(String(manifest.version), 80, 'plugin version');
   check(!/[\r\n\0]/.test(version), 400, 'Invalid plugin version');
@@ -190,6 +221,8 @@ export function validateCursorPluginPackage(input) {
   const allPaths = files.map(file => file.path);
   const skillScopes = resolveDeclaredPaths(manifest.skills, 'skills', allPaths, 'skills');
   const agentScopes = resolveDeclaredPaths(manifest.agents, 'agents', allPaths, 'agents');
+  const explicitAgentPaths = new Set(agentScopes.filter(scope => scope !== '.' && byPath.has(scope)));
+  const nonRootSkillScopes = skillScopes.filter(scope => scope !== '.');
 
   const pluginSlug = slugifySafeId(id, 'plugin');
   const usedSkillIds = new Set();
@@ -224,8 +257,18 @@ export function validateCursorPluginPackage(input) {
     if (file.encoding !== 'utf8' || posix.extname(file.path).toLowerCase() !== '.md') continue;
     if (posix.basename(file.path) === 'SKILL.md' || file.path.startsWith('.cursor-plugin/')) continue;
     if (!agentScopes.some(scope => matchesScope(file.path, scope))) continue;
+    const isExplicitFile = explicitAgentPaths.has(file.path);
+    if (!isExplicitFile) {
+      if (IGNORED_DOC_FILENAMES.has(posix.basename(file.path).toLowerCase())) continue;
+      if (nonRootSkillScopes.some(scope => matchesScope(file.path, scope))) continue;
+    }
     const parsed = parseFrontmatter(file.content, file.path);
     if (!parsed.body) continue;
+    const hasAgentMetadata = parsed.hasFrontmatter && (
+      (typeof parsed.data.name === 'string' && parsed.data.name.trim().length > 0)
+      || (typeof parsed.data.description === 'string' && parsed.data.description.trim().length > 0)
+    );
+    if (!isExplicitFile && !hasAgentMetadata) continue;
     const stem = posix.basename(file.path, posix.extname(file.path)).replace(/[\s_]+/g, '-');
     const name = typeof parsed.data.name === 'string' && parsed.data.name.trim() ? parsed.data.name.trim() : stem;
     check(AGENT_NAME_PATTERN.test(name), 400, `Invalid plugin subagent name: ${name}`);
@@ -325,58 +368,6 @@ export async function readCursorPluginDirectory(directory, { id } = {}) {
   return validateCursorPluginPackage({ ...(id ? { id } : {}), files });
 }
 
-/** Parse GROKBOT_CURSOR_PLUGINS_DIRS into validated absolute paths. */
-export function parseCursorPluginSourceDirs(env = process.env, { log = console.warn } = {}) {
-  const raw = env?.GROKBOT_CURSOR_PLUGINS_DIRS;
-  if (typeof raw !== 'string' || !raw.trim()) return [];
-  const results = [];
-  for (const part of raw.split(delimiter)) {
-    const candidate = part.trim();
-    if (!candidate) continue;
-    if (!candidate.startsWith('/') || candidate.includes('\0') || candidate.split('/').includes('..')) {
-      log(`[cursor-plugins] ignoring invalid GROKBOT_CURSOR_PLUGINS_DIRS entry: ${candidate}`);
-      continue;
-    }
-    const normalized = resolve(candidate);
-    if (!results.includes(normalized)) results.push(normalized);
-  }
-  return results;
-}
-
-async function discoverDirectoryPlugins(sourceDirs, { log = console.warn } = {}) {
-  const discovered = [];
-  for (const dir of sourceDirs) {
-    let info;
-    try { info = await lstat(dir); }
-    catch (error) {
-      if (error.code !== 'ENOENT') log(`[cursor-plugins] unable to inspect ${dir}: ${error.message}`);
-      continue;
-    }
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      log(`[cursor-plugins] skipping non-directory or symlink source: ${dir}`);
-      continue;
-    }
-    const directManifest = await lstat(join(dir, MANIFEST_PATH)).then(st => !st.isSymbolicLink() && st.isFile(), () => false);
-    const candidates = directManifest
-      ? [dir]
-      : (await readdir(dir, { withFileTypes: true }))
-        .filter(entry => !IGNORED_DIR_ENTRIES.has(entry.name) && entry.isDirectory())
-        .map(entry => join(dir, entry.name))
-        .sort((a, b) => a.localeCompare(b));
-    for (const candidate of candidates) {
-      const hasManifest = await lstat(join(candidate, MANIFEST_PATH)).then(st => !st.isSymbolicLink() && st.isFile(), () => false);
-      if (!hasManifest) continue;
-      try {
-        const pkg = await readCursorPluginDirectory(candidate);
-        discovered.push({ ...pkg, source: 'directory', sourcePath: candidate });
-      } catch (error) {
-        log(`[cursor-plugins] skipping invalid plugin at ${candidate}: ${error.message}`);
-      }
-    }
-  }
-  return discovered;
-}
-
 async function assertNoSymlinkPath(targetPath, rootDir) {
   const resolvedRoot = resolve(rootDir);
   const resolvedTarget = resolve(targetPath);
@@ -405,7 +396,38 @@ async function writeJsonIfChanged(destination, payload, comparable, mode) {
   return true;
 }
 
-function isProcessAlive(pid) {
+function readBootId() {
+  try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; }
+  catch { return null; }
+}
+
+function readProcessStartTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = raw.lastIndexOf(')');
+    if (closeParen === -1) return null;
+    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+    return fields[19] || null;
+  } catch {
+    return null;
+  }
+}
+
+export const PROCESS_INSTANCE_ID = randomUUID();
+const CURRENT_BOOT_ID = readBootId();
+const CURRENT_PROC_START = readProcessStartTime(process.pid);
+
+export function currentProcessIdentity() {
+  return {
+    pid: process.pid,
+    processInstanceId: PROCESS_INSTANCE_ID,
+    ...(CURRENT_BOOT_ID ? { bootId: CURRENT_BOOT_ID } : {}),
+    ...(CURRENT_PROC_START ? { procStart: CURRENT_PROC_START } : {}),
+  };
+}
+
+export function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -415,75 +437,150 @@ function isProcessAlive(pid) {
   }
 }
 
+/**
+ * True when a recorded process identity (lock owner or lease holder) can no longer be alive.
+ * Distinguishes container restarts under `init: true` (same PID, new instance/start time)
+ * and OS reboots (different boot_id) from a live contender.
+ */
+export function isProcessIdentityStale(identity) {
+  if (!identity || typeof identity !== 'object') return false;
+  const pid = Number(identity.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  if (identity.bootId && CURRENT_BOOT_ID && identity.bootId !== CURRENT_BOOT_ID) return true;
+  if (pid === process.pid) {
+    if (identity.processInstanceId && identity.processInstanceId === PROCESS_INSTANCE_ID) return false;
+    return true;
+  }
+  if (!isProcessAlive(pid)) return true;
+  if (identity.procStart) {
+    const liveStart = readProcessStartTime(pid);
+    if (liveStart && liveStart !== identity.procStart) return true;
+  }
+  return false;
+}
+
 const LEASE_LOCK_ORPHAN_MS = 5_000;
 const LEASE_LOCK_TIMEOUT_MS = 5_000;
+
+async function atomicRemoveDir(dirPath, parentDir, prefix) {
+  const trash = join(parentDir, `${prefix}.${process.pid}.${randomUUID()}`);
+  try {
+    await rename(dirPath, trash);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  await rm(trash, { recursive: true, force: true }).catch(() => {});
+}
 
 /**
  * Cross-process synchronization boundary shared between Host lease acquisition/release
  * and admin materializer pruning of retired plugin revision directories.
- * Never steals a lock held by a live PID, and verifies ownership token before release.
+ * Acquires via atomic claim-dir rename (so owner.json always exists inside .leases.lock),
+ * identifies stale holders by process instance / boot_id / proc start time (not PID alone),
+ * and serializes stale reclamation per stale token so concurrent contenders cannot clobber
+ * a freshly acquired live lock.
  */
-export async function withCursorPluginLeaseLock(hostDataDir, callback, { timeoutMs = LEASE_LOCK_TIMEOUT_MS } = {}) {
-  const pluginSkillsDir = join(resolve(hostDataDir), 'plugin-skills');
-  const lockDir = join(pluginSkillsDir, '.leases.lock');
+export async function withCursorPluginLeaseLock(stateDir, callback, { timeoutMs = LEASE_LOCK_TIMEOUT_MS } = {}) {
+  const resolvedState = resolve(stateDir);
+  const lockDir = join(resolvedState, '.leases.lock');
   const ownerPath = join(lockDir, 'owner.json');
   const token = randomUUID();
-  await mkdir(pluginSkillsDir, { recursive: true, mode: 0o755 });
+  await mkdir(resolvedState, { recursive: true, mode: 0o700 });
+
+  const claimDir = join(resolvedState, `.leases.claim.${process.pid}.${token}`);
+  await mkdir(claimDir, { mode: 0o700 });
+  const ownerPayload = { ...currentProcessIdentity(), token, acquiredAt: Date.now() };
+  await writeFile(join(claimDir, 'owner.json'), JSON.stringify(ownerPayload), { mode: 0o600 });
+
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
   let delayMs = 5;
-  while (!acquired) {
-    try {
-      await mkdir(lockDir, { mode: 0o700 });
-      acquired = true;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const owner = await readJson(ownerPath, null);
-      const lockInfo = await lstat(lockDir).catch(() => null);
-      // Only reclaim if the recorded owner PID is dead, or if mkdir crashed before writing owner.json.
-      const ownerPidDead = owner && typeof owner === 'object'
-        && Number.isInteger(owner.pid)
-        && !isProcessAlive(owner.pid);
-      const orphanedWithoutOwner = !owner && lockInfo && (Date.now() - lockInfo.mtimeMs > LEASE_LOCK_ORPHAN_MS);
-      if (ownerPidDead || orphanedWithoutOwner) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error('Timed out waiting for cursor plugin lease lock');
-      }
-      await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
-      delayMs = Math.min(delayMs * 2, 25);
-    }
-  }
-  const ownerTemp = join(lockDir, `owner.${token}.tmp`);
   try {
-    await writeFile(ownerTemp, JSON.stringify({ pid: process.pid, token, acquiredAt: Date.now() }), { mode: 0o600 });
-    await rename(ownerTemp, ownerPath);
+    while (!acquired) {
+      try {
+        await rename(claimDir, lockDir);
+        acquired = true;
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+        const owner = await readJson(ownerPath, null);
+        const lockInfo = await lstat(lockDir).catch(() => null);
+        const staleOwner = owner && typeof owner === 'object' && isProcessIdentityStale(owner);
+        const orphanedWithoutOwner = !owner && lockInfo && (Date.now() - lockInfo.mtimeMs > LEASE_LOCK_ORPHAN_MS);
+        if (staleOwner || orphanedWithoutOwner) {
+          const rawKey = staleOwner && typeof owner.token === 'string' && RECLAIM_TOKEN_PATTERN.test(owner.token)
+            ? owner.token
+            : 'orphan';
+          const reclaimDir = join(resolvedState, `.leases.reclaim.${rawKey}`);
+          let wonReclaim = false;
+          try {
+            await mkdir(reclaimDir, { mode: 0o700 });
+            wonReclaim = true;
+          } catch (reclaimError) {
+            if (reclaimError.code === 'EEXIST') {
+              const reclaimInfo = await lstat(reclaimDir).catch(() => null);
+              if (reclaimInfo && Date.now() - reclaimInfo.mtimeMs > LEASE_LOCK_ORPHAN_MS) {
+                await atomicRemoveDir(reclaimDir, resolvedState, '.leases.reclaim-trash').catch(() => {});
+              }
+            }
+          }
+          if (wonReclaim) {
+            try {
+              const latestOwner = await readJson(ownerPath, null);
+              const stillMatchesStale = staleOwner
+                ? Boolean(latestOwner && latestOwner.token === owner.token && isProcessIdentityStale(latestOwner))
+                : !latestOwner;
+              if (stillMatchesStale) {
+                await atomicRemoveDir(lockDir, resolvedState, '.leases.stale-trash').catch(() => {});
+              }
+            } finally {
+              await rm(reclaimDir, { recursive: true, force: true }).catch(() => {});
+            }
+            continue;
+          }
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('Timed out waiting for cursor plugin lease lock');
+        }
+        await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
+        delayMs = Math.min(delayMs * 2, 25);
+      }
+    }
     return await callback();
   } finally {
-    const currentOwner = await readJson(ownerPath, null);
-    if (currentOwner?.token === token || (!currentOwner && !await lstat(ownerPath).catch(() => null))) {
-      await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+    if (acquired) {
+      const currentOwner = await readJson(ownerPath, null);
+      if (currentOwner?.token === token) {
+        await atomicRemoveDir(lockDir, resolvedState, '.leases.done-trash').catch(() => {});
+      }
+    } else {
+      await rm(claimDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 }
 
-export async function readActiveLeasedRevisions(pluginSkillsDir) {
-  const lease = await readJson(join(pluginSkillsDir, 'active-leases.json'), null);
+export async function readActiveLeasedRevisions(stateDir) {
+  const lease = await readJson(join(resolve(stateDir), 'active-leases.json'), null);
   if (!lease || typeof lease !== 'object') return new Set();
   const active = new Set();
   if (lease.holders && typeof lease.holders === 'object') {
-    for (const [pidKey, list] of Object.entries(lease.holders)) {
-      const pid = Number(pidKey);
-      if (!isProcessAlive(pid) || !Array.isArray(list)) continue;
-      for (const item of list) {
-        if (typeof item === 'string' && item) active.add(item);
+    for (const [holderKey, entry] of Object.entries(lease.holders)) {
+      if (Array.isArray(entry)) {
+        const pid = Number(holderKey);
+        if (isProcessIdentityStale({ pid })) continue;
+        for (const item of entry) {
+          if (typeof item === 'string' && item) active.add(item);
+        }
+      } else if (entry && typeof entry === 'object' && Array.isArray(entry.revisions)) {
+        if (isProcessIdentityStale(entry)) continue;
+        for (const item of entry.revisions) {
+          if (typeof item === 'string' && item) active.add(item);
+        }
       }
     }
     return active;
   }
-  if (Array.isArray(lease.revisions) && isProcessAlive(lease.pid)) {
+  if (Array.isArray(lease.revisions) && !isProcessIdentityStale(lease)) {
     for (const item of lease.revisions) {
       if (typeof item === 'string' && item) active.add(item);
     }
@@ -491,14 +588,14 @@ export async function readActiveLeasedRevisions(pluginSkillsDir) {
   return active;
 }
 
-function summarizePackage(pkg, { source, enabled, current, previous, versions, installPath } = {}) {
+function summarizePackage(pkg, { enabled, current, previous, versions, installPath } = {}) {
   return {
     id: pkg.id,
     name: pkg.name,
     displayName: pkg.displayName,
     version: pkg.version,
     description: pkg.description,
-    source: source ?? 'api',
+    source: 'api',
     enabled: enabled ?? true,
     current: current ?? pkg.revision,
     ...(previous ? { previous } : {}),
@@ -517,12 +614,19 @@ function summarizePackage(pkg, { source, enabled, current, previous, versions, i
   };
 }
 
+function pruneItemVersions(item) {
+  const keep = new Set([item.current, item.previous].filter(Boolean));
+  item.versions = (item.versions ?? []).filter(entry => keep.has(entry.id));
+  if (item.previous && !item.versions.some(entry => entry.id === item.previous)) {
+    delete item.previous;
+  }
+}
+
 /**
  * Materialize enabled .cursor-plugin packages into immutable read-only trees under
  * `<hostDataDir>/plugins/cursor-plugins/<id>/<rev12>/` and publish:
- *   - `<hostDataDir>/plugin-skills/cache.json` (upstream FileSkillStore contract)
- *   - `<hostDataDir>/plugin-skills/cursor-plugins-manifest.json` (single-generation Host snapshot: plugins + skillCache)
- *   - `<hostDataDir>/plugin-skills/cursor-agents.json` (Host-only custom subagent registry)
+ *   - `<hostDataDir>/plugin-skills/cache.json` (upstream FileSkillStore contract; sole file in plugin-skills/)
+ *   - `<stateDir>/cursor-plugins-manifest.json` (single-generation Host snapshot: plugins + skillCache + agents)
  *
  * Retired revision directories are retained while leased by any active Host turn/subagent
  * and throughout `retentionMs`.
@@ -531,7 +635,7 @@ export async function materializeCursorPlugins(
   dataDir,
   hostDataDir,
   {
-    sourceDirs = parseCursorPluginSourceDirs(process.env),
+    stateDir,
     retentionMs = DEFAULT_RETENTION_MS,
     now = Date.now(),
     log = console.warn,
@@ -539,30 +643,24 @@ export async function materializeCursorPlugins(
 ) {
   const catalog = await readJson(join(dataDir, 'cursor-plugins.json'), { version: 1, plugins: [] });
   const activePackages = [];
-  const seenIds = new Set();
 
   for (const item of catalog.plugins ?? []) {
-    seenIds.add(item.id);
     if (!item.enabled) continue;
     const versionEntry = (item.versions ?? []).find(entry => entry.id === item.current);
     if (!versionEntry?.package) continue;
     activePackages.push({ ...versionEntry.package, source: 'api' });
   }
 
-  for (const pkg of await discoverDirectoryPlugins(sourceDirs, { log })) {
-    if (seenIds.has(pkg.id)) continue;
-    seenIds.add(pkg.id);
-    activePackages.push(pkg);
-  }
-
   activePackages.sort((a, b) => a.id.localeCompare(b.id));
 
   const resolvedHostData = resolve(hostDataDir);
+  const resolvedStateDir = resolveCursorPluginStateDir({ dataDir, hostDataDir: resolvedHostData, stateDir });
   const pluginsRoot = join(resolvedHostData, 'plugins');
   const materializedRoot = join(pluginsRoot, 'cursor-plugins');
   const pluginSkillsDir = join(resolvedHostData, 'plugin-skills');
   await mkdir(materializedRoot, { recursive: true, mode: 0o755 });
   await mkdir(pluginSkillsDir, { recursive: true, mode: 0o755 });
+  await mkdir(resolvedStateDir, { recursive: true, mode: 0o700 });
   await assertNoSymlinkPath(materializedRoot, pluginsRoot);
 
   const skillRecords = [];
@@ -652,14 +750,14 @@ export async function materializeCursorPlugins(
 
   // Track retirement timestamps and honor active runtime leases under the shared lease lock
   // so an in-flight lease acquisition and a prune pass can never race on directory deletion.
-  const manifestPath = join(pluginSkillsDir, 'cursor-plugins-manifest.json');
+  const manifestPath = join(resolvedStateDir, 'cursor-plugins-manifest.json');
   const previousManifest = await readJson(manifestPath, null);
   const previousRetired = previousManifest?.retiredRevisions && typeof previousManifest.retiredRevisions === 'object'
     ? previousManifest.retiredRevisions
     : {};
   const retiredRevisions = {};
-  await withCursorPluginLeaseLock(resolvedHostData, async () => {
-    const activeLeases = await readActiveLeasedRevisions(pluginSkillsDir);
+  await withCursorPluginLeaseLock(resolvedStateDir, async () => {
+    const activeLeases = await readActiveLeasedRevisions(resolvedStateDir);
     const pluginDirs = await readdir(materializedRoot, { withFileTypes: true }).catch(() => []);
     for (const entry of pluginDirs) {
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
@@ -703,12 +801,6 @@ export async function materializeCursorPlugins(
     }),
     0o600,
   );
-  await writeJsonIfChanged(
-    join(pluginSkillsDir, 'cursor-agents.json'),
-    { version: 1, updatedAt: now, agents: agentRecords },
-    value => value.agents ?? [],
-    0o600,
-  );
 
   return {
     plugins: manifestPlugins,
@@ -718,19 +810,15 @@ export async function materializeCursorPlugins(
 }
 
 export class CursorPlugins {
-  constructor(dataDir, { hostDataDir, sourceDirs, pollIntervalMs = DEFAULT_POLL_INTERVAL_MS, retentionMs = DEFAULT_RETENTION_MS, log } = {}) {
+  constructor(dataDir, { hostDataDir, stateDir, retentionMs = DEFAULT_RETENTION_MS, log } = {}) {
     this.dataDir = resolve(dataDir);
     this.hostDataDir = resolve(hostDataDir ?? join(this.dataDir, 'host-data'));
-    this.sourceDirs = sourceDirs;
-    this.pollIntervalMs = pollIntervalMs;
+    this.stateDir = resolveCursorPluginStateDir({ dataDir: this.dataDir, hostDataDir: this.hostDataDir, stateDir });
     this.retentionMs = retentionMs;
     this.log = log ?? console.warn;
     this.store = new JsonStore(join(this.dataDir, 'cursor-plugins.json'), { version: 1, plugins: [] });
     this.operations = Promise.resolve();
     this.lastSnapshot = { plugins: [], skills: [], agents: [] };
-    this.pollTimer = null;
-    this.pollInFlight = false;
-    this.closed = false;
   }
 
   serialize(callback) {
@@ -739,39 +827,17 @@ export class CursorPlugins {
     return next;
   }
 
-  resolvedSourceDirs() {
-    return this.sourceDirs ?? parseCursorPluginSourceDirs(process.env, { log: this.log });
-  }
-
-  scheduleNextPoll() {
-    if (this.closed || this.pollIntervalMs <= 0 || this.resolvedSourceDirs().length === 0) return;
-    if (this.pollTimer) clearTimeout(this.pollTimer);
-    this.pollTimer = setTimeout(() => {
-      this.pollTimer = null;
-      if (this.closed || this.pollInFlight) return;
-      this.pollInFlight = true;
-      void this.sync()
-        .catch(error => this.log(`[cursor-plugins] poll sync failed: ${error.message}`))
-        .finally(() => {
-          this.pollInFlight = false;
-          this.scheduleNextPoll();
-        });
-    }, this.pollIntervalMs);
-    this.pollTimer.unref();
-  }
-
   async load() {
     await this.store.load();
-    await this.sync();
-    // Only the admin service writes materialized snapshots; schedule non-overlapping polls
-    // after each scan completes so slow scans never stack behind admin ops or shutdown.
-    this.scheduleNextPoll();
+    try {
+      await this.sync();
+    } catch (error) {
+      this.log(`[cursor-plugins] initial materialization failed: ${error.message}`);
+    }
     return this;
   }
 
   async close() {
-    this.closed = true;
-    if (this.pollTimer) { clearTimeout(this.pollTimer); this.pollTimer = null; }
     await Promise.all([this.operations.catch(() => {}), this.store.tail]);
   }
 
@@ -791,7 +857,7 @@ export class CursorPlugins {
   async sync() {
     return this.serialize(async () => {
       this.lastSnapshot = await materializeCursorPlugins(this.dataDir, this.hostDataDir, {
-        sourceDirs: this.resolvedSourceDirs(),
+        stateDir: this.stateDir,
         retentionMs: this.retentionMs,
         log: this.log,
       });
@@ -800,74 +866,36 @@ export class CursorPlugins {
   }
 
   list() {
-    const byId = new Map();
     const installedById = new Map((this.lastSnapshot.plugins ?? []).map(item => [item.id, item]));
-    for (const item of this.store.value.plugins) {
-      const pkg = this.package(item.id);
-      byId.set(item.id, summarizePackage(pkg, {
-        source: 'api',
+    return this.store.value.plugins
+      .map(item => summarizePackage(this.package(item.id), {
         enabled: item.enabled,
         current: item.current,
         previous: item.previous,
         versions: item.versions.map(({ id, at, package: entry }) => ({ id, at, version: entry.version })),
         installPath: installedById.get(item.id)?.installPath,
-      }));
-    }
-    for (const active of this.lastSnapshot.plugins ?? []) {
-      if (byId.has(active.id)) continue;
-      const skills = active.skills ?? (this.lastSnapshot.skills ?? [])
-        .filter(skill => skill.pluginId === active.id)
-        .map(({ id, name, description, skillRelativePath }) => ({
-          id, name, description, relativePath: skillRelativePath, disableModelInvocation: false,
-        }));
-      const agents = (this.lastSnapshot.agents ?? []).filter(agent => agent.pluginId === active.id);
-      byId.set(active.id, {
-        id: active.id,
-        name: active.name,
-        displayName: active.displayName,
-        version: active.version,
-        description: active.description ?? '',
-        source: active.source,
-        enabled: true,
-        current: active.revision,
-        installPath: active.installPath,
-        skillCount: skills.length,
-        visibleSkillCount: skills.filter(skill => !skill.disableModelInvocation).length,
-        hiddenSkillCount: skills.filter(skill => skill.disableModelInvocation).length,
-        agentCount: agents.length,
-        skills,
-        agents: agents.map(({ name, description, relativePath, declaredModel, isBackground, readonly, permissionMode, tools }) => ({
-          name, description, relativePath, declaredModel, isBackground, readonly, permissionMode, tools,
-        })),
-      });
-    }
-    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
   }
 
   get(id) {
-    const item = this.store.value.plugins.find(entry => entry.id === id);
-    if (item) {
-      const pkg = this.package(id);
-      const installed = (this.lastSnapshot.plugins ?? []).find(entry => entry.id === id);
-      return summarizePackage(pkg, {
-        source: 'api',
-        enabled: item.enabled,
-        current: item.current,
-        previous: item.previous,
-        versions: item.versions.map(({ id: rev, at, package: entry }) => ({ id: rev, at, version: entry.version })),
-        installPath: installed?.installPath,
-      });
-    }
-    const mounted = this.list().find(entry => entry.id === id);
-    check(mounted, 404, 'Cursor plugin not found');
-    return mounted;
+    const item = this.item(id);
+    const pkg = this.package(id);
+    const installed = (this.lastSnapshot.plugins ?? []).find(entry => entry.id === id);
+    return summarizePackage(pkg, {
+      enabled: item.enabled,
+      current: item.current,
+      previous: item.previous,
+      versions: item.versions.map(({ id: rev, at, package: entry }) => ({ id: rev, at, version: entry.version })),
+      installPath: installed?.installPath,
+    });
   }
 
   preview(input) {
     const pkg = validateCursorPluginPackage(input);
     const existing = this.store.value.plugins.find(item => item.id === pkg.id);
     return {
-      ...summarizePackage(pkg, { source: 'api', enabled: existing?.enabled ?? true, previous: existing?.current }),
+      ...summarizePackage(pkg, { enabled: existing?.enabled ?? true, previous: existing?.current }),
       fileCount: pkg.files.length,
       files: pkg.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
     };
@@ -893,9 +921,10 @@ export class CursorPlugins {
           item.previous = item.current;
           item.current = pkg.revision;
         }
+        pruneItemVersions(item);
       });
       this.lastSnapshot = await materializeCursorPlugins(this.dataDir, this.hostDataDir, {
-        sourceDirs: this.resolvedSourceDirs(),
+        stateDir: this.stateDir,
         retentionMs: this.retentionMs,
         log: this.log,
       });
@@ -921,9 +950,10 @@ export class CursorPlugins {
           item.current = revision;
         }
         if (input.enabled !== undefined) item.enabled = input.enabled;
+        pruneItemVersions(item);
       });
       this.lastSnapshot = await materializeCursorPlugins(this.dataDir, this.hostDataDir, {
-        sourceDirs: this.resolvedSourceDirs(),
+        stateDir: this.stateDir,
         retentionMs: this.retentionMs,
         log: this.log,
       });
@@ -938,7 +968,7 @@ export class CursorPlugins {
         state.plugins = state.plugins.filter(entry => entry.id !== id);
       });
       this.lastSnapshot = await materializeCursorPlugins(this.dataDir, this.hostDataDir, {
-        sourceDirs: this.resolvedSourceDirs(),
+        stateDir: this.stateDir,
         retentionMs: this.retentionMs,
         log: this.log,
       });

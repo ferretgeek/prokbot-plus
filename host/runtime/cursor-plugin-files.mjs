@@ -3,15 +3,24 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, realpath, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { withCursorPluginLeaseLock } from '../server/cursor-plugins.mjs';
+import {
+  currentProcessIdentity,
+  cursorPluginId,
+  isProcessIdentityStale,
+  PROCESS_INSTANCE_ID,
+  resolveCursorPluginStateDir,
+  withCursorPluginLeaseLock,
+} from '../server/cursor-plugins.mjs';
 import { readJson } from '../server/storage.mjs';
-import { packageId, packagePath } from '../server/package-files.mjs';
+import { packagePath } from '../server/package-files.mjs';
 
 // compose.memory.yaml mounts host-data/plugins read-only at this exact path on same-machine Boxes.
 export const MOUNTED_PLUGINS_ROOT = '/data/runtime/host-data/plugins';
 // Managed remote/unmounted mirror stays outside /workspace (like /home/box/.grokbot-apps).
 export const BOX_PLUGINS_ROOT = '/home/box/.grokbot-plugins';
 
+const RETIRED_BOX_PREFIX_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}-[0-9a-f]{12}$/;
+const LEASE_HOLDER_KEY = `${process.pid}:${PROCESS_INSTANCE_ID}`;
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 const PY_DIR_HELPERS = `import os,stat,hashlib,json,shutil,sys
@@ -254,8 +263,10 @@ os.close(root_fd)
 const pluginTurn = new AsyncLocalStorage();
 const pinnedPluginManifest = new AsyncLocalStorage();
 const activePluginTurns = new Set();
-const activeHostLeasesByDir = new Map();
+const activeHostLeasesByStateDir = new Map();
+const leaseFlushRetryTimers = new Map();
 const owners = new WeakMap();
+const verifiedPrefixesByBox = new WeakMap();
 let leaseQueue = Promise.resolve();
 let publishedStoreQueue = Promise.resolve();
 let sweep;
@@ -273,22 +284,35 @@ function defaultHostDataDir(env = process.env) {
   return resolve(env?.SAND_DATA_ROOT ?? join(env?.GROKBOT_STATE_DIR ?? '/research/state', 'host-data'));
 }
 
+function resolveStateDir({ stateDir, dataDir, hostDataDir, env = process.env } = {}) {
+  return resolveCursorPluginStateDir({ stateDir, dataDir, hostDataDir, env });
+}
+
 async function writeAtomicJson(destination, payload, mode = 0o600) {
-  await mkdir(join(destination, '..'), { recursive: true, mode: 0o755 });
+  await mkdir(join(destination, '..'), { recursive: true, mode: 0o700 });
   const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode });
   await chmod(temporary, mode);
   await rename(temporary, destination);
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+async function isRevisionDirPresent(hostDataDir, revKey) {
+  const [id, rev12, ...extra] = String(revKey).split('/');
+  if (!id || !rev12 || extra.length) return false;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
+    const dirPath = join(resolve(hostDataDir), 'plugins', 'cursor-plugins', cursorPluginId(id), packagePath(rev12));
+    const info = await lstat(dirPath);
+    return !info.isSymbolicLink() && info.isDirectory();
+  } catch {
+    return false;
   }
+}
+
+export async function allRevisionDirsExist(hostDataDir, revKeys) {
+  for (const revKey of revKeys ?? []) {
+    if (!await isRevisionDirPresent(hostDataDir, revKey)) return false;
+  }
+  return true;
 }
 
 async function verifyRevisionDirsExist(hostDataDir, revKeys) {
@@ -296,7 +320,7 @@ async function verifyRevisionDirsExist(hostDataDir, revKeys) {
   for (const revKey of revKeys) {
     const [id, rev12, ...extra] = String(revKey).split('/');
     if (!id || !rev12 || extra.length) throw new Error(`Invalid plugin revision lease key: ${revKey}`);
-    const dirPath = join(base, packageId(id), packagePath(rev12));
+    const dirPath = join(base, cursorPluginId(id), packagePath(rev12));
     const info = await lstat(dirPath);
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new Error(`Plugin revision directory unavailable for lease: ${revKey}`);
@@ -304,29 +328,57 @@ async function verifyRevisionDirsExist(hostDataDir, revKeys) {
   }
 }
 
-async function flushActiveHostLeasesLocked(hostDataDir, verifyRevKeys = []) {
-  const key = resolve(hostDataDir);
-  if (verifyRevKeys.length) await verifyRevisionDirsExist(key, verifyRevKeys);
-  const path = join(key, 'plugin-skills', 'active-leases.json');
+async function flushActiveHostLeasesLocked(hostDataDir, stateDir, verifyRevKeys = []) {
+  const resolvedHost = resolve(hostDataDir);
+  const resolvedState = resolve(stateDir);
+  if (verifyRevKeys.length) await verifyRevisionDirsExist(resolvedHost, verifyRevKeys);
+  const path = join(resolvedState, 'active-leases.json');
   const existing = await readJson(path, null);
   const holders = {};
   if (existing && typeof existing === 'object') {
     if (existing.holders && typeof existing.holders === 'object') {
-      for (const [pidKey, list] of Object.entries(existing.holders)) {
-        const pid = Number(pidKey);
-        if (!isPidAlive(pid) || !Array.isArray(list)) continue;
-        holders[String(pid)] = [...new Set(list.filter(item => typeof item === 'string' && item))].sort();
+      for (const [holderKey, entry] of Object.entries(existing.holders)) {
+        if (Array.isArray(entry)) {
+          const pid = Number(holderKey);
+          if (isProcessIdentityStale({ pid })) continue;
+          const revs = [...new Set(entry.filter(item => typeof item === 'string' && item))].sort();
+          if (revs.length) holders[holderKey] = { pid, revisions: revs };
+        } else if (entry && typeof entry === 'object' && Array.isArray(entry.revisions)) {
+          if (isProcessIdentityStale(entry)) continue;
+          const revs = [...new Set(entry.revisions.filter(item => typeof item === 'string' && item))].sort();
+          if (revs.length) holders[holderKey] = { ...entry, revisions: revs };
+        }
       }
-    } else if (Array.isArray(existing.revisions) && isPidAlive(existing.pid)) {
-      holders[String(existing.pid)] = [...new Set(existing.revisions.filter(item => typeof item === 'string' && item))].sort();
+    } else if (Array.isArray(existing.revisions) && !isProcessIdentityStale(existing)) {
+      const revs = [...new Set(existing.revisions.filter(item => typeof item === 'string' && item))].sort();
+      if (revs.length) holders[String(existing.pid)] = { pid: existing.pid, revisions: revs };
     }
   }
-  const counts = activeHostLeasesByDir.get(key);
+  const counts = activeHostLeasesByStateDir.get(resolvedState);
   const ownRevisions = counts ? [...counts.keys()].sort() : [];
-  if (ownRevisions.length) holders[String(process.pid)] = ownRevisions;
-  else delete holders[String(process.pid)];
-  const merged = [...new Set(Object.values(holders).flat())].sort();
-  await writeAtomicJson(path, { version: 2, pid: process.pid, holders, revisions: merged }, 0o600);
+  if (ownRevisions.length) {
+    holders[LEASE_HOLDER_KEY] = { ...currentProcessIdentity(), revisions: ownRevisions };
+  } else {
+    delete holders[LEASE_HOLDER_KEY];
+  }
+  const merged = [...new Set(Object.values(holders).flatMap(entry => entry.revisions ?? []))].sort();
+  await writeAtomicJson(path, { version: 3, ...currentProcessIdentity(), holders, revisions: merged }, 0o600);
+}
+
+function scheduleLeaseFlushRetry(hostDataDir, stateDir, log = console.warn) {
+  const resolvedState = resolve(stateDir);
+  if (leaseFlushRetryTimers.has(resolvedState)) return;
+  const timer = setTimeout(() => {
+    leaseFlushRetryTimers.delete(resolvedState);
+    const op = leaseQueue.catch(() => {}).then(() =>
+      withCursorPluginLeaseLock(resolvedState, () => flushActiveHostLeasesLocked(hostDataDir, resolvedState)),
+    );
+    leaseQueue = op.catch(error => {
+      log(`[cursor-plugins] retry flushing released host leases failed: ${error.message}`);
+    });
+  }, 1000);
+  timer.unref();
+  leaseFlushRetryTimers.set(resolvedState, timer);
 }
 
 /**
@@ -334,59 +386,81 @@ async function flushActiveHostLeasesLocked(hostDataDir, verifyRevKeys = []) {
  * admin materializer pruning. Verifies every revision directory still exists on disk before
  * recording the lease and fails closed on any verification or persistence error.
  */
-export async function acquireHostLeases(hostDataDir, revKeys) {
+export async function acquireHostLeases(
+  hostDataDir,
+  revKeys,
+  { stateDir, dataDir, env = process.env, timeoutMs } = {},
+) {
   const uniqueKeys = [...new Set((revKeys ?? []).filter(item => typeof item === 'string' && item))];
   if (!uniqueKeys.length) return;
-  const dirKey = resolve(hostDataDir);
+  const resolvedHost = resolve(hostDataDir);
+  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir: resolvedHost, env });
   const op = leaseQueue.catch(() => {}).then(() =>
-    withCursorPluginLeaseLock(dirKey, async () => {
-      let counts = activeHostLeasesByDir.get(dirKey);
+    withCursorPluginLeaseLock(resolvedState, async () => {
+      let counts = activeHostLeasesByStateDir.get(resolvedState);
       if (!counts) {
         counts = new Map();
-        activeHostLeasesByDir.set(dirKey, counts);
+        activeHostLeasesByStateDir.set(resolvedState, counts);
       }
       for (const key of uniqueKeys) counts.set(key, (counts.get(key) ?? 0) + 1);
       try {
-        await flushActiveHostLeasesLocked(dirKey, uniqueKeys);
+        await flushActiveHostLeasesLocked(resolvedHost, resolvedState, uniqueKeys);
       } catch (error) {
         for (const key of uniqueKeys) {
           const count = counts.get(key) ?? 0;
           if (count <= 1) counts.delete(key);
           else counts.set(key, count - 1);
         }
-        if (counts.size === 0) activeHostLeasesByDir.delete(dirKey);
+        if (counts.size === 0) activeHostLeasesByStateDir.delete(resolvedState);
         throw error;
       }
-    }),
+    }, timeoutMs ? { timeoutMs } : undefined),
   );
   leaseQueue = op.catch(() => {});
   return op;
 }
 
-/** Release ref-counted Host revision leases under the cross-process lease lock. */
-export async function releaseHostLeases(hostDataDir, revKeys) {
+/**
+ * Release ref-counted Host revision leases. Decrements in-memory refcounts before acquiring
+ * the cross-process lock so a transient lock timeout never leaks a revision permanently;
+ * schedules an unref'd flush retry if persistence fails.
+ */
+export async function releaseHostLeases(
+  hostDataDir,
+  revKeys,
+  { stateDir, dataDir, env = process.env, timeoutMs, log = console.warn } = {},
+) {
   const uniqueKeys = [...new Set((revKeys ?? []).filter(item => typeof item === 'string' && item))];
   if (!uniqueKeys.length) return;
-  const dirKey = resolve(hostDataDir);
-  const op = leaseQueue.catch(() => {}).then(() =>
-    withCursorPluginLeaseLock(dirKey, async () => {
-      const counts = activeHostLeasesByDir.get(dirKey);
-      if (!counts) return;
-      let changed = false;
-      for (const key of uniqueKeys) {
-        const count = counts.get(key) ?? 0;
-        if (count <= 1) {
-          if (counts.delete(key)) changed = true;
-        } else {
-          counts.set(key, count - 1);
-        }
+  const resolvedHost = resolve(hostDataDir);
+  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir: resolvedHost, env });
+  const op = leaseQueue.catch(() => {}).then(async () => {
+    const counts = activeHostLeasesByStateDir.get(resolvedState);
+    if (!counts) return;
+    let changed = false;
+    for (const key of uniqueKeys) {
+      const count = counts.get(key) ?? 0;
+      if (count <= 1) {
+        if (counts.delete(key)) changed = true;
+      } else {
+        counts.set(key, count - 1);
       }
-      if (counts.size === 0) activeHostLeasesByDir.delete(dirKey);
-      if (changed) await flushActiveHostLeasesLocked(dirKey);
-    }),
-  );
+    }
+    if (counts.size === 0) activeHostLeasesByStateDir.delete(resolvedState);
+    if (!changed) return;
+    try {
+      await withCursorPluginLeaseLock(
+        resolvedState,
+        () => flushActiveHostLeasesLocked(resolvedHost, resolvedState),
+        timeoutMs ? { timeoutMs } : undefined,
+      );
+    } catch (error) {
+      log(`[cursor-plugins] failed to flush released host leases: ${error.message}`);
+      scheduleLeaseFlushRetry(resolvedHost, resolvedState, log);
+    }
+  });
   leaseQueue = op.catch(() => {});
-  return op.catch(() => {});
+  return op;
 }
 
 function boxKeyFor(box, env = process.env) {
@@ -398,8 +472,8 @@ function boxKeyFor(box, env = process.env) {
   return 'default';
 }
 
-function mutateBoxPublished(hostDataDir, mutator) {
-  const storePath = join(hostDataDir, 'plugin-skills', 'box-published.json');
+function mutateBoxPublished(stateDir, mutator) {
+  const storePath = join(resolve(stateDir), 'box-published.json');
   const next = publishedStoreQueue.catch(() => {}).then(async () => {
     const state = await readJson(storePath, { version: 1, boxes: {} });
     if (!state.boxes || typeof state.boxes !== 'object') state.boxes = {};
@@ -423,7 +497,7 @@ export function resolvePluginBoxInstallPath(plugin, { hostDataDir, env = process
   const hostInstallPath = resolve(plugin.installPath);
   const pluginsRoot = join(resolve(hostDataDir ?? defaultHostDataDir(env)), 'plugins');
   if (pluginsMountedOnBox(pluginsRoot, env)) return hostInstallPath;
-  const prefix = packagePath(`${packageId(plugin.id)}-${String(plugin.revision).slice(0, 12)}`);
+  const prefix = packagePath(`${cursorPluginId(plugin.id)}-${String(plugin.revision).slice(0, 12)}`);
   return `${BOX_PLUGINS_ROOT}/${prefix}`;
 }
 
@@ -434,7 +508,7 @@ export function wrapCursorPluginTurns(createRunShell) {
     return {
       ...shell,
       async run(...runArgs) {
-        const turn = { leasedHostRevisions: null, leasedHostDataDir: null };
+        const turn = { leasedHostRevisions: null, leasedHostDataDir: null, leasedStateDir: null };
         activePluginTurns.add(turn);
         try {
           if (sweep) await sweep;
@@ -442,7 +516,9 @@ export function wrapCursorPluginTurns(createRunShell) {
         } finally {
           activePluginTurns.delete(turn);
           if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
-            await releaseHostLeases(turn.leasedHostDataDir, turn.leasedHostRevisions);
+            await releaseHostLeases(turn.leasedHostDataDir, turn.leasedHostRevisions, {
+              stateDir: turn.leasedStateDir,
+            });
           }
         }
       },
@@ -489,23 +565,28 @@ async function readVerifiedHostFile(installPath, relativePath, expectedSha256) {
  * Same-machine deployments with compose.memory.yaml reuse the read-only host-data/plugins mount
  * and hold Host active-leases for the turn; remote or unmounted Boxes sync into
  * /home/box/.grokbot-plugins via uploaded manifests, unlinked-FD SHA-256 verification,
- * O_CREAT|O_EXCL|O_NOFOLLOW inode-verified publish, 0555/0444 sealing, and per-Box
- * persisted published-version tracking for reliable idle-only reclamation.
+ * O_CREAT|O_EXCL|O_NOFOLLOW inode-verified publish, 0555/0444 sealing, per-Box revision
+ * caching (skipping re-hashing and disk writes when active revisions are already verified),
+ * and persisted published-version tracking for idle-only reclamation.
  */
 export async function syncCursorPluginFiles(
   options,
   library,
   {
     host = defaultHostDataDir(),
+    dataDir,
+    stateDir,
     env = process.env,
     turn = pluginTurn.getStore(),
     manifest: preloadedManifest,
+    forceVerify = false,
   } = {},
 ) {
   const box = options?.remoteBox;
   if (!host || !box) return new Map();
   const hostDataDir = resolve(host);
-  const manifestPath = join(hostDataDir, 'plugin-skills', 'cursor-plugins-manifest.json');
+  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir, env });
+  const manifestPath = join(resolvedState, 'cursor-plugins-manifest.json');
   const manifest = preloadedManifest ?? await readJson(manifestPath, { plugins: [] });
   const activePlugins = manifest.plugins ?? [];
   const paths = new Map();
@@ -513,10 +594,10 @@ export async function syncCursorPluginFiles(
   const revKeys = activePlugins.map(plugin => `${plugin.id}/${String(plugin.revision).slice(0, 12)}`);
   if (turn && activePluginTurns.has(turn) && revKeys.length && !turn.leasedHostRevisions) {
     // Register Host revision leases for BOTH mounted and remote turns (FileSkillStore reads Host files).
-    // Fail closed if lease persistence fails so an unprotected snapshot is never published to the turn.
-    await acquireHostLeases(hostDataDir, revKeys);
+    await acquireHostLeases(hostDataDir, revKeys, { stateDir: resolvedState });
     turn.leasedHostRevisions = revKeys;
     turn.leasedHostDataDir = hostDataDir;
+    turn.leasedStateDir = resolvedState;
   }
 
   if (pluginsMountedOnBox(join(hostDataDir, 'plugins'), env)) {
@@ -533,7 +614,7 @@ export async function syncCursorPluginFiles(
     const files = [];
     const activePrefixes = [];
     for (const plugin of activePlugins) {
-      const id = packageId(plugin.id);
+      const id = cursorPluginId(plugin.id);
       const rev12 = String(plugin.revision).slice(0, 12);
       const prefix = packagePath(`${id}-${rev12}`);
       const hostInstallPath = resolve(plugin.installPath);
@@ -556,14 +637,27 @@ export async function syncCursorPluginFiles(
       || (turn && activePluginTurns.size === 1 && activePluginTurns.has(turn));
     const canSweep = soleActiveTurn();
 
-    // Read previously published prefixes for this Box from persistent Host state (survives Host GC).
-    const publishedStore = await readJson(join(hostDataDir, 'plugin-skills', 'box-published.json'), { version: 1, boxes: {} });
+    const publishedStorePath = join(resolvedState, 'box-published.json');
+    const publishedStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
     const knownForBox = new Set(Array.isArray(publishedStore.boxes?.[boxKey]) ? publishedStore.boxes[boxKey] : []);
+    const verifiedForBox = verifiedPrefixesByBox.get(box);
+    const unverifiedPrefixes = forceVerify || !verifiedForBox
+      ? activePrefixes
+      : activePrefixes.filter(prefix => !verifiedForBox.has(prefix));
+    const activePrefixSet = new Set(activePrefixes);
+    const hasPotentialRetired = canSweep
+      && Date.now() >= cleanupRetryAt
+      && [...knownForBox].some(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !activePrefixSet.has(name));
 
-    if (!files.length && (!canSweep || knownForBox.size === 0)) return paths;
+    if (unverifiedPrefixes.length === 0 && !hasPotentialRetired) {
+      return paths;
+    }
+
+    const unverifiedSet = new Set(unverifiedPrefixes);
+    const filesToCheck = files.filter(file => unverifiedSet.has(file.prefix));
 
     const [ctx, cancel] = library.createContext().withCancel();
-    const timer = setTimeout(() => cancel(new Error('Cursor plugin synchronization timed out')), files.length ? 120_000 : 10_000);
+    const timer = setTimeout(() => cancel(new Error('Cursor plugin synchronization timed out')), filesToCheck.length ? 120_000 : 10_000);
     const { shellExecutorResource, buildHostShellArgs } = library.getComputerRecoveryBindings();
     let shell;
     const run = async command => {
@@ -580,20 +674,23 @@ export async function syncCursorPluginFiles(
     };
 
     try {
-      if (files.length) {
-        // Record intent before uploading so interrupted uploads are still tracked for reclamation.
-        await mutateBoxPublished(hostDataDir, boxes => {
-          const next = new Set(Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []);
-          for (const prefix of activePrefixes) next.add(prefix);
-          boxes[boxKey] = [...next].sort();
-        });
+      if (filesToCheck.length) {
+        const needsPublishedRecord = unverifiedPrefixes.some(prefix => !knownForBox.has(prefix));
+        if (needsPublishedRecord) {
+          // Record intent before uploading so interrupted uploads are still tracked for reclamation.
+          await mutateBoxPublished(resolvedState, boxes => {
+            const next = new Set(Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []);
+            for (const prefix of unverifiedPrefixes) next.add(prefix);
+            boxes[boxKey] = [...next].sort();
+          });
+        }
         const connection = await box.ensureReady(ctx, options.getAgentId?.());
         shell = connection.remoteAccessor.get(shellExecutorResource);
         await run(`python3 -c ${quote(ensureRootDir)} ${quote(BOX_PLUGINS_ROOT)}`);
         const manifestName = `.manifest-${randomUUID()}.json`;
         const manifestPayload = {
-          files: files.map(({ boxRelativePath, sha256 }) => ({ path: boxRelativePath, sha256 })),
-          prefixes: activePrefixes,
+          files: filesToCheck.map(({ boxRelativePath, sha256 }) => ({ path: boxRelativePath, sha256 })),
+          prefixes: unverifiedPrefixes,
         };
         await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${manifestName}`, Buffer.from(JSON.stringify(manifestPayload)));
         const checkResult = JSON.parse(await run(
@@ -601,7 +698,7 @@ export async function syncCursorPluginFiles(
         ));
         const missing = new Set(Array.isArray(checkResult?.missing) ? checkResult.missing : []);
         const prefixesToSeal = new Set(Array.isArray(checkResult?.unsealed) ? checkResult.unsealed : []);
-        for (const file of files) {
+        for (const file of filesToCheck) {
           if (!missing.has(file.boxRelativePath)) continue;
           const bytes = await readVerifiedHostFile(file.hostInstallPath, file.relativePath, file.sha256);
           const stagingName = `.upload-${randomUUID()}`;
@@ -615,18 +712,24 @@ export async function syncCursorPluginFiles(
         if (prefixesToSeal.size) {
           await run(`python3 -c ${quote(sealPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify([...prefixesToSeal]))}`);
         }
+        let verified = verifiedPrefixesByBox.get(box);
+        if (!verified) {
+          verified = new Set();
+          verifiedPrefixesByBox.set(box, verified);
+        }
+        for (const prefix of unverifiedPrefixes) verified.add(prefix);
       }
 
-      if (canSweep && Date.now() >= cleanupRetryAt) {
+      if (hasPotentialRetired) {
         const runSweep = async () => {
           const latest = await readJson(manifestPath, { plugins: [] });
-          const currentStore = await readJson(join(hostDataDir, 'plugin-skills', 'box-published.json'), { version: 1, boxes: {} });
+          const currentStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
           const publishedForBox = Array.isArray(currentStore.boxes?.[boxKey]) ? currentStore.boxes[boxKey] : [];
           const keep = new Set([
             ...activePrefixes,
             ...(latest.plugins ?? []).map(p => `${p.id}-${String(p.revision).slice(0, 12)}`),
           ]);
-          const retired = publishedForBox.filter(name => /^[a-z][a-z0-9-]{0,63}-[0-9a-f]{12}$/.test(name) && !keep.has(name));
+          const retired = publishedForBox.filter(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !keep.has(name));
           if (!retired.length) return;
           if (!soleActiveTurn()) return;
           if (!shell) {
@@ -641,7 +744,11 @@ export async function syncCursorPluginFiles(
           await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${retireManifestName}`, Buffer.from(JSON.stringify(retired)));
           await run(`python3 -c ${quote(removeRetiredFromManifest)} ${quote(BOX_PLUGINS_ROOT)} ${quote(retireManifestName)}`);
           const retiredSet = new Set(retired);
-          await mutateBoxPublished(hostDataDir, boxes => {
+          const verified = verifiedPrefixesByBox.get(box);
+          if (verified) {
+            for (const name of retired) verified.delete(name);
+          }
+          await mutateBoxPublished(resolvedState, boxes => {
             const remaining = (Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []).filter(name => !retiredSet.has(name));
             if (remaining.length) boxes[boxKey] = remaining;
             else delete boxes[boxKey];
@@ -664,38 +771,79 @@ export async function syncCursorPluginFiles(
   return pending;
 }
 
+const emptySkillCache = () => ({ fetchedAt: Date.now(), currentUserId: null, skills: [], authBlocked: [] });
+
+async function readManifestWithFallback(hostDataDir, resolvedState, pinned) {
+  const manifestPath = join(resolvedState, 'cursor-plugins-manifest.json');
+  if (pinned) {
+    const revKeys = (pinned.plugins ?? [])
+      .filter(p => p?.id && p?.revision)
+      .map(p => `${p.id}/${String(p.revision).slice(0, 12)}`);
+    if (!revKeys.length || await allRevisionDirsExist(hostDataDir, revKeys)) {
+      return pinned;
+    }
+  }
+  return await readJson(manifestPath, { plugins: [] });
+}
+
 /**
  * Pin ONE single-generation plugin snapshot (skillCache + Box paths) per turn.
  * Repeated resolveRules() calls in the same turn return the pinned snapshot instead of overwriting it.
+ * Plugin sync is best-effort: if leasing or Box sync fails, logs the error, releases any leases,
+ * hides plugin skills for this turn, and allows the Bot turn to proceed normally.
  */
 export async function prepareTurnCursorPlugins(
   options,
   library,
-  { host = defaultHostDataDir(), env = process.env } = {},
+  {
+    host = defaultHostDataDir(),
+    dataDir,
+    stateDir,
+    env = process.env,
+    log = console.warn,
+  } = {},
 ) {
   const turn = pluginTurn.getStore();
+  const hostDataDir = resolve(host);
+  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir, env });
   if (turn && activePluginTurns.has(turn)) {
     if (turn.cursorPluginsPreparing) return turn.cursorPluginsPreparing;
-    const hostDataDir = resolve(host);
     turn.cursorPluginsPreparing = (async () => {
-      const manifest = currentPinnedPluginManifest()
-        ?? await readJson(join(hostDataDir, 'plugin-skills', 'cursor-plugins-manifest.json'), { plugins: [] });
-      const index = manifest.skillCache ?? await readJson(join(hostDataDir, 'plugin-skills', 'cache.json'), null);
-      const paths = await syncCursorPluginFiles(options, library, { host: hostDataDir, env, turn, manifest });
-      turn.cursorPlugins = { index, paths, manifest };
-      return paths;
-    })().catch(async error => {
-      if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
-        const leased = turn.leasedHostRevisions;
-        const dir = turn.leasedHostDataDir;
-        turn.leasedHostRevisions = null;
-        turn.leasedHostDataDir = null;
-        await releaseHostLeases(dir, leased);
+      try {
+        const manifest = await readManifestWithFallback(hostDataDir, resolvedState, currentPinnedPluginManifest());
+        const index = manifest.skillCache ?? await readJson(join(hostDataDir, 'plugin-skills', 'cache.json'), null);
+        const paths = await syncCursorPluginFiles(options, library, {
+          host: hostDataDir,
+          dataDir,
+          stateDir: resolvedState,
+          env,
+          turn,
+          manifest,
+        });
+        turn.cursorPlugins = { index, paths, manifest };
+        return paths;
+      } catch (error) {
+        if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
+          const leased = turn.leasedHostRevisions;
+          const dir = turn.leasedHostDataDir;
+          const leaseState = turn.leasedStateDir;
+          turn.leasedHostRevisions = null;
+          turn.leasedHostDataDir = null;
+          turn.leasedStateDir = null;
+          await releaseHostLeases(dir, leased, { stateDir: leaseState, log });
+        }
+        log(`[cursor-plugins] skipping plugin skills for this turn: ${error.message}`);
+        const degraded = { index: emptySkillCache(), paths: new Map(), manifest: { plugins: [] } };
+        turn.cursorPlugins = degraded;
+        return degraded.paths;
       }
-      delete turn.cursorPluginsPreparing;
-      throw error;
-    });
+    })();
     return turn.cursorPluginsPreparing;
   }
-  return syncCursorPluginFiles(options, library, { host: resolve(host), env, turn });
+  try {
+    return await syncCursorPluginFiles(options, library, { host: hostDataDir, dataDir, stateDir: resolvedState, env, turn });
+  } catch (error) {
+    log(`[cursor-plugins] skipping plugin skills: ${error.message}`);
+    return new Map();
+  }
 }
