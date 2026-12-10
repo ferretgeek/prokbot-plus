@@ -274,6 +274,8 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-10)
      updates (host/server/public/skills.js), and runtime Runner
      (skillStore + agentState)/expandSkillReferences/Gateway/SSE filtering in
      host/runtime/skill-bot-access.mjs (recovered-host-execution.mjs, host.mjs).
+     Startup cleanup drops a private skill's scope only after its folder is
+     deleted, and logs instead of failing.
 
 8. Linux deployment, ARM64, backup and recovery
    - host/deploy.py and host/release/: one operator entry point for checks,
