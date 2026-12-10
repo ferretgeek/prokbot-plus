@@ -23,6 +23,12 @@ const HELP = `用法：node tools/host-admin.mjs <命令> [选项]
   model-catalog            列出接口提供的模型、思考强度与上下文长度
   model-set                测试并保存模型配置，等待 Host 应用
   pair                     生成一次性配对码（6 位，5 分钟有效）
+  cursor-plugin-list       列出已导入的 .cursor-plugin 插件
+  cursor-plugin-show       查看指定 .cursor-plugin 插件详情（--id）
+  cursor-plugin-install    从本地目录导入 .cursor-plugin 目录包（--dir，可选 --id / --disabled）
+  cursor-plugin-update     启停或回滚已导入的 .cursor-plugin 插件（--id，可选 --enabled / --restore）
+  cursor-plugin-remove     删除已导入的 .cursor-plugin 插件（--id）
+  cursor-plugin-sync       重新物化 .cursor-plugin 缓存并清理已退休版本
 
 model-catalog / model-set 选项
   --format <openai|openai-responses|anthropic>   接口格式（默认沿用当前配置）
@@ -42,6 +48,12 @@ const flags = {
   help: [], '--help': [], '-h': [], session: [], setup: [...passwordFlags, 'setup-key-file'],
   status: passwordFlags, 'model-show': passwordFlags, pair: passwordFlags, 'model-catalog': modelFlags,
   'model-set': [...modelFlags, 'effort', 'efforts', 'context', 'test-only'],
+  'cursor-plugin-list': passwordFlags,
+  'cursor-plugin-show': [...passwordFlags, 'id'],
+  'cursor-plugin-install': [...passwordFlags, 'dir', 'id', 'disabled'],
+  'cursor-plugin-update': [...passwordFlags, 'id', 'enabled', 'restore'],
+  'cursor-plugin-remove': [...passwordFlags, 'id'],
+  'cursor-plugin-sync': passwordFlags,
 };
 let options;
 const origin = (process.env.GROKBOT_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
@@ -51,7 +63,7 @@ class CliError extends Error {}
 function fail(message) { throw new CliError(message); }
 function parseOptions() {
   if (!Object.hasOwn(flags, command)) fail(`未知命令 ${command}\n\n${HELP}`);
-  const schema = Object.fromEntries(flags[command].map(name => [name, { type: name === 'test-only' ? 'boolean' : 'string' }]));
+  const schema = Object.fromEntries(flags[command].map(name => [name, { type: ['test-only', 'disabled'].includes(name) ? 'boolean' : 'string' }]));
   let parsed;
   try { parsed = parseArgs({ args, options: schema, tokens: true }); }
   catch (error) { fail(error.code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL' ? '不接受位置参数，请使用命令支持的选项' : error.message); }
@@ -84,6 +96,22 @@ function parseOptions() {
       fail('--efforts 需要以逗号分隔的有效思考强度，不能有空项或重复项');
     if (values.effort && values.effort !== 'default' && !levels.includes(values.effort)) fail('--effort 不在指定的 --efforts 中');
     values.efforts = levels;
+  }
+  if (['cursor-plugin-show', 'cursor-plugin-update', 'cursor-plugin-remove'].includes(command) && !values.id) {
+    fail('请用 --id 指定插件 ID');
+  }
+  if (values.id && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(values.id)) fail('--id 需要有效的小写插件 ID');
+  if (command === 'cursor-plugin-install' && !values.dir) fail('请用 --dir 指定本地 .cursor-plugin 目录');
+  if (values.dir && values.dir.includes('\0')) fail('--dir 需要有效的目录路径');
+  if (values.enabled !== undefined) {
+    if (!['true', 'false'].includes(values.enabled)) fail('--enabled 只接受 true 或 false');
+    values.enabled = values.enabled === 'true';
+  }
+  if (values.restore !== undefined && !/^(previous|[a-f0-9]{64})$/.test(values.restore)) {
+    fail('--restore 需要 previous 或完整的 64 位版本摘要');
+  }
+  if (command === 'cursor-plugin-update' && values.enabled === undefined && values.restore === undefined) {
+    fail('cursor-plugin-update 需要指定 --enabled 或 --restore');
   }
   return values;
 }
@@ -244,6 +272,43 @@ switch (command) {
     print({ ...pairing, hostUrl: publicUrl || origin });
     break;
   }
+  case 'cursor-plugin-list':
+    await login();
+    print(await api('/admin/api/cursor-plugins'));
+    break;
+  case 'cursor-plugin-show':
+    await login();
+    print(await api(`/admin/api/cursor-plugins/${options.id}`));
+    break;
+  case 'cursor-plugin-install': {
+    let pkg;
+    try {
+      const { readCursorPluginDirectory } = await import('../server/cursor-plugins.mjs');
+      pkg = await readCursorPluginDirectory(options.dir, { ...(options.id ? { id: options.id } : {}) });
+    } catch (error) { fail(`读取插件目录失败：${error.message}`); }
+    await login();
+    print(await api('/admin/api/cursor-plugins', 'POST', {
+      id: pkg.id,
+      enabled: !options.disabled,
+      files: pkg.files.map(({ path, encoding, content }) => ({ path, encoding, content })),
+    }));
+    break;
+  }
+  case 'cursor-plugin-update':
+    await login();
+    print(await api(`/admin/api/cursor-plugins/${options.id}`, 'PATCH', {
+      ...(options.enabled !== undefined ? { enabled: options.enabled } : {}),
+      ...(options.restore !== undefined ? { restore: options.restore } : {}),
+    }));
+    break;
+  case 'cursor-plugin-remove':
+    await login();
+    print(await api(`/admin/api/cursor-plugins/${options.id}`, 'DELETE'));
+    break;
+  case 'cursor-plugin-sync':
+    await login();
+    print(await api('/admin/api/cursor-plugins/sync', 'POST', {}));
+    break;
   case 'help': case '--help': case '-h':
     console.log(HELP);
     break;

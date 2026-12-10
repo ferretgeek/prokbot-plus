@@ -179,6 +179,24 @@ The full package format, runnable examples and OAuth examples are in [server/app
 
 Connected Apps in the client remains a Host-wide management view. The allowlist stays on this Host and is not exported. Imported app packages, built-in apps and local stdio services in `mcp.json` are unaffected. All Bots still share one Box; use separate Hosts to isolate files, networks or untrusted code.
 
+### Native `.cursor-plugin` packages (skills and subagents)
+
+Alongside `grokbot-app` JSON packages, the Host supports importing standard `.cursor-plugin` directory packages (`.cursor-plugin/plugin.json` with `skills/` and `agents/`, compatible with Cursor plugin repositories and local Git checkouts) through the admin API or CLI:
+
+- **Import a local directory or Git checkout via CLI** (stored in `host-data`, keeping current and previous versions per plugin for `--restore previous` rollback):
+
+  ```sh
+  node tools/host-admin.mjs cursor-plugin-install --dir /path/to/my-cursor-plugin
+  node tools/host-admin.mjs cursor-plugin-list
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --enabled false
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --restore previous
+  node tools/host-admin.mjs cursor-plugin-remove --id my-plugin
+  ```
+
+  Note: `--dir` reads a path on the machine running `host-admin.mjs`. When invoked through `deploy.py admin`, `--dir` resolves inside the `host` container; to import a directory from your host machine without copying it into the container, install `host/server` dependencies locally and run `GROKBOT_URL=<host-url> node host/tools/host-admin.mjs cursor-plugin-install --dir <local-dir>`, or POST the JSON package to `/admin/api/cursor-plugins`.
+- **Full directory tree preservation and hidden skills**: each enabled plugin is materialized intact under `host-data/plugins/cursor-plugins/<id>/<rev12>/` and indexed in `host-data/plugin-skills/cache.json` (locks, leases, and runtime state stay in `<GROKBOT_DATA_DIR>/cursor-plugins-state/`). Leaf skills with `disable-model-invocation: true` stay hidden from the model's auto-catalog and outside the 100-skill `workflows/` limit, while remaining accessible via `../<skill>/SKILL.md` relative navigation or absolute paths passed to subagents. Same-machine deployments with `compose.memory.yaml` use the read-only mount directly; remote or unmounted Boxes sync a checksum-verified read-only mirror at `/home/box/.grokbot-plugins/<id>-<rev12>/` (`0555` dirs / `0444` files, skipping re-hashing on already-verified revisions, and degrading gracefully to no plugin skills if Box sync fails).
+- **Plugin subagents**: `agents/*.md` files declared in `plugin.json` are registered generically for every Bot on the Host (inheriting the parent Bot's model route and never overriding built-in subagents such as `executor`); roles declaring `permissionMode: readonly` or `readonly: true` run in readonly mode with a strict read-only tool allowlist (excluding `Shell`, MCP calls, and file-transfer/write tools). Import skips `.git` and `node_modules` and rejects symlinks or invalid permission declarations.
+
 <a id="common-remote-mcp-urls"></a>
 ### Common remote MCP URLs
 

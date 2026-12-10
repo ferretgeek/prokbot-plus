@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { withSkillDependencies } from './host-skills.mjs';
 import { prepareTurnSkills } from './skill-files.mjs';
+import { prepareTurnCursorPlugins } from './cursor-plugin-files.mjs';
 import { syncTurnAttachments } from './host-attachments.mjs';
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -68,6 +69,7 @@ export function withLocalLibraryRunner(BaseRunner, library) {
       super({ ...options, skillStore: store, requestContext: { ...context,
         resolveRules: async () => {
           await prepareTurnSkills(options, library);
+          this.skillStore?.setPluginExecutionPaths?.(await prepareTurnCursorPlugins(options, library));
           return [
             ...(await context.resolveRules() ?? []),
             ...await libraryRulesForTurn(options, library),

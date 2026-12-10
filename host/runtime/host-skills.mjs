@@ -1,6 +1,9 @@
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { currentManagedSkills, refreshManagedSkills } from './skill-files.mjs';
+import { currentCursorPlugins } from './cursor-plugin-files.mjs';
+
+const defaultHostData = () => process.env.SAND_DATA_ROOT ?? join(process.env.GROKBOT_STATE_DIR ?? '/research/state', 'host-data');
 
 export async function startLocalManagedSkills(context) {
   let snapshot, disposed = false, pending = Promise.resolve();
@@ -23,18 +26,46 @@ export async function startLocalManagedSkills(context) {
 }
 
 /** Each Runner filters its own skill catalog with the tools assembled for that turn. */
-export function withSkillDependencies(store, data = process.env.GROKBOT_DATA_DIR) {
+export function withSkillDependencies(store, dataOrOptions = process.env.GROKBOT_DATA_DIR) {
   if (!store) return store;
-  let tools = new Set();
+  const data = dataOrOptions && typeof dataOrOptions === 'object' ? dataOrOptions.data : dataOrOptions;
+  const host = dataOrOptions && typeof dataOrOptions === 'object' && dataOrOptions.host
+    ? dataOrOptions.host
+    : defaultHostData();
+  let tools = new Set(), explicitPluginPaths = new Map();
   const json = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch (e) {
     if (e.code === 'ENOENT') return fallback; throw e;
   } };
+  function activePluginPaths() {
+    return currentCursorPlugins()?.paths ?? explicitPluginPaths;
+  }
+  function rewritePluginSkill(skill, pluginPaths = activePluginPaths()) {
+    if (!skill || skill.source !== 'plugin') return skill;
+    const hasTurnOverride = currentCursorPlugins() !== undefined;
+    if (!hasTurnOverride && !pluginPaths.size) return skill;
+    const entry = pluginPaths.get(skill.pluginId);
+    const localCursorRoot = resolve(join(host, 'plugins', 'cursor-plugins'));
+    const skillPath = resolve(skill.filePath);
+    if (!entry) return skillPath.startsWith(`${localCursorRoot}/`) ? null : skill;
+    const hostRoot = resolve(entry.hostInstallPath);
+    if (!skillPath.startsWith(`${hostRoot}/`)) return null;
+    if (entry.boxInstallPath === hostRoot) return skill;
+    return { ...skill, filePath: `${entry.boxInstallPath}/${skillPath.slice(hostRoot.length + 1)}` };
+  }
+  function pinnedStore() {
+    const managed = currentManagedSkills();
+    const plugins = currentCursorPlugins();
+    const descriptors = {};
+    if (managed) descriptors.readManagedSkillsIndex = { value: () => managed.index };
+    if (plugins?.index) descriptors.readPluginSkillsIndex = { value: () => plugins.index };
+    return Object.keys(descriptors).length ? Object.create(store, descriptors) : store;
+  }
   function list() {
     const managed = currentManagedSkills();
-    if (!managed) return store.list();
+    const pluginPaths = activePluginPaths();
+    const view = pinnedStore();
+    if (!managed) return view.list().map(skill => rewritePluginSkill(skill, pluginPaths)).filter(Boolean);
     const { index, paths } = managed;
-    // Let the original store apply its precedence rules using the pinned index.
-    const view = Object.create(store, { readManagedSkillsIndex: { value: () => index } });
     const dependencies = new Map(index.skills.map(skill => [skill.id, skill.requiresTools ?? []]));
     const enabled = new Set(tools);
     const connectors = json(join(data, 'connectors/catalog.json'), { connectors: [] });
@@ -44,11 +75,14 @@ export function withSkillDependencies(store, data = process.env.GROKBOT_DATA_DIR
     }
     return view.list().filter(skill => skill.source !== 'managed' ||
       (paths.has(skill.id) && dependencies.get(skill.id).every(name => enabled.has(name))))
-      .map(skill => skill.source === 'managed' ? { ...skill, filePath: paths.get(skill.id) } : skill);
+      .map(skill => skill.source === 'managed' ? { ...skill, filePath: paths.get(skill.id) } : rewritePluginSkill(skill, pluginPaths))
+      .filter(Boolean);
   }
   return new Proxy(store, { get(target, key) {
     if (key === 'setAvailableTools') return names => { tools = new Set(names); };
+    if (key === 'setPluginExecutionPaths') return value => { explicitPluginPaths = value ?? new Map(); };
     if (key === 'list') return list;
+    if (key === 'get') return id => rewritePluginSkill(pinnedStore().get(id));
     const value = Reflect.get(target, key); return typeof value === 'function' ? value.bind(target) : value;
   } });
 }
