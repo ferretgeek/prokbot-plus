@@ -1,8 +1,8 @@
 {
   "source": "dist/electron-main/main-app.cjs",
-  "sourceSha256": "f4f32da0c3a90de3ff5945c0785aea3af3331a5803227d407615dbd3cdca7d27",
-  "sha256": "48d522ceaa2e43a5ff23eda73ebb1b09d6ca27c201df09bd3d99ad12df8bb8f4",
-  "byteOffset": 3805521,
+  "sourceSha256": "d8b4b907fe8c1a9864e3ea736c1e9c2a3c348eed12ec99e15adfb4fb7f8c7cac",
+  "sha256": "9ec4de20254cea2d9ff1ae3d2023760f08db14267717650329509eab7b37b1d9",
+  "byteOffset": 3805681,
   "byteLength": 4522,
   "exportName": "_U"
 }

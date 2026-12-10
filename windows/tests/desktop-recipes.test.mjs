@@ -62,9 +62,9 @@ test('every extension source is carried verbatim by a recipe', async () => {
     }
   }
   const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.10.1 update-view must render inside the imported settings section, not focus wrapper t');
+  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.10.2 update-view must render inside the imported settings section, not focus wrapper t');
   const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.10.1 computer-view must preserve official bot-computer anchorId');
+  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.10.2 computer-view must preserve official bot-computer anchorId');
   for (const target of Object.keys(PLATFORM_CHUNKS)) {
     const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
     const computerSpec = spec.find(entry => entry.path.endsWith(chunks.computerView));
@@ -79,8 +79,8 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountSection));
     assert.ok(accountSpec?.edits.some(edit => /^\((de|ue)=\(0,\$\.jsx\)\(GrokHostConnection,\{\}\),$/.test(edit.text ?? '')),
       `${target}: account card must offer the Host connection instead of adding a cloud account`);
-    // Imports by exported name must come from the build's own shared module. 1.10.1 minifies the
-    // five renderers alike (the 1.10.0 macOS arm64 renderer had its own names).
+    // Imports by exported name must come from the build's own shared module. 1.10.1 and 1.10.2
+    // minify the five renderers alike (the 1.10.0 macOS arm64 renderer had its own names).
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
     const expected = ['ay as GrokButton', 'Rh as GrokToggle', 'gv as GrokDialog', 'My as GrokType'];
     for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
