@@ -13,6 +13,8 @@ const { ConnectorMcp, isStaleSessionError } = dependencies
   ? await import("../server/connectors-mcp.mjs")
   : {};
 const { Connectors } = dependencies ? await import("../server/connectors.mjs") : {};
+const { cursorPluginNumericId, numericId } = dependencies ? await import("../server/connectors-store.mjs") : {};
+const { CursorPlugins } = dependencies ? await import("../server/cursor-plugins.mjs") : {};
 const { Applications, BUILDER_ID } = dependencies ? await import("../server/applications.mjs") : {};
 const { Plugins } = dependencies ? await import("../server/plugins.mjs") : {};
 const { Skills } = dependencies ? await import("../server/skills.mjs") : {};
@@ -1056,4 +1058,77 @@ test("built-in app-builder surfaces controlled 4xx HttpError messages while fall
     assert.equal(res.isError, true);
     assert.equal(res.content[0].text, GENERIC_CALL_ERROR);
   }
+});
+
+test("Connectors projects .cursor-plugin without ID collision, MCP leakage, or unguarded MCP actions", { skip: !dependencies }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "grokbot-connectors-cursor-plugin-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cursorPlugins = await new CursorPlugins(dir, { hostDataDir: join(dir, "host-data") }).load();
+  const connectors = await new Connectors(dir, { cursorPlugins }).load();
+  t.after(async () => { await connectors.close(); await cursorPlugins.close(); });
+
+  await connectors.store.save({
+    id: "demo-kit", name: "Demo Connector", description: "Same string ID connector",
+    url: "https://mcp.example.invalid/demo", transport: "streamable-http", auth: { type: "none" }, enabled: true,
+  });
+  await connectors.authorize("demo-kit", {}, "http://127.0.0.1:8000", { kind: "admin" });
+  await cursorPlugins.publish({
+    files: [
+      { path: ".cursor-plugin/plugin.json", encoding: "utf8", content: JSON.stringify({ name: "demo-kit", displayName: "Demo Cursor Plugin", version: "1.0.0", description: "Zero-connector plugin" }) },
+      { path: "skills/visible-skill/SKILL.md", encoding: "utf8", content: "---\nname: visible-skill\ndescription: Public skill.\n---\n\n# Visible\n" },
+      { path: "skills/a-hidden-skill/SKILL.md", encoding: "utf8", content: "---\nname: a-hidden-skill\ndescription: Hidden skill.\ndisable-model-invocation: true\n---\n\n# Hidden\n" },
+      { path: "agents/helper-agent.md", encoding: "utf8", content: "---\nname: helper-agent\ndescription: Helper subagent.\nreadonly: true\n---\n\n# Helper\n" },
+    ],
+  });
+
+  const connId = numericId("demo-kit"), cursorId = cursorPluginNumericId("demo-kit");
+  assert.notEqual(connId, cursorId);
+  const catalog = connectors.catalog();
+  const cursorEntry = catalog.find((c) => c.id === cursorId);
+  assert.equal(catalog.find((c) => c.id === connId)?.connectors.length, 1);
+  assert.deepEqual(cursorEntry?.connectors, []);
+  assert.deepEqual(cursorEntry?.fields, []);
+  assert.deepEqual(cursorEntry?.skills.map((s) => s.name), ["visible-skill", "a-hidden-skill"]);
+  assert.ok(connectors.effective().some((e) => e.pluginId === connId && e.isEnabled));
+  assert.ok(connectors.effective().some((e) => e.pluginId === cursorId && e.isEnabled));
+
+  // Zero leakage into MCP state, runtime, instructions, bot-access, list-tools, call
+  assert.deepEqual(connectors.state().servers.map((s) => s.id), [connId]);
+  assert.deepEqual(Object.keys(connectors.runtime().config.mcpServers), ["host-demo-kit"]);
+  assert.deepEqual(connectors.runtime().display.servers.map((s) => s.id), [connId]);
+  assert.deepEqual(Object.keys(await connectors.internal("instructions")), ["host-demo-kit"]);
+  assert.equal((await connectors.internal("bot-access", { agentId: "bot-1" })).plugins.includes(cursorId), false);
+  await assert.rejects(connectors.internal("list-tools", { identifiers: [cursorId] }), (e) => e instanceof HttpError && e.status === 404);
+  await assert.rejects(connectors.internal("call", { serverIdentifier: cursorId, toolName: "ping", args: {} }), (e) => e instanceof HttpError && e.status === 404);
+
+  // Reversible client toggle updates installed only, leaves admin enabled and same-ID connector untouched
+  assert.equal((await connectors.original("uninstallMcpPlugin", { pluginId: cursorId })).removed, true);
+  assert.equal(cursorPlugins.get("demo-kit").enabled, true);
+  assert.equal(cursorPlugins.get("demo-kit").installed, false);
+  assert.equal(connectors.store.find("demo-kit").installed, true);
+  assert.equal(connectors.catalog().some((c) => c.id === cursorId), true);
+  assert.equal(connectors.effective().some((e) => e.pluginId === cursorId), false);
+  assert.equal(connectors.effective().some((e) => e.pluginId === connId), true);
+  await connectors.original("updateMcpPluginInstall", { pluginId: "cursor-plugin:demo-kit", values: {} });
+  assert.equal(cursorPlugins.get("demo-kit").enabled, true);
+  assert.equal(cursorPlugins.get("demo-kit").installed, true);
+
+  let mcpTouched = false;
+  connectors.mcp.tools = async () => { mcpTouched = true; return []; };
+  for (const [method, args] of [
+    ["authenticateMcpServer", { serverId: cursorId }], ["listMcpServerTools", { serverId: cursorId }],
+    ["toggleMcpToolDisabled", { serverId: cursorId, toolName: "x" }], ["setMcpCustomInstructions", { serverId: cursorId, instructions: "hi" }],
+    ["removeMcpServer", { serverId: cursorId }], ["removeMcpAccount", { serverId: cursorId }], ["renameMcpAccount", { serverId: cursorId, newAccountKey: "alt" }],
+  ]) {
+    await assert.rejects(connectors.original(method, args), (e) => e instanceof HttpError && e.status === 400);
+  }
+  assert.equal(mcpTouched, false);
+
+  // Admin disable removes package from catalog/effective and rejects client mutations with 404
+  await cursorPlugins.update("demo-kit", { enabled: false });
+  assert.equal(connectors.catalog().some((c) => c.id === cursorId), false);
+  assert.equal(connectors.effective().some((e) => e.pluginId === cursorId), false);
+  await assert.rejects(connectors.original("installMcpEntry", { entryId: cursorId, values: {} }), (e) => e instanceof HttpError && e.status === 404);
+  await assert.rejects(connectors.original("uninstallMcpPlugin", { pluginId: cursorId }), (e) => e instanceof HttpError && e.status === 404);
+  assert.equal(cursorPlugins.get("demo-kit").enabled, false);
 });

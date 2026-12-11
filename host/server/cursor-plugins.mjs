@@ -5,6 +5,7 @@ import { dirname, join, posix, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
 import { JsonStore, readJson } from './storage.mjs';
 import { check } from './security.mjs';
+import { cursorPluginNumericId } from './connectors-store.mjs';
 import { digest, packagePath, validateFiles, textField } from './package-files.mjs';
 
 export const CURSOR_PLUGIN_MAX_FILES = 4096;
@@ -637,7 +638,7 @@ export async function readActiveLeasedRevisions(stateDir) {
   return active;
 }
 
-function summarizePackage(pkg, { enabled, current, previous, versions, installPath } = {}) {
+function summarizePackage(pkg, { enabled, installed, current, previous, versions, installPath } = {}) {
   return {
     id: pkg.id,
     name: pkg.name,
@@ -646,6 +647,7 @@ function summarizePackage(pkg, { enabled, current, previous, versions, installPa
     description: pkg.description,
     source: 'api',
     enabled: enabled ?? true,
+    installed: installed ?? true,
     current: current ?? pkg.revision,
     ...(previous ? { previous } : {}),
     ...(versions ? { versions } : {}),
@@ -694,7 +696,7 @@ export async function materializeCursorPlugins(
   const activePackages = [];
 
   for (const item of catalog.plugins ?? []) {
-    if (!item.enabled) continue;
+    if (!item.enabled || item.installed === false) continue;
     const versionEntry = (item.versions ?? []).find(entry => entry.id === item.current);
     if (!versionEntry?.package) continue;
     activePackages.push({ ...versionEntry.package, source: 'api' });
@@ -919,6 +921,7 @@ export class CursorPlugins {
     return this.store.value.plugins
       .map(item => summarizePackage(this.package(item.id), {
         enabled: item.enabled,
+        installed: item.installed !== false,
         current: item.current,
         previous: item.previous,
         versions: item.versions.map(({ id, at, package: entry }) => ({ id, at, version: entry.version })),
@@ -933,6 +936,7 @@ export class CursorPlugins {
     const installed = (this.lastSnapshot.plugins ?? []).find(entry => entry.id === id);
     return summarizePackage(pkg, {
       enabled: item.enabled,
+      installed: item.installed !== false,
       current: item.current,
       previous: item.previous,
       versions: item.versions.map(({ id: rev, at, package: entry }) => ({ id: rev, at, version: entry.version })),
@@ -944,7 +948,11 @@ export class CursorPlugins {
     const pkg = validateCursorPluginPackage(input);
     const existing = this.store.value.plugins.find(item => item.id === pkg.id);
     return {
-      ...summarizePackage(pkg, { enabled: existing?.enabled ?? true, previous: existing?.current }),
+      ...summarizePackage(pkg, {
+        enabled: existing?.enabled ?? true,
+        installed: existing ? existing.installed !== false : true,
+        previous: existing?.current,
+      }),
       fileCount: pkg.files.length,
       files: pkg.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
     };
@@ -954,14 +962,22 @@ export class CursorPlugins {
     return this.serialize(async () => {
       const pkg = validateCursorPluginPackage(input);
       const enabled = input.enabled !== false;
+      const installed = input.installed !== false;
       await this.store.mutate(state => {
         let item = state.plugins.find(entry => entry.id === pkg.id);
         if (!item) {
           check(state.plugins.length < CURSOR_PLUGIN_MAX_COUNT, 400, 'Too many Cursor plugins');
-          item = { id: pkg.id, enabled, versions: [] };
+          check(
+            !state.plugins.some(entry => cursorPluginNumericId(entry.id) === cursorPluginNumericId(pkg.id)),
+            409,
+            'Cursor plugin numeric ID conflict',
+          );
+          item = { id: pkg.id, enabled, installed, versions: [] };
           state.plugins.push(item);
-        } else if (typeof input.enabled === 'boolean') {
-          item.enabled = input.enabled;
+        } else {
+          if (typeof input.enabled === 'boolean') item.enabled = input.enabled;
+          if (typeof input.installed === 'boolean') item.installed = input.installed;
+          else if (item.installed === undefined) item.installed = true;
         }
         if (!item.versions.some(entry => entry.id === pkg.revision)) {
           item.versions.push({ id: pkg.revision, at: Date.now(), package: pkg });
@@ -986,6 +1002,7 @@ export class CursorPlugins {
       check(input && typeof input === 'object' && !Array.isArray(input), 400, 'Invalid Cursor plugin update');
       const previous = this.item(id);
       check(input.enabled === undefined || typeof input.enabled === 'boolean', 400, 'Invalid plugin state');
+      check(input.installed === undefined || typeof input.installed === 'boolean', 400, 'Invalid plugin state');
       let revision = previous.current;
       if (input.restore) {
         revision = input.restore === 'previous' ? previous.previous : input.restore;
@@ -999,6 +1016,7 @@ export class CursorPlugins {
           item.current = revision;
         }
         if (input.enabled !== undefined) item.enabled = input.enabled;
+        if (input.installed !== undefined) item.installed = input.installed;
         pruneItemVersions(item);
       });
       this.lastSnapshot = await materializeCursorPlugins(this.dataDir, this.hostDataDir, {

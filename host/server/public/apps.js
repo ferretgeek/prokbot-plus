@@ -3,6 +3,7 @@ import { $, node, item, badge, menu, empty, button, toggle, confirmAction, dialo
 import { icon } from './icons.js';
 import { createConnectorForm } from './connector-form.js';
 import { appCopy, createAppPackage } from './app-package.js';
+import { createCursorPlugins } from './cursor-plugins.js';
 
 const statusNames = { connected: '已授权', needs_auth: '需要授权', disconnected: '未连接', error: '连接错误' };
 
@@ -26,6 +27,7 @@ export function createApps(context) {
   const authorizeDialog = dialog($('#connector-authorize-dialog'));
   const editor = createConnectorForm({ ...context, onSave: load, getRedirectUri: () => redirectUri });
   const packages = createAppPackage({ ...context, onSave: load });
+  const cursorPlugins = createCursorPlugins(context);
 
   async function run(app, action) {
     const id = encodeURIComponent(app.id), name = appCopy(app.name), endpoint = `/admin/api/apps/${id}`;
@@ -118,11 +120,11 @@ export function createApps(context) {
     if (pending) return;
     pending = true;
     try {
-      const result = await api('/admin/api/apps'); redirectUri = result.redirectUri || '';
-      $('#connectors-error').hidden = true;
-      $('#connector-list').replaceChildren(...(result.apps.length ? result.apps.map(row) : [empty(t('还没有添加应用'))]));
-    } catch (error) { errorText('#connectors-error', error); }
-    finally { pending = false; }
+      await Promise.all([
+        api('/admin/api/apps').then(r => { redirectUri = r.redirectUri || ''; $('#connectors-error').hidden = true; $('#connector-list').replaceChildren(...(r.apps.length ? r.apps.map(row) : [empty(t('还没有添加应用'))])); }).catch(e => errorText('#connectors-error', e)),
+        cursorPlugins.load(),
+      ]);
+    } finally { pending = false; }
   }
   $('#app-import').onclick = () => packages.import();
   $('#add-connector').addEventListener('click', () => editor.open());
@@ -136,5 +138,5 @@ export function createApps(context) {
       } catch (error) { errorText('#connector-authorize-error', error); }
     });
   });
-  return { load, reset() { redirectUri = ''; authorizing = null; editor.reset(); packages.reset(); authorizeDialog.close(); $('#connector-list').replaceChildren(); } };
+  return { load, reset() { redirectUri = ''; authorizing = null; editor.reset(); packages.reset(); cursorPlugins.reset(); authorizeDialog.close(); $('#connector-list').replaceChildren(); } };
 }

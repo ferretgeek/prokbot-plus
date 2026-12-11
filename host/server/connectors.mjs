@@ -1,6 +1,6 @@
 import { mobileRpc } from "./connectors-mobile.mjs";
 export { mobileConnectorMethods } from "./connectors-mobile.mjs";
-import { ConnectorStore, isManagedRemote, numericId } from "./connectors-store.mjs";
+import { ConnectorStore, cursorPluginNumericId, cursorPluginSkills, isManagedRemote, numericId } from "./connectors-store.mjs";
 import { ConnectorOAuth } from "./connectors-oauth.mjs";
 import { ConnectorMcp } from "./connectors-mcp.mjs";
 import { probeRemoteMcp } from "./connectors-discovery.mjs";
@@ -25,9 +25,14 @@ export const connectorApiMethods = new Set([
 const identifier = (row) => `host-${row.id}`;
 const botAllowed = (row, bot) => !isManagedRemote(row) || row.allowedBotIds == null ||
   (typeof bot === "string" && Array.isArray(row.allowedBotIds) && row.allowedBotIds.includes(bot));
+const MCP_ONLY_METHODS = new Set([
+  "authenticateMcpServer", "listMcpServerTools", "toggleMcpToolDisabled",
+  "setMcpCustomInstructions", "removeMcpServer", "removeMcpAccount", "renameMcpAccount",
+]);
 export class Connectors {
   constructor(dataDir, options = {}) {
     this.store = new ConnectorStore(dataDir);
+    this.cursorPlugins = options.cursorPlugins ?? null;
     this.resolveDns = options.resolveDns;
     this.discoveryFetch = options.discoveryFetch;
     this.oauth = new ConnectorOAuth(this.store, {
@@ -56,6 +61,9 @@ export class Connectors {
   close() {
     return this.mcp.shutdown();
   }
+  listCursorPlugins() {
+    return this.cursorPlugins?.list() ?? [];
+  }
   catalog() {
     return this.store.data.connectors
       .filter((row) => row.enabled)
@@ -80,7 +88,11 @@ export class Connectors {
               },
             ]
           : [],
-      }));
+      }))
+      .concat(this.listCursorPlugins().filter((p) => p.enabled).map((p) => ({
+        id: cursorPluginNumericId(p.id), name: p.name, displayName: p.displayName || p.name,
+        description: p.description ?? "", category: "Host", connectors: [], skills: cursorPluginSkills(p), fields: [],
+      })));
   }
   effective() {
     return this.store.data.connectors
@@ -91,7 +103,11 @@ export class Connectors {
         displayName: row.name,
         installMode: "user",
         isEnabled: true,
-      }));
+      }))
+      .concat(this.listCursorPlugins().filter((p) => p.enabled && p.installed !== false).map((p) => ({
+        pluginId: cursorPluginNumericId(p.id), name: p.name, displayName: p.displayName || p.name,
+        installMode: "user", isEnabled: true,
+      })));
   }
   state() {
     return {
@@ -170,6 +186,23 @@ export class Connectors {
   resolve(id) {
     check(typeof id === "string", 400, "连接器 ID 无效");
     return this.store.find(id.startsWith("host-") ? id.slice(5) : id);
+  }
+  resolvePluginTarget(id) {
+    check(typeof id === "string", 400, "连接器 ID 无效");
+    const plugins = this.listCursorPlugins(), connectors = this.store.data.connectors;
+    if (id.startsWith("cursor-plugin:")) {
+      const plugin = plugins.find((p) => p.id === id.slice(14));
+      check(plugin, 404, "插件不存在");
+      return { kind: "cursor-plugin", plugin };
+    }
+    if (id.startsWith("host-")) return { kind: "connector", row: this.store.find(id.slice(5)) };
+    const hit = connectors.find((c) => numericId(c.id) === id);
+    if (hit) return { kind: "connector", row: hit };
+    const pNum = plugins.find((p) => cursorPluginNumericId(p.id) === id);
+    if (pNum) return { kind: "cursor-plugin", plugin: pNum };
+    const byId = connectors.find((c) => c.id === id);
+    if (byId) return { kind: "connector", row: byId };
+    check(false, 404, "连接器不存在");
   }
   async authorize(id, input, origin, actor) {
     const row = this.resolve(id);
@@ -321,9 +354,23 @@ export class Connectors {
         ? { dataUrl: args.url }
         : null;
     }
-    const row = this.resolve(
+    const target = this.resolvePluginTarget(
       args.serverId ?? args.entryId ?? args.pluginId ?? "",
     );
+    if (target.kind === "cursor-plugin") {
+      check(target.plugin.enabled, 404, "插件不存在");
+      if (method === "installMcpEntry" || method === "updateMcpPluginInstall") {
+        await this.cursorPlugins.update(target.plugin.id, { installed: true });
+        return this.state();
+      }
+      if (method === "uninstallMcpPlugin") {
+        await this.cursorPlugins.update(target.plugin.id, { installed: false });
+        return { removed: true, state: this.state() };
+      }
+      check(!MCP_ONLY_METHODS.has(method), 400, "Cursor 插件不包含 MCP 服务，不支持此操作");
+      check(false, 404, "连接器方法不存在");
+    }
+    const row = target.row;
     check(row.enabled, 404, "连接器不存在");
     if (method === "installMcpEntry" || method === "updateMcpPluginInstall") {
       if (row.pluginId && row.pluginRuntime !== "remote-mcp" && row.auth.type === "oauth2") {

@@ -24,6 +24,14 @@ export const numericId = (id) =>
       `0x${createHash("sha256").update(`host-connector:${id}`).digest("hex").slice(0, 7)}`,
     ) + 1n
   ).toString();
+// Disjoint numeric ID namespace for .cursor-plugin packages ([0x40000000, 0x4fffffff]),
+// separated from connector numericId ([1, 0x10000000]) and safe for signed int32.
+export const cursorPluginNumericId = (id) =>
+  (0x40000000n + BigInt(`0x${createHash("sha256").update(`cursor-plugin:${id}`).digest("hex").slice(0, 7)}`)).toString();
+export const cursorPluginSkills = (plugin) =>
+  [...(plugin.skills ?? [])]
+    .sort((a, b) => Number(Boolean(a.disableModelInvocation)) - Number(Boolean(b.disableModelInvocation)))
+    .map(({ id, name, description }) => ({ id, name, description: description ?? "" }));
 const text = (value, maximum, label) => {
   check(
     typeof value === "string" &&

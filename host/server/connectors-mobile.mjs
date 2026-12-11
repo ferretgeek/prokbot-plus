@@ -1,5 +1,5 @@
 import { check } from "./security.mjs";
-import { numericId } from "./connectors-store.mjs";
+import { cursorPluginNumericId, cursorPluginSkills, numericId } from "./connectors-store.mjs";
 
 export const mobileConnectorMethods = new Set([
   "ListMarketplaces",
@@ -60,15 +60,51 @@ export function mobilePlugin(row) {
     },
   };
 }
+export function mobileCursorPlugin(plugin) {
+  const versions = plugin.versions ?? [];
+  const timestamps = versions.map((v) => v.at).filter(Number.isFinite);
+  const current = versions.find((v) => v.id === plugin.current);
+  return {
+    id: cursorPluginNumericId(plugin.id),
+    name: plugin.name,
+    displayName: plugin.displayName || plugin.name,
+    description: plugin.description ?? "",
+    status: 1,
+    isPublished: false,
+    isDeprecated: false,
+    tags: [],
+    curatedCategoryKeys: ["Host"],
+    createdAt: String(timestamps.length ? Math.min(...timestamps) : 0),
+    updatedAt: String(current?.at ?? (timestamps.length ? Math.max(...timestamps) : 0)),
+    gitUrl: "",
+    fullRef: `cursor-plugin:${plugin.id}`,
+    skills: cursorPluginSkills(plugin),
+    subagents: [],
+    hooks: [],
+    rules: [],
+    commands: [],
+    mcpServers: [],
+    variables: { type: "object", properties: {}, required: [] },
+  };
+}
 export async function mobileRpc(service, method, args, origin, actor) {
   check(mobileConnectorMethods.has(method), 404, "连接器方法不存在");
   const all = service.store.data.connectors.filter((row) => row.enabled);
   const installed = all.filter((row) => row.installed);
+  const cursorPlugins = service.listCursorPlugins().filter((p) => p.enabled);
+  const rejectCursorMcp = (ids) => check(
+    !ids.some((id) => cursorPlugins.some((p) => cursorPluginNumericId(p.id) === String(id) || String(id) === `cursor-plugin:${p.id}`)),
+    400,
+    "Cursor 插件不包含 MCP 服务，不支持此操作",
+  );
   if (method === "ListMarketplaces") return { marketplaces: [] };
-  if (method === "GetPluginDetails")
-    return { plugin: mobilePlugin(service.resolve(String(args.pluginId))) };
+  if (method === "GetPluginDetails") {
+    const target = service.resolvePluginTarget(String(args.pluginId ?? ""));
+    check(target.kind === "cursor-plugin" ? target.plugin.enabled : target.row.enabled, 404, "插件不存在");
+    return { plugin: target.kind === "cursor-plugin" ? mobileCursorPlugin(target.plugin) : mobilePlugin(target.row) };
+  }
   if (method === "ListMarketplacePlugins")
-    return { plugins: all.map(mobilePlugin), hasMore: false };
+    return { plugins: [...all.map(mobilePlugin), ...cursorPlugins.map(mobileCursorPlugin)], hasMore: false };
   if (method === "ListPrivateMarketplacePlugins")
     return { plugins: [], hasMore: false };
   if (method === "GetEffectiveUserPlugins")
@@ -83,7 +119,14 @@ export async function mobileRpc(service, method, args, origin, actor) {
           row.pluginFields?.length ? row.pluginConfiguredKeys ?? [] : row.credential && ["bearer", "api-key"].includes(row.auth.type)
             ? ["secret"]
             : [],
-      })),
+      })).concat(cursorPlugins.filter((p) => p.installed !== false).map((p) => ({
+        plugin: mobileCursorPlugin(p),
+        isEnabled: true,
+        isTeamRequired: false,
+        installMode: "EFFECTIVE_PLUGIN_INSTALL_MODE_USER",
+        hasTeamConfiguredVariables: false,
+        configuredVariableKeys: [],
+      }))),
       marketplaces: [],
     };
   if (
@@ -100,7 +143,14 @@ export async function mobileRpc(service, method, args, origin, actor) {
     return {};
   }
   if (method === "UninstallUserPlugin") {
-    await service.disconnect(String(args.pluginId));
+    const target = service.resolvePluginTarget(String(args.pluginId ?? ""));
+    if (target.kind === "cursor-plugin") {
+      check(target.plugin.enabled, 404, "插件不存在");
+      await service.cursorPlugins.update(target.plugin.id, { installed: false });
+      return {};
+    }
+    check(target.row.enabled, 404, "连接器不存在");
+    await service.disconnect(target.row.id);
     return {};
   }
   if (method === "GetAvailableMcpServers")
@@ -136,7 +186,11 @@ export async function mobileRpc(service, method, args, origin, actor) {
         ],
       })),
     };
-  if (method === "ListSandMcpTools")
+  if (method === "ListSandMcpTools") {
+    if (args.serverIdentifiers !== undefined) {
+      check(Array.isArray(args.serverIdentifiers) && args.serverIdentifiers.length <= 100, 400, "服务列表无效");
+      rejectCursorMcp(args.serverIdentifiers);
+    }
     return {
       servers: await service.internal("list-tools", {
         identifiers: args.serverIdentifiers?.length
@@ -144,6 +198,7 @@ export async function mobileRpc(service, method, args, origin, actor) {
           : installed.map(identifier),
       }),
     };
+  }
   if (method === "ValidateMcpOAuthTokens") {
     const targets =
       args.targets ??
@@ -170,6 +225,7 @@ export async function mobileRpc(service, method, args, origin, actor) {
       400,
       "服务列表无效",
     );
+    rejectCursorMcp(args.serverIds);
     return {
       statuses: await Promise.all(
         args.serverIds.map(async (id) => {
@@ -191,6 +247,7 @@ export async function mobileRpc(service, method, args, origin, actor) {
     };
   }
   if (method === "DeleteMcpOAuthAccount") {
+    rejectCursorMcp([args.serverId]);
     await service.disconnect(String(args.serverId));
     return {};
   }

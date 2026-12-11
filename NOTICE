@@ -857,6 +857,22 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-11)
       (records the official 1.11.1 channels) and the tests that name the
       pinned versions.
 
+43. .cursor-plugin client UI projection and Host admin management UI.
+    - host/server/connectors-store.mjs, cursor-plugins.mjs, index.mjs,
+      connectors.mjs and connectors-mobile.mjs: assign a disjoint numeric ID
+      range (cursorPluginNumericId in [0x40000000, 0x4fffffff]), separate admin
+      enabled from client installed (materializing enabled && installed only and
+      hiding disabled packages from clients with HTTP 404), project
+      admin-enabled .cursor-plugin packages into desktop/web and mobile plugin
+      APIs as 0-connector cards (visible skills first, mobile subagents: [])
+      without leaking into MCP runtime paths, map client install/uninstall to
+      installed, and reject MCP-only methods with HTTP 400.
+    - host/server/public/cursor-plugins.js (new), apps.js, pages.css and
+      locales-en.js: add a bilingual Cursor plugins section inside the admin
+      Apps panel (list, collapsible details, admin toggle, client-removed badge
+      and re-add action, restore, resync, delete, directory/JSON import with
+      preview) plus unit and Playwright tests.
+
 Upstream ProkBot changes incorporated
 -------------------------------------
 

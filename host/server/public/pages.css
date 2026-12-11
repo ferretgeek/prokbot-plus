@@ -41,6 +41,13 @@
 .notification-row time { flex: none; white-space: nowrap; }
 .connector-tools summary { width: fit-content; color: var(--sand-text-accent-primary); font: var(--text-body2); cursor: pointer; }
 .connector-tools ul { margin: 6px 0 0; padding-left: 18px; color: var(--sand-text-secondary); font: var(--text-body2); }
+.cursor-plugin-path { font: 12px/16px var(--font-mono); overflow-wrap: anywhere; }
+.cursor-plugin-detail-list { max-height: 240px; overflow: auto; }
+.cursor-plugin-detail-item { margin-bottom: 4px; }
+.cursor-plugin-detail-item .badge { margin-left: 6px; vertical-align: middle; }
+.cursor-plugin-detail-name { color: var(--sand-text-primary); font-weight: var(--weight-medium); }
+.cursor-plugin-detail-desc { color: var(--sand-text-secondary); }
+.disclosure.boxed .cursor-plugin-detail-list { padding: 0 14px 12px 32px; }
 .connector-bot-access { gap: 10px; }
 .connector-bot-access legend { margin-bottom: 0; }
 .connector-bot-modes { display: flex; flex-wrap: wrap; gap: 8px 18px; }
