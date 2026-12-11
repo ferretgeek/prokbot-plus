@@ -1,18 +1,18 @@
 {
-  "version": "1.11.0",
+  "version": "1.11.1",
   "architecture": "arm64",
   "archive": {
-    "url": "https://downloads.cursor.com/grokbot/stable/01cdb5240ce35b5568f47d850ee95710c93903cf/linux/arm64/grok-bot_1.11.0_arm64.deb",
-    "bytes": 116759240,
-    "sha256": "8e8c0c691f9a4073c1317b2123403f51c4d5fa4de91c17eeb53238a2455ab851"
+    "url": "https://downloads.cursor.com/grokbot/stable/67ecf8bbbfe86f0920c3e9f52850c082312efed2/linux/arm64/grok-bot_1.11.1_arm64.deb",
+    "bytes": 116757348,
+    "sha256": "12a474242bb3ff56cec3846a98f41d7c803e02b7d363cfc53fd204a224a133e1"
   },
   "payload": {
     "name": "data.tar.xz",
-    "bytes": 116751108,
-    "sha256": "df98b6e24456c16d02f14b5365a4beb65b1d557af1a970f660e509bd3002f9c0"
+    "bytes": 116749220,
+    "sha256": "be47afd454f687f49dd51e09a47e7ce3df621de76346d0b3e1feb3c5b65edb73"
   },
   "exeSha256": "96e7f6a29c1b950873ebc847a771208b6a24655ff68da04cfbdfab0d1c6e415e",
-  "asarSha256": "7a603230d071ac40145f9b6dc9cf635102dad2dbedb285bdfb4827edff452fc3",
-  "asarHeaderSha256": "caad8b5b241bbc2f26782e7f479746931b7e481fa726bd191939b6201aa9ae51",
+  "asarSha256": "793789d97e1afe42ef6567605f5050d0e695e6e5cb15fec32c41f296ab14e047",
+  "asarHeaderSha256": "3cbd0d488b217a37e685844eb074439430939776a22e64c65245f0565e0aa5d2",
   "preloadSha256": "110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7"
 }
