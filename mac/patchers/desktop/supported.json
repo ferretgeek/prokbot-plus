@@ -1,13 +1,13 @@
 {
-  "version": "1.11.0",
+  "version": "1.11.1",
   "bundleId": "com.anysphere.sand",
   "architecture": "arm64",
   "archive": {
-    "url": "https://downloads.cursor.com/grokbot/stable/darwin-arm64/1.11.0/Grok_Bot_1.11.0.dmg",
-    "bytes": 165441075,
-    "sha256": "e5e067a5cc71123cd2832058c9cac7e5a23c05306e06b23486a7fdee1c6311e7"
+    "url": "https://downloads.cursor.com/grokbot/stable/darwin-arm64/1.11.1/Grok_Bot_1.11.1.dmg",
+    "bytes": 165453578,
+    "sha256": "b9f6587275f23a8626d1e55325296aaf1012a72fbaec06e96c36b97e321c8779"
   },
-  "asarSha256": "bb79f95fe1751e6d9929c30fc0812df9251f93e9f41906f938719ac8c48a0f93",
-  "frameworkSha256": "f9eb87219f8f494e96970f37c21c43429efbd447f8c5eca1c79e1e286ede4c36",
+  "asarSha256": "e586af806d749e131851832ea76639124a7a3e2445aaf7c25507cfbe62c53a14",
+  "frameworkSha256": "00bf30058195930313876a5ef1840fd0ce4741df16b559eda0413ca6d066ec48",
   "preloadSha256": "110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7"
 }
