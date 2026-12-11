@@ -181,8 +181,10 @@ Connected Apps in the client remains a Host-wide management view. The allowlist 
 
 ### Native `.cursor-plugin` packages (skills and subagents)
 
-Alongside `grokbot-app` JSON packages, the Host supports importing standard `.cursor-plugin` directory packages (`.cursor-plugin/plugin.json` with `skills/` and `agents/`, compatible with Cursor plugin repositories and local Git checkouts) through the admin API or CLI:
+Alongside `grokbot-app` JSON packages, the Host supports importing standard `.cursor-plugin` directory packages (`.cursor-plugin/plugin.json` with `skills/` and `agents/`, compatible with Cursor plugin repositories and local Git checkouts) through the admin page, admin API, or CLI:
 
+- **Host admin page UI**: under **Apps → Cursor plugins (.cursor-plugin)** on the admin page, you can inspect each plugin's version, short revision hash, enabled/disabled state, skill counts (distinguishing visible and hidden skills), subagent count and install path; expand collapsible skill lists (with `Hidden` badges) and subagent lists (with `Background` / `Read-only` badges); enable/disable, restore the previous version, resync, or delete plugins; and import from a local directory picker or JSON package with a preview confirmation dialog (automatically skipping `.git`, `node_modules`, and `.DS_Store`).
+- **Whole-package cards in clients**: imported `.cursor-plugin` packages appear as whole-package cards (0 MCP connectors + bundled skills, plus subagents on mobile) in desktop, web, and iOS clients under **Connected Apps → Manage Plugins & Skills → Installed**, without scattering into **Private skills** or entering any MCP server runtime paths; uninstalling or reconnecting from a client reversibly disables or re-enables the package and triggers materialization sync.
 - **Import a local directory or Git checkout via CLI** (stored in `host-data`, keeping current and previous versions per plugin for `--restore previous` rollback):
 
   ```sh

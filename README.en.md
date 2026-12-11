@@ -126,7 +126,7 @@ The [latest release](https://github.com/ferretgeek/prokbot-plus/releases/latest)
 
 ## Compared with official Grok Bot
 
-**Benefits**: you choose the models and providers; your data stays with you, and LAN-only use works; and there are a few extras, such as editing the system prompt, usage statistics, webhooks, your own apps, and backup and restore.
+**Benefits**: you choose the models and providers; your data stays with you, and LAN-only use works; and there are a few extras, such as editing the system prompt, usage statistics, webhooks, your own apps and `.cursor-plugin` packages, and backup and restore.
 
 **Costs**:
 

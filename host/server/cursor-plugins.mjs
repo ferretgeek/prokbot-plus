@@ -5,6 +5,7 @@ import { dirname, join, posix, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
 import { JsonStore, readJson } from './storage.mjs';
 import { check } from './security.mjs';
+import { cursorPluginNumericId } from './connectors-store.mjs';
 import { digest, packagePath, validateFiles, textField } from './package-files.mjs';
 
 export const CURSOR_PLUGIN_MAX_FILES = 4096;
@@ -958,6 +959,11 @@ export class CursorPlugins {
         let item = state.plugins.find(entry => entry.id === pkg.id);
         if (!item) {
           check(state.plugins.length < CURSOR_PLUGIN_MAX_COUNT, 400, 'Too many Cursor plugins');
+          check(
+            !state.plugins.some(entry => cursorPluginNumericId(entry.id) === cursorPluginNumericId(pkg.id)),
+            409,
+            'Cursor plugin numeric ID conflict',
+          );
           item = { id: pkg.id, enabled, versions: [] };
           state.plugins.push(item);
         } else if (typeof input.enabled === 'boolean') {

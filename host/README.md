@@ -181,8 +181,10 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
 
 ### 原生 `.cursor-plugin` 插件包（技能与子代理）
 
-除 `grokbot-app` JSON 应用包外，Host 还支持通过管理接口或命令行直接导入标准 `.cursor-plugin` 目录包（含 `.cursor-plugin/plugin.json`、`skills/`、`agents/` 等目录，兼容 Cursor 插件仓库及本地 Git 检出）：
+除 `grokbot-app` JSON 应用包外，Host 还支持通过管理页、管理接口或命令行直接导入标准 `.cursor-plugin` 目录包（含 `.cursor-plugin/plugin.json`、`skills/`、`agents/` 等目录，兼容 Cursor 插件仓库及本地 Git 检出）：
 
+- **Host 管理页可视化管理**：在管理页「应用」的「Cursor 插件（.cursor-plugin）」分区可以查看已导入插件的版本号、当前修订短哈希、启停状态、技能数（区分可见与隐藏技能）、子代理数与安装路径，折叠展开技能清单（带 `隐藏` 标记）与子代理清单（带 `后台` / `只读` 标记），并直接执行启停、恢复上一版、重新同步、删除，以及通过浏览器目录选择器或 JSON 文件预览后导入（自动忽略 `.git`、`node_modules` 和 `.DS_Store`）。
+- **客户端整包卡片展示**：已导入的 `.cursor-plugin` 会以 0 个连接器 + 附带技能（移动端含子代理）的整包卡片出现在桌面端、网页版和 iOS 客户端的「连接应用 → 管理插件和技能 → 已安装」中，不拆散污染「私有技能」列表，也不会进入任何 MCP 服务运行时路径；在客户端停用或重新连接可逆地关闭或启用该插件并触发物化同步。
 - **通过 CLI 或管理接口导入**（按版本保存在 `host-data`，每个插件保留当前和上一版本支持 `--restore previous` 回滚）：
 
   ```sh

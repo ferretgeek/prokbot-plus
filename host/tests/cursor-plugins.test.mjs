@@ -24,6 +24,7 @@ import {
   withCursorPluginLeaseLock,
 } from '../server/cursor-plugins.mjs';
 import { cursorPluginAdmin } from '../server/cursor-plugins-api.mjs';
+import { cursorPluginNumericId, numericId } from '../server/connectors-store.mjs';
 import { HttpError, sendJson } from '../server/security.mjs';
 import {
   acquireHostLeases,
@@ -1196,4 +1197,72 @@ test('pinned Host seed loads materialized plugin-skills/cache.json via real File
   const surfaced = originalBindings.toAgentSkills(allSkills);
   assert.equal(surfaced.some(skill => skill.fullPath.endsWith('/skills/entry-flow/SKILL.md')), true);
   assert.equal(surfaced.some(skill => skill.fullPath.endsWith('/skills/hidden-leaf/SKILL.md')), false);
+});
+
+test('createSelfHostServer projects 0-connector multi-skill .cursor-plugin to desktop and mobile APIs with reversible toggle', { skip: !hasServerDeps }, async t => {
+  for (const id of ['demo-kit', 'pstack', 'app-builder', 'z-99']) {
+    const c = BigInt(numericId(id)), p = BigInt(cursorPluginNumericId(id));
+    assert.ok(c >= 1n && c <= 0x10000000n && p >= 0x40000000n && p <= 0x4fffffffn && c !== p);
+  }
+  const { createSelfHostServer } = await import('../server/index.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'prokbot-cursor-e2e-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data'), hostDataDir = join(root, 'host-data');
+  const files = [
+    { path: '.cursor-plugin/plugin.json', encoding: 'utf8', content: JSON.stringify({ name: 'pstack-suite', displayName: 'PStack Suite', version: '2.1.0', description: 'Whole-package skills and subagents.', skills: './skills/', agents: './agents/' }) },
+    { path: 'skills/z-primary/SKILL.md', encoding: 'utf8', content: '---\nname: z-primary\ndescription: Primary visible.\n---\n\n# Primary\n' },
+    { path: 'skills/z-secondary/SKILL.md', encoding: 'utf8', content: '---\nname: z-secondary\ndescription: Secondary visible.\n---\n\n# Secondary\n' },
+    { path: 'agents/poteto-agent.md', encoding: 'utf8', content: '---\nname: poteto-agent\ndescription: Background delegate.\nis_background: true\n---\n\n# Delegate\n' },
+    { path: 'agents/comment-sicko.md', encoding: 'utf8', content: '---\nname: comment-sicko\ndescription: Readonly reviewer.\nreadonly: true\n---\n\n# Reviewer\n' },
+    ...Array.from({ length: 58 }, (_, i) => {
+      const slug = `a-hidden-${String(i + 1).padStart(2, '0')}`;
+      return { path: `skills/${slug}/SKILL.md`, encoding: 'utf8', content: `---\nname: ${slug}\ndescription: Hidden #${i + 1}.\ndisable-model-invocation: true\n---\n\n# Hidden\n` };
+    }),
+  ];
+
+  const host = await createSelfHostServer({ dataDir, hostDataDir, modelAutoSync: false });
+  t.after(() => host.close());
+  await host.auth.setup(host.auth.setupKey, 'admin-secret-password');
+  const device = await host.auth.pair({ pairingKey: (await host.auth.createPairing()).pairingKey, deviceName: 'Test Mac', platform: 'desktop' });
+  await host.cursorPlugins.publish({ files });
+  const origin = `http://127.0.0.1:${(await host.start(0, '127.0.0.1')).port}`;
+  const pluginId = cursorPluginNumericId('pstack-suite');
+  const callApi = async (path, body = {}) => {
+    const res = await fetch(`${origin}${path}`, {
+      method: 'POST', headers: { authorization: `Bearer ${device.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  const catalog = await callApi('/api/getMcpCatalog');
+  assert.equal(catalog.status, 200);
+  const entry = catalog.body.find(e => e.id === pluginId);
+  assert.equal(entry?.displayName, 'PStack Suite');
+  assert.equal(entry?.category, 'Host');
+  assert.deepEqual(entry?.connectors, []);
+  assert.deepEqual(entry?.fields, []);
+  assert.equal(entry?.skills.length, 60);
+  assert.deepEqual(entry.skills.slice(0, 2).map(s => s.name), ['z-primary', 'z-secondary']);
+  assert.ok((await callApi('/api/getEffectiveMcpPlugins')).body.some(e => e.pluginId === pluginId && e.isEnabled));
+  assert.equal((await callApi('/api/getMcpState')).body.servers.some(s => s.pluginId === pluginId || s.serverIdentifier === 'host-pstack-suite'), false);
+  assert.equal('host-pstack-suite' in host.connectors.runtime().config.mcpServers, false);
+
+  const mEntry = (await callApi('/local/mobile-rpc/ListMarketplacePlugins')).body.plugins.find(p => p.id === pluginId);
+  assert.deepEqual(mEntry?.mcpServers, []);
+  assert.equal(mEntry?.skills.length, 60);
+  assert.deepEqual(mEntry?.subagents, [{ name: 'comment-sicko', description: 'Readonly reviewer.' }, { name: 'poteto-agent', description: 'Background delegate.' }]);
+  assert.equal((await callApi('/local/mobile-rpc/GetAvailableMcpServers')).body.servers.some(s => s.pluginId === pluginId), false);
+
+  // Reversible uninstall -> disables package and updates cache.json & manifest
+  assert.equal((await callApi('/api/uninstallMcpPlugin', { pluginId })).body.removed, true);
+  assert.equal(host.cursorPlugins.get('pstack-suite').enabled, false);
+  assert.equal((await callApi('/api/getEffectiveMcpPlugins')).body.some(e => e.pluginId === pluginId), false);
+  assert.equal((await callApi('/api/getMcpCatalog')).body.some(e => e.id === pluginId), true);
+  assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.length, 0);
+  assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'cursor-plugins-state', 'cursor-plugins-manifest.json'), 'utf8')).plugins, []);
+
+  assert.equal((await callApi('/api/installMcpEntry', { entryId: pluginId, values: {} })).status, 200);
+  assert.equal(host.cursorPlugins.get('pstack-suite').enabled, true);
+  assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.length, 60);
+  assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'cursor-plugins-state', 'cursor-plugins-manifest.json'), 'utf8')).plugins.map(p => p.id), ['pstack-suite']);
 });

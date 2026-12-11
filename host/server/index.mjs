@@ -188,6 +188,7 @@ export async function createSelfHostServer(options = {}) {
   const push = await new PushService(dataDir, auth, { ...options.pushOptions, enabled: () => federation.role() === "primary" }).load();
   const plugins = await new Plugins(dataDir, { connectors, skills, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const cursorPlugins = await new CursorPlugins(dataDir, { hostDataDir, ...(options.cursorPluginOptions ?? {}) }).load();
+  connectors.cursorPlugins = cursorPlugins;
   const applications = await new Applications({ connectors, plugins, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const webhooks = await new Webhooks(dataDir).load();
   const sharing = await new Sharing(dataDir, { skills, plugins, profile, publicUrl: canonical,
