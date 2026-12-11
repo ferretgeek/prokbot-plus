@@ -1,5 +1,5 @@
 
-// Appended to the original 1.10.1 General settings module. Q, Z, J and Y are its JSX runtime,
+// Appended to the original 1.11.0 General settings module. Q, Z, J and Y are its JSX runtime,
 // React, section and row (the same in every build); the recipe imports GrokToggle.
 function GrokRealtimeVoiceSettings() {
   const [enabled, setEnabled] = Z.useState(false), [busy, setBusy] = Z.useState(true), [error, setError] = Z.useState('');

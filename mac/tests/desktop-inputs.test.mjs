@@ -38,8 +38,8 @@ test('each Mac build has its own pinned original, recipes and Tailcat for its CP
 test('the Intel recipes add the same code as the Apple silicon recipes', async () => {
   const [arm, x64] = await Promise.all(builds.map(build => json(`${build.inputs}/recipes/manifest.json`)));
   assert.equal(x64.files.length, arm.files.length);
-  // Only the content hashes in renderer asset names differ between the two builds: 1.10.1 and
-  // 1.10.2 minify both CPUs alike (1.10.0 had given the Apple silicon renderer its own short names).
+  // Only the content hashes in renderer asset names differ between the two builds: 1.11.0, like
+  // 1.10.1 and 1.10.2, minifies both CPUs alike (1.10.0 had given the Apple silicon renderer its own short names).
   // Two chunks sharing a prefix (e.g. chunk-view-*) can sort in different hash order across builds.
   const mask = text => text.replace(/-[\w-]{8}(\.(?:js|css|svg|png|wav|mp3|webp|woff2?|json|wasm))/g, '-HASHHASH$1');
   const summarize = async (inputs, manifest) => (await Promise.all(manifest.files.map(async entry => {

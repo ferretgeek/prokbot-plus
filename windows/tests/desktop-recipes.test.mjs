@@ -62,9 +62,9 @@ test('every extension source is carried verbatim by a recipe', async () => {
     }
   }
   const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.10.2 update-view must render inside the imported settings section, not focus wrapper t');
+  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.11.0 update-view must render inside the imported settings section, not focus wrapper t');
   const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.10.2 computer-view must preserve official bot-computer anchorId');
+  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.11.0 computer-view must preserve official bot-computer anchorId');
   for (const target of Object.keys(PLATFORM_CHUNKS)) {
     const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
     const computerSpec = spec.find(entry => entry.path.endsWith(chunks.computerView));
@@ -73,16 +73,16 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
     assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
       `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var _o=[`messages`,`mail`') && edit.text === 'var _o=[]'),
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var xo=[`messages`,`mail`') && edit.text === 'var xo=[]'),
       `${target}: Connected Apps must omit unserved local device tools`);
     // The account card offers the Host connection instead of adding a cloud account.
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountSection));
     assert.ok(accountSpec?.edits.some(edit => /^\((de|ue)=\(0,\$\.jsx\)\(GrokHostConnection,\{\}\),$/.test(edit.text ?? '')),
       `${target}: account card must offer the Host connection instead of adding a cloud account`);
-    // Imports by exported name must come from the build's own shared module. 1.10.1 and 1.10.2
-    // minify the five renderers alike (the 1.10.0 macOS arm64 renderer had its own names).
+    // Imports by exported name must come from the build's own shared module. 1.11.0, like 1.10.1
+    // and 1.10.2, minifies the five renderers alike (the 1.10.0 macOS arm64 renderer had its own names).
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    const expected = ['ay as GrokButton', 'Rh as GrokToggle', 'gv as GrokDialog', 'My as GrokType'];
+    const expected = ['Gy as GrokButton', '_g as GrokToggle', 'Iv as GrokDialog', 'mb as GrokType'];
     for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
   }
 });
