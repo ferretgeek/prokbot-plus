@@ -1076,6 +1076,7 @@ test('admin API and host-admin CLI manage .cursor-plugin packages end-to-end wit
     ['cursor-plugin-install'],
     ['cursor-plugin-update', '--id', '3d-tools'],
     ['cursor-plugin-update', '--id', '3d-tools', '--enabled', 'maybe'],
+    ['cursor-plugin-update', '--id', '3d-tools', '--installed', 'yes'],
   ]) {
     const res = await runCli(bad);
     assert.notEqual(res.code, 0, bad.join(' '));
@@ -1087,6 +1088,10 @@ test('admin API and host-admin CLI manage .cursor-plugin packages end-to-end wit
 
   assert.equal(JSON.parse((await runCli(['cursor-plugin-list'])).stdout).length, 1);
   assert.equal(JSON.parse((await runCli(['cursor-plugin-show', '--id', '3d-tools'])).stdout).hiddenSkillCount, 1);
+  const removed = JSON.parse((await runCli(['cursor-plugin-update', '--id', '3d-tools', '--installed', 'false'])).stdout);
+  assert.deepEqual([removed.enabled, removed.installed], [true, false]);
+  const readded = JSON.parse((await runCli(['cursor-plugin-update', '--id', '3d-tools', '--installed', 'true'])).stdout);
+  assert.deepEqual([readded.enabled, readded.installed], [true, true]);
   assert.equal(JSON.parse((await runCli(['cursor-plugin-update', '--id', '3d-tools', '--enabled', 'false'])).stdout).enabled, false);
   assert.equal(JSON.parse((await runCli(['cursor-plugin-sync'])).stdout).length, 1);
   assert.equal(JSON.parse((await runCli(['cursor-plugin-remove', '--id', '3d-tools'])).stdout).ok, true);

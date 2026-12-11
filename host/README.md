@@ -191,6 +191,7 @@ python3 -B bench/bench.py compare --before "$R/BEFORE" --after "$R/AFTER" > "$R/
   node tools/host-admin.mjs cursor-plugin-install --dir /path/to/my-cursor-plugin
   node tools/host-admin.mjs cursor-plugin-list
   node tools/host-admin.mjs cursor-plugin-update --id my-plugin --enabled false
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --installed true   # 重新添加客户端里移除的插件
   node tools/host-admin.mjs cursor-plugin-update --id my-plugin --restore previous
   node tools/host-admin.mjs cursor-plugin-remove --id my-plugin
   ```

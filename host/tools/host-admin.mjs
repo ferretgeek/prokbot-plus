@@ -26,7 +26,7 @@ const HELP = `用法：node tools/host-admin.mjs <命令> [选项]
   cursor-plugin-list       列出已导入的 .cursor-plugin 插件
   cursor-plugin-show       查看指定 .cursor-plugin 插件详情（--id）
   cursor-plugin-install    从本地目录导入 .cursor-plugin 目录包（--dir，可选 --id / --disabled）
-  cursor-plugin-update     启停或回滚已导入的 .cursor-plugin 插件（--id，可选 --enabled / --restore）
+  cursor-plugin-update     启停、重新添加到客户端或回滚已导入的 .cursor-plugin 插件（--id，可选 --enabled / --installed / --restore）
   cursor-plugin-remove     删除已导入的 .cursor-plugin 插件（--id）
   cursor-plugin-sync       重新物化 .cursor-plugin 缓存并清理已退休版本
 
@@ -51,7 +51,7 @@ const flags = {
   'cursor-plugin-list': passwordFlags,
   'cursor-plugin-show': [...passwordFlags, 'id'],
   'cursor-plugin-install': [...passwordFlags, 'dir', 'id', 'disabled'],
-  'cursor-plugin-update': [...passwordFlags, 'id', 'enabled', 'restore'],
+  'cursor-plugin-update': [...passwordFlags, 'id', 'enabled', 'installed', 'restore'],
   'cursor-plugin-remove': [...passwordFlags, 'id'],
   'cursor-plugin-sync': passwordFlags,
 };
@@ -103,15 +103,16 @@ function parseOptions() {
   if (values.id && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(values.id)) fail('--id 需要有效的小写插件 ID');
   if (command === 'cursor-plugin-install' && !values.dir) fail('请用 --dir 指定本地 .cursor-plugin 目录');
   if (values.dir && values.dir.includes('\0')) fail('--dir 需要有效的目录路径');
-  if (values.enabled !== undefined) {
-    if (!['true', 'false'].includes(values.enabled)) fail('--enabled 只接受 true 或 false');
-    values.enabled = values.enabled === 'true';
+  for (const flag of ['enabled', 'installed']) {
+    if (values[flag] === undefined) continue;
+    if (!['true', 'false'].includes(values[flag])) fail(`--${flag} 只接受 true 或 false`);
+    values[flag] = values[flag] === 'true';
   }
   if (values.restore !== undefined && !/^(previous|[a-f0-9]{64})$/.test(values.restore)) {
     fail('--restore 需要 previous 或完整的 64 位版本摘要');
   }
-  if (command === 'cursor-plugin-update' && values.enabled === undefined && values.restore === undefined) {
-    fail('cursor-plugin-update 需要指定 --enabled 或 --restore');
+  if (command === 'cursor-plugin-update' && values.enabled === undefined && values.installed === undefined && values.restore === undefined) {
+    fail('cursor-plugin-update 需要指定 --enabled、--installed 或 --restore');
   }
   return values;
 }
@@ -298,6 +299,7 @@ switch (command) {
     await login();
     print(await api(`/admin/api/cursor-plugins/${options.id}`, 'PATCH', {
       ...(options.enabled !== undefined ? { enabled: options.enabled } : {}),
+      ...(options.installed !== undefined ? { installed: options.installed } : {}),
       ...(options.restore !== undefined ? { restore: options.restore } : {}),
     }));
     break;

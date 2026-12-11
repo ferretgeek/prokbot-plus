@@ -872,6 +872,8 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-11)
       Apps panel (list, collapsible details, admin toggle, client-removed badge
       and re-add action, restore, resync, delete, directory/JSON import with
       preview) plus unit and Playwright tests.
+    - host/tools/host-admin.mjs: cursor-plugin-update accepts --installed to
+      re-add a package that a client removed.
 
 Upstream ProkBot changes incorporated
 -------------------------------------

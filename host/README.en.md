@@ -191,6 +191,7 @@ Alongside `grokbot-app` JSON packages, the Host supports importing standard `.cu
   node tools/host-admin.mjs cursor-plugin-install --dir /path/to/my-cursor-plugin
   node tools/host-admin.mjs cursor-plugin-list
   node tools/host-admin.mjs cursor-plugin-update --id my-plugin --enabled false
+  node tools/host-admin.mjs cursor-plugin-update --id my-plugin --installed true   # re-add a package removed in a client
   node tools/host-admin.mjs cursor-plugin-update --id my-plugin --restore previous
   node tools/host-admin.mjs cursor-plugin-remove --id my-plugin
   ```
