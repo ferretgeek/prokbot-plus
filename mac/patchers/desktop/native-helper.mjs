@@ -1,13 +1,13 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
-// Grok Bot 1.11.0 universal helper: Swift Array<String> backing the stdio
+// Grok Bot 1.11.1 universal helper: Swift Array<String> backing the stdio
 // peer policy, one entry in each architecture. The UID/signature checks stay intact.
 // The Apple Silicon and Intel downloads carry separately signed builds of the same
 // universal helper, with the team at the same offsets.
 const digests = new Set([
-  'ebf175e7ac7859ec244770ac94bc991dbc68e6b77de797e598e44ea026021a92', // darwin-arm64 DMG
-  'd40a3c1a2c41d30fdf67ac59ecb1a92167dbff01bc9be3425f5a14cc1d9feab0', // darwin-x64 DMG
+  '4df400af2c05b7681aee56fbc8e51e584342d46f1f9d73dca5529f1538175b3d', // darwin-arm64 DMG
+  '5ef2f5071b04d569bb96a3c2535f6b98471b95012e3385dbb63ff6913b00f3a0', // darwin-x64 DMG
 ]);
 const teamOffsets = [0x2abbb0, 0x79c480];
 export async function patchNativeHelperTeam(filename, teamId) {
