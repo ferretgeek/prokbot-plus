@@ -142,6 +142,8 @@ test('1.10.0 wire calls reach the Host library and answer the cloud reads it mov
   assert.deepEqual(await wire('ListGrokBotAgentMeetings', { agentId: 'bot-1', fresh: true }), { kind: 'reply', json: { visible: false, meetings: [] } });
   assert.deepEqual(await wire('HasGrokBotAgentPastMeetings', { agentId: 'bot-1' }), { kind: 'reply', json: { hasPastMeetings: false } });
   assert.deepEqual(await wire('ListGrokBotAgentPastMeetings', { agentId: 'bot-1', pageSize: 20 }), { kind: 'reply', json: { meetings: [] } });
+  // 1.11.0 lists a Bot's skills through a route; the cloud keeps none for a Host Bot.
+  assert.deepEqual(await wire('ListGrokBotAgentSkills', { agentId: 'bot-1', includeOtherSkillCounts: true }), { kind: 'reply', json: { skills: [] } });
   assert.deepEqual(await wire('cursor:aiserver.v1.DashboardService/GetTeams', {}), { kind: 'reply', json: { teams: [] } });
   for (const secrets of ['ListAppSecrets', 'ListAvailableAppSecrets'])
     assert.deepEqual(await wire(`cursor:aiserver.v1.AppPublishService/${secrets}`, { scope: {} }), { kind: 'reply', json: { secrets: [] } });

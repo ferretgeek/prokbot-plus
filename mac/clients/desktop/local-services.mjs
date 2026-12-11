@@ -337,8 +337,26 @@ export async function createLocalServices(profile, window, { command, request, a
     [grokBot('ListGrokBotAgentMeetings')]: () => ({ visible: false, meetings: [] }),
     [grokBot('HasGrokBotAgentPastMeetings')]: () => ({ hasPastMeetings: false }),
     [grokBot('ListGrokBotAgentPastMeetings')]: () => ({ meetings: [] }),
+    // 1.11.0 lists a Bot's skills here (1.10 asked getGrokBotAgentBotSkills): the cloud has none.
+    [grokBot('ListGrokBotAgentSkills')]: () => ({ skills: [] }),
     // Team memberships (1.9.0 read them through listCursorTeamMemberships): no teams.
     'cursor:aiserver.v1.DashboardService/GetTeams': () => ({ teams: [] }),
+    // 1.11.0 reads and saves pinned Bots and sidebar sections through these two routes, which the
+    // official main process answers itself (1.10 used get/setHostPinnedAgents and
+    // get/setHostSidebarSections). The Host keeps both in its settings, as before. A save carries
+    // either the pins or the sections, and the reply returns what the Host stored (the Host answers
+    // a save with its settings; without them, what it accepted).
+    'box:getHostSettings': async () => {
+      const settings = await command('getHostSettings');
+      return { pinnedAgentIds: settings?.pinnedAgentIds ?? [], sidebarSections: settings?.sidebarSections ?? [] };
+    },
+    'box:setHostSettings': async ({ pinnedAgentIds, sidebarSections }) => {
+      if (Array.isArray(pinnedAgentIds) === Array.isArray(sidebarSections))
+        throw new Error('A Host settings save carries either the pinned Bots or the sidebar sections');
+      if (Array.isArray(pinnedAgentIds))
+        return { pinnedAgentIds: (await command('setHostSettings', { pinnedAgentIds }))?.pinnedAgentIds ?? pinnedAgentIds };
+      return { sidebarSections: (await command('setHostSettings', { sidebarSections }))?.sidebarSections ?? sidebarSections };
+    },
     'cursor:aiserver.v1.AppPublishService/ListAppSecrets': () => ({ secrets: [] }),
     'cursor:aiserver.v1.AppPublishService/ListAvailableAppSecrets': () => ({ secrets: [] }),
   };

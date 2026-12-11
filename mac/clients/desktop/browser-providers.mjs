@@ -28,7 +28,10 @@ export async function createBrowserProviders({ payload, profile, config, window,
         rpId: transport.relyingParty(ceremony.optionsJson) ?? ceremony.origin }, BrowserWindow);
     }, finish: () => original.finishPasskey() },
     signer: transport.signer({ binaryPath, onStatus: status => original.updatePasskey(status),
-      onPinRequest: async (value, promptId) => (await original.requestPin({ promptId, ...value })).pin ?? undefined }),
+      onPinRequest: async (value, promptId) => (await original.requestPin({ promptId, ...value })).pin ?? undefined,
+      // 1.11.0 asks which account to sign in with when the key holds several for the site.
+      ...(original.requestAccount ? { onAccountRequest: async (accounts, promptId) =>
+        (await original.requestAccount({ promptId, accounts })).index ?? undefined } : {}) }),
     denialMute: transport.expiry({ name: 'local-passkeys-denied', ttlMs: 60000 }),
   }) : null;
   passkeys?.start();
