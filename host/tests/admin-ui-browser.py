@@ -185,7 +185,9 @@ class AdminUI(unittest.TestCase):
                       for n, f in enumerate(files, 1) if f.get('path', '').endswith('SKILL.md')]
             summary = {'id': plugin_id, 'name': manifest.get('name', plugin_id), 'displayName': manifest.get('displayName', plugin_id),
                        'version': manifest.get('version', '1.0.0'), 'description': manifest.get('description', ''), 'source': 'api',
-                       'enabled': existing['enabled'] if existing else True, 'current': 'fedcba9876543210',
+                       'enabled': existing['enabled'] if existing else True,
+                       'installed': existing.get('installed', True) if existing else True,
+                       'current': 'fedcba9876543210',
                        'installPath': f'/data/host-data/plugins/cursor-plugins/{plugin_id}/fedcba987654',
                        'skillCount': len(skills), 'visibleSkillCount': len(skills), 'hiddenSkillCount': 0, 'agentCount': 0,
                        'skills': skills, 'agents': [], **({'previous': existing['current']} if existing else {})}
@@ -208,6 +210,8 @@ class AdminUI(unittest.TestCase):
                 self.saved = req.post_data_json or {}
                 if 'enabled' in self.saved:
                     entry['enabled'] = self.saved['enabled']
+                if 'installed' in self.saved:
+                    entry['installed'] = self.saved['installed']
                 if self.saved.get('restore') == 'previous' and entry.get('previous'):
                     entry['current'], entry['previous'] = entry['previous'], entry['current']
                     entry['installPath'] = f"/data/host-data/plugins/cursor-plugins/{plugin_id}/{entry['current'][:12]}"
@@ -721,7 +725,7 @@ class AdminUI(unittest.TestCase):
     def test_cursor_plugins_management(self):
         demo = {
             'id': 'pstack-demo', 'name': 'pstack-demo', 'displayName': 'PStack Demo Suite', 'version': '2.4.0',
-            'description': 'Whole-package skills and subagents.', 'source': 'api', 'enabled': True,
+            'description': 'Whole-package skills and subagents.', 'source': 'api', 'enabled': True, 'installed': False,
             'current': 'abcdef1234569999', 'previous': '1122334455667788',
             'installPath': '/data/host-data/plugins/cursor-plugins/pstack-demo/abcdef123456',
             'skillCount': 60, 'visibleSkillCount': 2, 'hiddenSkillCount': 58, 'agentCount': 2,
@@ -736,8 +740,13 @@ class AdminUI(unittest.TestCase):
         }
         page = self.start(view='apps', locale='en-US', cursor_plugins=[demo])
         row = page.locator('[data-cursor-plugin-id=pstack-demo]')
-        for text in ('PStack Demo Suite', 'v2.4.0', 'rev abcdef123456', 'Enabled', '60 skills (2 visible / 58 hidden)', '2 subagents', demo['installPath']):
+        for text in ('PStack Demo Suite', 'v2.4.0', 'rev abcdef123456', 'Enabled', 'Removed in client', '60 skills (2 visible / 58 hidden)', '2 subagents', demo['installPath']):
             expect(row).to_contain_text(text)
+        row.get_by_role('button', name='More actions for PStack Demo Suite').click()
+        with page.expect_response(lambda r: r.request.method == 'PATCH' and r.url.endswith('/cursor-plugins/pstack-demo')):
+            page.get_by_role('menuitem', name='Re-add to clients').click()
+        self.assertEqual(self.saved, {'installed': True})
+        expect(row).not_to_contain_text('Removed in client')
         row.locator('summary', has_text='Skills (2)').click()
         row.locator('summary', has_text='Subagents (2)').click()
         for text in ('hidden-helper', 'Hidden', 'poteto-agent', 'Background', 'comment-sicko', 'Read-only'):
@@ -792,6 +801,7 @@ class AdminUI(unittest.TestCase):
 
         zh = self.start(view='apps', locale='zh-CN', cursor_plugins=[demo])
         expect(zh.locator('#cursor-plugins-section')).to_contain_text('Cursor 插件（.cursor-plugin）')
+        expect(zh.locator('[data-cursor-plugin-id=pstack-demo]')).to_contain_text('客户端已移除')
         expect(zh.locator('[data-cursor-plugin-id=pstack-demo]')).to_contain_text('共 60 项技能，2 项可见 / 58 项隐藏')
 
 

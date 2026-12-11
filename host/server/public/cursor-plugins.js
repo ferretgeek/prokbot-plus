@@ -94,7 +94,8 @@ export function createCursorPlugins({ api, toast, act }) {
 
   async function runAction(plugin, action) {
     const id = encodeURIComponent(plugin.id), name = plugin.displayName || plugin.name;
-    if (action === 'restore') { await api(`/admin/api/cursor-plugins/${id}`, { method: 'PATCH', body: { restore: 'previous' } }); toast(t('配置已保存')); }
+    if (action === 'install') { await api(`/admin/api/cursor-plugins/${id}`, { method: 'PATCH', body: { installed: true } }); toast(t('已重新添加到客户端')); }
+    else if (action === 'restore') { await api(`/admin/api/cursor-plugins/${id}`, { method: 'PATCH', body: { restore: 'previous' } }); toast(t('配置已保存')); }
     else if (action === 'sync') { await api('/admin/api/cursor-plugins/sync', { method: 'POST', body: {} }); toast(t('已同步')); }
     else if (action === 'delete') {
       if (!await confirmAction({ title: t('删除“{0}”？', name), message: t('此 Cursor 插件及其附带技能和子代理将从 Host 移除。'), action: t('删除') })) return;
@@ -105,7 +106,7 @@ export function createCursorPlugins({ api, toast, act }) {
   }
 
   function row(plugin) {
-    const name = plugin.displayName || plugin.name, disabled = plugin.enabled === false, rev = plugin.current ? plugin.current.slice(0, 12) : '';
+    const name = plugin.displayName || plugin.name, disabled = plugin.enabled === false, removedInClient = !disabled && plugin.installed === false, rev = plugin.current ? plugin.current.slice(0, 12) : '';
     const agentCount = Number.isInteger(plugin.agentCount) ? plugin.agentCount : (plugin.agents?.length ?? 0);
     const meta = [plugin.version && t('版本 {0}', plugin.version), rev && t('修订 {0}', rev), skillSummary(plugin), t('{0} 个子代理', agentCount)].filter(Boolean);
     const enabled = toggle(!disabled, `${name} · ${t('启用')}`);
@@ -113,13 +114,16 @@ export function createCursorPlugins({ api, toast, act }) {
       try { await api(`/admin/api/cursor-plugins/${encodeURIComponent(plugin.id)}`, { method: 'PATCH', body: { enabled: enabled.checked } }); toast(t(enabled.checked ? '已启用' : '已停用')); }
       finally { await load(); }
     });
+    const badges = [badge(t(disabled ? '已停用' : '已启用'), disabled ? '' : 'success')];
+    if (removedInClient) badges.push(badge(t('客户端已移除')));
     const menuItems = [
+      removedInClient && { label: t('重新添加到客户端'), run: el => act(el, () => runAction(plugin, 'install')) },
       plugin.previous && { label: t('恢复上一版'), run: el => act(el, () => runAction(plugin, 'restore')) },
       { label: t('重新同步'), run: el => act(el, () => runAction(plugin, 'sync')) },
       { label: t('删除'), danger: true, run: el => act(el, () => runAction(plugin, 'delete')) },
     ].filter(Boolean);
     const el = item({
-      icon: 'package', title: name, badges: [badge(t(disabled ? '已停用' : '已启用'), disabled ? '' : 'success')],
+      icon: 'package', title: name, badges,
       description: plugin.description || '', meta: meta.length ? [meta.join(' · ')] : [], actions: [enabled, menu(t('{0} 的更多操作', name), menuItems)],
     });
     el.classList.add('cursor-plugin-row');

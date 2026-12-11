@@ -970,4 +970,7 @@ export default {
   "JSON 格式无效": "Invalid JSON format",
   "Cursor 插件 JSON 缺少有效的 files 字段": "Cursor plugin JSON is missing a valid files array",
   "Cursor 插件不包含 MCP 服务，不支持此操作": "Cursor plugins do not provide MCP servers and do not support this action",
+  "客户端已移除": "Removed in client",
+  "重新添加到客户端": "Re-add to clients",
+  "已重新添加到客户端": "Re-added to clients",
 };

@@ -89,7 +89,7 @@ export class Connectors {
             ]
           : [],
       }))
-      .concat(this.listCursorPlugins().map((p) => ({
+      .concat(this.listCursorPlugins().filter((p) => p.enabled).map((p) => ({
         id: cursorPluginNumericId(p.id), name: p.name, displayName: p.displayName || p.name,
         description: p.description ?? "", category: "Host", connectors: [], skills: cursorPluginSkills(p), fields: [],
       })));
@@ -104,7 +104,7 @@ export class Connectors {
         installMode: "user",
         isEnabled: true,
       }))
-      .concat(this.listCursorPlugins().filter((p) => p.enabled).map((p) => ({
+      .concat(this.listCursorPlugins().filter((p) => p.enabled && p.installed !== false).map((p) => ({
         pluginId: cursorPluginNumericId(p.id), name: p.name, displayName: p.displayName || p.name,
         installMode: "user", isEnabled: true,
       })));
@@ -358,12 +358,13 @@ export class Connectors {
       args.serverId ?? args.entryId ?? args.pluginId ?? "",
     );
     if (target.kind === "cursor-plugin") {
+      check(target.plugin.enabled, 404, "插件不存在");
       if (method === "installMcpEntry" || method === "updateMcpPluginInstall") {
-        await this.cursorPlugins.update(target.plugin.id, { enabled: true });
+        await this.cursorPlugins.update(target.plugin.id, { installed: true });
         return this.state();
       }
       if (method === "uninstallMcpPlugin") {
-        await this.cursorPlugins.update(target.plugin.id, { enabled: false });
+        await this.cursorPlugins.update(target.plugin.id, { installed: false });
         return { removed: true, state: this.state() };
       }
       check(!MCP_ONLY_METHODS.has(method), 400, "Cursor 插件不包含 MCP 服务，不支持此操作");

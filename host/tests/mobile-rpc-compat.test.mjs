@@ -116,7 +116,7 @@ test("mobileRpc projects .cursor-plugin without leaking into MCP server RPCs and
   assert.deepEqual(p?.mcpServers, []);
   assert.deepEqual(p?.variables, { type: "object", properties: {}, required: [] });
   assert.deepEqual(p?.skills.map((s) => s.name), ["main-entry", "a-hidden"]);
-  assert.deepEqual(p?.subagents, [{ name: "reviewer", description: "Readonly reviewer." }]);
+  assert.deepEqual(p?.subagents, []);
   assert.equal((await rpc("GetPluginDetails", { pluginId })).plugin.displayName, "Shared Cursor Plugin");
   assert.ok((await rpc("GetEffectiveUserPlugins")).plugins.some((e) => e.plugin.id === connId && e.isEnabled));
   assert.ok((await rpc("GetEffectiveUserPlugins")).plugins.some((e) => e.plugin.id === pluginId && e.isEnabled));
@@ -127,16 +127,28 @@ test("mobileRpc projects .cursor-plugin without leaking into MCP server RPCs and
   await assert.rejects(rpc("CheckHttpMcpStatus", { serverIds: ["999999999"] }), (e) => e instanceof HttpError && e.status === 404);
   await assert.rejects(rpc("DeleteMcpOAuthAccount", { serverId: pluginId }), (e) => e instanceof HttpError && e.status === 400);
   await assert.rejects(rpc("ListSandMcpTools", { serverIdentifiers: [pluginId] }), (e) => e instanceof HttpError && e.status === 400);
+  await assert.rejects(rpc("ListSandMcpTools", { serverIdentifiers: "not-an-array" }), (e) => e instanceof HttpError && e.status === 400);
   const validated = await rpc("ValidateMcpOAuthTokens", { targets: [{ serverUrl: "https://mcp.example.invalid/shared" }, { serverUrl: "cursor-plugin:shared-id" }] });
   assert.deepEqual(validated.results.map((r) => r.hasValidToken), [true, false]);
 
-  // Reversible UninstallUserPlugin -> InstallUserPlugin / UpdateUserPlugin
+  // Reversible UninstallUserPlugin -> InstallUserPlugin / UpdateUserPlugin toggles installed only
   await rpc("UninstallUserPlugin", { pluginId });
-  assert.equal(cursorPlugins.get("shared-id").enabled, false);
+  assert.equal(cursorPlugins.get("shared-id").enabled, true);
+  assert.equal(cursorPlugins.get("shared-id").installed, false);
   assert.equal(connectors.store.find("shared-id").installed, true);
+  assert.equal((await rpc("ListMarketplacePlugins")).plugins.some((e) => e.id === pluginId), true);
   assert.equal((await rpc("GetEffectiveUserPlugins")).plugins.some((e) => e.plugin.id === pluginId), false);
   await rpc("InstallUserPlugin", { pluginId, variables: {} });
-  assert.equal(cursorPlugins.get("shared-id").enabled, true);
+  assert.equal(cursorPlugins.get("shared-id").installed, true);
   await rpc("UpdateUserPlugin", { pluginId, variables: {} });
-  assert.equal(cursorPlugins.get("shared-id").enabled, true);
+  assert.equal(cursorPlugins.get("shared-id").installed, true);
+
+  // Admin disable hides from mobile catalog, details (404), effective, and blocks client install/uninstall (404)
+  await cursorPlugins.update("shared-id", { enabled: false });
+  assert.equal((await rpc("ListMarketplacePlugins")).plugins.some((e) => e.id === pluginId), false);
+  assert.equal((await rpc("GetEffectiveUserPlugins")).plugins.some((e) => e.plugin.id === pluginId), false);
+  await assert.rejects(rpc("GetPluginDetails", { pluginId }), (e) => e instanceof HttpError && e.status === 404);
+  await assert.rejects(rpc("InstallUserPlugin", { pluginId, variables: {} }), (e) => e instanceof HttpError && e.status === 404);
+  await assert.rejects(rpc("UninstallUserPlugin", { pluginId }), (e) => e instanceof HttpError && e.status === 404);
+  assert.equal(cursorPlugins.get("shared-id").enabled, false);
 });

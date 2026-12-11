@@ -1101,14 +1101,17 @@ test("Connectors projects .cursor-plugin without ID collision, MCP leakage, or u
   await assert.rejects(connectors.internal("list-tools", { identifiers: [cursorId] }), (e) => e instanceof HttpError && e.status === 404);
   await assert.rejects(connectors.internal("call", { serverIdentifier: cursorId, toolName: "ping", args: {} }), (e) => e instanceof HttpError && e.status === 404);
 
-  // Reversible toggle must not touch same-ID connector
+  // Reversible client toggle updates installed only, leaves admin enabled and same-ID connector untouched
   assert.equal((await connectors.original("uninstallMcpPlugin", { pluginId: cursorId })).removed, true);
-  assert.equal(cursorPlugins.get("demo-kit").enabled, false);
+  assert.equal(cursorPlugins.get("demo-kit").enabled, true);
+  assert.equal(cursorPlugins.get("demo-kit").installed, false);
   assert.equal(connectors.store.find("demo-kit").installed, true);
+  assert.equal(connectors.catalog().some((c) => c.id === cursorId), true);
   assert.equal(connectors.effective().some((e) => e.pluginId === cursorId), false);
   assert.equal(connectors.effective().some((e) => e.pluginId === connId), true);
   await connectors.original("updateMcpPluginInstall", { pluginId: "cursor-plugin:demo-kit", values: {} });
   assert.equal(cursorPlugins.get("demo-kit").enabled, true);
+  assert.equal(cursorPlugins.get("demo-kit").installed, true);
 
   let mcpTouched = false;
   connectors.mcp.tools = async () => { mcpTouched = true; return []; };
@@ -1120,4 +1123,12 @@ test("Connectors projects .cursor-plugin without ID collision, MCP leakage, or u
     await assert.rejects(connectors.original(method, args), (e) => e instanceof HttpError && e.status === 400);
   }
   assert.equal(mcpTouched, false);
+
+  // Admin disable removes package from catalog/effective and rejects client mutations with 404
+  await cursorPlugins.update("demo-kit", { enabled: false });
+  assert.equal(connectors.catalog().some((c) => c.id === cursorId), false);
+  assert.equal(connectors.effective().some((e) => e.pluginId === cursorId), false);
+  await assert.rejects(connectors.original("installMcpEntry", { entryId: cursorId, values: {} }), (e) => e instanceof HttpError && e.status === 404);
+  await assert.rejects(connectors.original("uninstallMcpPlugin", { pluginId: cursorId }), (e) => e instanceof HttpError && e.status === 404);
+  assert.equal(cursorPlugins.get("demo-kit").enabled, false);
 });

@@ -79,7 +79,7 @@ export function mobileCursorPlugin(plugin) {
     gitUrl: "",
     fullRef: `cursor-plugin:${plugin.id}`,
     skills: cursorPluginSkills(plugin),
-    subagents: (plugin.agents ?? []).map(({ name, description }) => ({ name, description: description ?? "" })),
+    subagents: [],
     hooks: [],
     rules: [],
     commands: [],
@@ -91,7 +91,7 @@ export async function mobileRpc(service, method, args, origin, actor) {
   check(mobileConnectorMethods.has(method), 404, "连接器方法不存在");
   const all = service.store.data.connectors.filter((row) => row.enabled);
   const installed = all.filter((row) => row.installed);
-  const cursorPlugins = service.listCursorPlugins();
+  const cursorPlugins = service.listCursorPlugins().filter((p) => p.enabled);
   const rejectCursorMcp = (ids) => check(
     !ids.some((id) => cursorPlugins.some((p) => cursorPluginNumericId(p.id) === String(id) || String(id) === `cursor-plugin:${p.id}`)),
     400,
@@ -100,6 +100,7 @@ export async function mobileRpc(service, method, args, origin, actor) {
   if (method === "ListMarketplaces") return { marketplaces: [] };
   if (method === "GetPluginDetails") {
     const target = service.resolvePluginTarget(String(args.pluginId ?? ""));
+    check(target.kind === "cursor-plugin" ? target.plugin.enabled : target.row.enabled, 404, "插件不存在");
     return { plugin: target.kind === "cursor-plugin" ? mobileCursorPlugin(target.plugin) : mobilePlugin(target.row) };
   }
   if (method === "ListMarketplacePlugins")
@@ -118,7 +119,7 @@ export async function mobileRpc(service, method, args, origin, actor) {
           row.pluginFields?.length ? row.pluginConfiguredKeys ?? [] : row.credential && ["bearer", "api-key"].includes(row.auth.type)
             ? ["secret"]
             : [],
-      })).concat(cursorPlugins.filter((p) => p.enabled).map((p) => ({
+      })).concat(cursorPlugins.filter((p) => p.installed !== false).map((p) => ({
         plugin: mobileCursorPlugin(p),
         isEnabled: true,
         isTeamRequired: false,
@@ -144,9 +145,11 @@ export async function mobileRpc(service, method, args, origin, actor) {
   if (method === "UninstallUserPlugin") {
     const target = service.resolvePluginTarget(String(args.pluginId ?? ""));
     if (target.kind === "cursor-plugin") {
-      await service.cursorPlugins.update(target.plugin.id, { enabled: false });
+      check(target.plugin.enabled, 404, "插件不存在");
+      await service.cursorPlugins.update(target.plugin.id, { installed: false });
       return {};
     }
+    check(target.row.enabled, 404, "连接器不存在");
     await service.disconnect(target.row.id);
     return {};
   }

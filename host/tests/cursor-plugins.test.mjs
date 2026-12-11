@@ -344,6 +344,16 @@ test('materializeCursorPlugins isolates state from plugin-skills/, caps stored v
   // Rollback re-materializes previous (v2) cleanly.
   const rolledBack = await plugins.update('demo-kit', { restore: 'previous' });
   assert.equal(rolledBack.current, v2.current);
+  assert.equal(rolledBack.installed, true);
+
+  // Legacy cursor-plugins.json without `installed` field defaults to installed=true on load & materialization.
+  const rawCatalog = JSON.parse(await readFile(join(dataDir, 'cursor-plugins.json'), 'utf8'));
+  delete rawCatalog.plugins[0].installed;
+  await writeFile(join(dataDir, 'cursor-plugins.json'), JSON.stringify(rawCatalog, null, 2));
+  const reloaded = await new CursorPlugins(dataDir, { hostDataDir }).load();
+  t.after(() => reloaded.close());
+  assert.equal(reloaded.get('demo-kit').installed, true);
+  assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.some(s => s.pluginId === 'demo-kit'), true);
 
   // Disable hides demo-kit from cache.json.
   await plugins.update('demo-kit', { enabled: false });
@@ -1250,19 +1260,44 @@ test('createSelfHostServer projects 0-connector multi-skill .cursor-plugin to de
   const mEntry = (await callApi('/local/mobile-rpc/ListMarketplacePlugins')).body.plugins.find(p => p.id === pluginId);
   assert.deepEqual(mEntry?.mcpServers, []);
   assert.equal(mEntry?.skills.length, 60);
-  assert.deepEqual(mEntry?.subagents, [{ name: 'comment-sicko', description: 'Readonly reviewer.' }, { name: 'poteto-agent', description: 'Background delegate.' }]);
+  assert.deepEqual(mEntry?.subagents, []);
   assert.equal((await callApi('/local/mobile-rpc/GetAvailableMcpServers')).body.servers.some(s => s.pluginId === pluginId), false);
 
-  // Reversible uninstall -> disables package and updates cache.json & manifest
+  // Client uninstall toggles installed=false without flipping admin enabled; drops from effective & disk, stays in catalog
   assert.equal((await callApi('/api/uninstallMcpPlugin', { pluginId })).body.removed, true);
-  assert.equal(host.cursorPlugins.get('pstack-suite').enabled, false);
+  assert.equal(host.cursorPlugins.get('pstack-suite').enabled, true);
+  assert.equal(host.cursorPlugins.get('pstack-suite').installed, false);
   assert.equal((await callApi('/api/getEffectiveMcpPlugins')).body.some(e => e.pluginId === pluginId), false);
   assert.equal((await callApi('/api/getMcpCatalog')).body.some(e => e.id === pluginId), true);
   assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.length, 0);
   assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'cursor-plugins-state', 'cursor-plugins-manifest.json'), 'utf8')).plugins, []);
 
+  // Re-import and restore preserve installed=false until explicitly re-added
+  const v2Files = files.map(f => f.path === '.cursor-plugin/plugin.json'
+    ? { ...f, content: f.content.replace('"2.1.0"', '"2.2.0"') }
+    : f);
+  await host.cursorPlugins.publish({ files: v2Files });
+  assert.equal(host.cursorPlugins.get('pstack-suite').installed, false);
+  assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.length, 0);
+  await host.cursorPlugins.update('pstack-suite', { restore: 'previous' });
+  assert.equal(host.cursorPlugins.get('pstack-suite').installed, false);
+
+  // Client install sets installed=true and re-materializes
   assert.equal((await callApi('/api/installMcpEntry', { entryId: pluginId, values: {} })).status, 200);
   assert.equal(host.cursorPlugins.get('pstack-suite').enabled, true);
+  assert.equal(host.cursorPlugins.get('pstack-suite').installed, true);
   assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.length, 60);
   assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'cursor-plugins-state', 'cursor-plugins-manifest.json'), 'utf8')).plugins.map(p => p.id), ['pstack-suite']);
+
+  // Admin disable hides package from catalog/mobile and blocks client re-enable (404)
+  await host.cursorPlugins.update('pstack-suite', { enabled: false });
+  assert.equal((await callApi('/api/getMcpCatalog')).body.some(e => e.id === pluginId), false);
+  assert.equal((await callApi('/api/getEffectiveMcpPlugins')).body.some(e => e.pluginId === pluginId), false);
+  assert.equal((await callApi('/local/mobile-rpc/ListMarketplacePlugins')).body.plugins.some(p => p.id === pluginId), false);
+  assert.equal((await callApi('/local/mobile-rpc/GetPluginDetails', { pluginId })).status, 404);
+  assert.equal((await callApi('/api/installMcpEntry', { entryId: pluginId, values: {} })).status, 404);
+  assert.equal((await callApi('/local/mobile-rpc/InstallUserPlugin', { pluginId, variables: {} })).status, 404);
+  assert.equal(host.cursorPlugins.get('pstack-suite').enabled, false);
+  assert.equal(host.cursorPlugins.get('pstack-suite').installed, true);
+  assert.equal(JSON.parse(await readFile(join(hostDataDir, 'plugin-skills', 'cache.json'), 'utf8')).skills.length, 0);
 });
