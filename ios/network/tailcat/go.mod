@@ -2,6 +2,8 @@ module grokbot.local/tunnel
 
 go 1.27.1
 
+toolchain go1.27.5
+
 require (
 	github.com/tailscale/tailcat v0.7.1-0.20261007201807-52fbad323e9d
 	tailscale.com v1.103.0-pre.0.20260929142145-a0e471a35b8f
@@ -24,7 +26,7 @@ require (
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/hdevalence/ed25519consensus v0.2.0 // indirect
 	github.com/jsimonetti/rtnetlink v1.4.2 // indirect
-	github.com/klauspost/compress v1.20.0 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.7.0 // indirect
