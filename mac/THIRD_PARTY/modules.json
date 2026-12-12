@@ -57,7 +57,7 @@
   },
   {
     "module": "github.com/klauspost/compress",
-    "version": "v1.20.0",
+    "version": "v1.20.2",
     "licenses": [
       "LICENSE"
     ]

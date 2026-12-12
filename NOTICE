@@ -15,7 +15,7 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-12)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-13)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
@@ -932,9 +932,12 @@ Third-party components
 
 Third-party components keep their own licenses. See host/THIRD_PARTY,
 mac/THIRD_PARTY, ios/THIRD_PARTY and mac/patchers/desktop/node_modules.
-The packages bundled in mac/patchers/desktop/node_modules and the locked
-dependencies in host/server/package-lock.json are newer than upstream's where
-GitHub security advisories called for updates.
+The packages bundled in mac/patchers/desktop/node_modules, the locked
+dependencies in host/server/package-lock.json and the Go modules of
+host/network/tailcat and ios/network/tailcat are newer than upstream's where
+GitHub security advisories called for updates. The prebuilt Tailcat binaries
+in host/bin, mac/dist/network and windows/dist/network are rebuilt from those
+modules with the Go toolchain pinned in go.mod.
 ios/tools/hbc98/opcodes-v98.json derives its Hermes bytecode v98 opcode table
 from Meta's facebook/hermes (include/hermes/BCGen/HBC/BytecodeList.def, MIT
 License) using the JSON layout popularized by hbctool (MIT License); both
