@@ -4,9 +4,11 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
-## 未发布 / Unreleased
+## ProkBot Plus 1.36.1 (2026-12-12)
 
-- 桌面客户端修复答题卡片提交失败。客户端为协调器端口传入本地工作区标识，自定义答案和预设选项都能发到 Host。Fixed question card submissions in the desktop client by identifying the local workspace on the coordinator port.
+修复桌面客户端里回答不了 Bot 提问卡片的问题。只有 Windows、Mac 和 Linux 客户端需要更新，用新的 Windows、Mac 或 Linux 包重新生成客户端即可；Host、iOS、Android 和网页版不变，Host 与 1.36.0 相同。贡献者在 Linux 上用官方 1.11.1 实际答过卡片（自定义回答和预设选项都试了）；Linux x64 客户端在虚拟显示里连测试用 Host 点过预设选项，修复前回答发不出去，修复后 Host 收到了；Windows 和 Mac 版通过了单元测试和生成校验，还没有实际运行。Fixes answering the Bot's question cards in the desktop clients. Only the Windows, Mac and Linux clients need updating: rebuild the client with the new Windows, Mac or Linux package. The Host, iOS, Android and the web client are unchanged, and the Host is the same as in 1.36.0. The contributor answered cards on Linux with the official 1.11.1 build (both a typed answer and a preset option); the Linux x64 client was run in a virtual display against a test Host and a preset option was clicked: before the fix the answer never left the client, after it the Host received it. The Windows and Mac clients passed unit tests and the build checks but have not been run yet.
+
+- **桌面端能回答提问卡片了 / Desktop clients can answer question cards**（[#59](https://github.com/ferretgeek/prokbot-plus/pull/59)，感谢 toRolex / thanks to toRolex）：Bot 提问时，在桌面客户端里选预设选项或输入自己的回答，卡片都会显示「Your answer didn't go through」，回答到不了 Host。原因是客户端交给界面的协调器端口没有带账户标识，官方界面就把这类按账户区分的请求当成账户已切换而拒绝。现在端口会带上本地工作区的标识，和界面拿到的登录状态一致，回答能正常发到 Host。Windows 可回退的旧版界面也会接受或忽略这个标识，不受影响。Android 和网页版这次没有改动。When the Bot asked a question, picking a preset option or typing your own answer in a desktop client left the card showing "Your answer didn't go through", and the answer never reached the Host. The client handed the interface a coordinator port without an account identifier, so the official interface refused account-scoped requests as if the account had changed. The port now carries the local workspace's identifier, matching the sign-in state the interface sees, and answers reach the Host. The older interfaces the Windows client can fall back to also accept or ignore the identifier, so they keep working. Android and the web client are unchanged in this release.
 
 ## ProkBot Plus 1.36.0 (2026-12-11)
 
