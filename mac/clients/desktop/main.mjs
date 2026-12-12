@@ -342,7 +342,8 @@ ipcMain.handle('sand:coordinator-port-request', event => {
   const { port1, port2 } = new MessageChannelMain();
   const dispose = gateway.attach(port1); ports.add(dispose);
   port1.on('close', () => ports.delete(dispose));
-  event.sender.postMessage('sand:coordinator-port', null, [port2]);
+  // Account-scoped renderer commands require the port to match the signed-in workspace.
+  event.sender.postMessage('sand:coordinator-port', { accountSlot: auth.authId }, [port2]);
 });
 
 app.whenReady().then(async () => {

@@ -4,6 +4,10 @@
 
 Versions start at ProkBot Plus 1.0.0; upstream ProkBot releases are listed at the end. Full notes for each version are in its [release](https://github.com/ferretgeek/prokbot-plus/releases) and the commit history.
 
+## 未发布 / Unreleased
+
+- 桌面客户端修复答题卡片提交失败。客户端为协调器端口传入本地工作区标识，自定义答案和预设选项都能发到 Host。Fixed question card submissions in the desktop client by identifying the local workspace on the coordinator port.
+
 ## ProkBot Plus 1.36.0 (2026-12-11)
 
 Host 导入的 `.cursor-plugin` 插件包现在会出现在客户端的「连接应用」里，管理页也有了插件管理界面。只有 Host 需要更新，要重新构建镜像；各客户端与 1.35.0 相同，不需要重新生成。改动通过了单元测试和管理页浏览器测试；Linux 1.11.1 桌面客户端在虚拟显示里连测试用 Host 试过插件卡片、详情、移除和重新添加，网页版的 1.1.0 和 0.71.2 界面由贡献者测过。iOS 没有实测，也还没有在运行中的 Host 上用真实模型试过。Plugin packages imported into the Host (`.cursor-plugin`) now show up under Connected Apps in the clients, and the admin page has a section for managing them. Only the Host needs updating, and its image has to be rebuilt; every client is the same as 1.35.0 and does not need rebuilding. The change passed unit tests and the admin page browser tests; the Linux 1.11.1 desktop client was run with a virtual display against a test Host to check the plugin card, its details, removing and re-adding it, and the contributor checked the web client with the 1.1.0 and 0.71.2 UIs. It was not tested on iOS, and has not yet been tried with a real model on a running Host.

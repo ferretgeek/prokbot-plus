@@ -15,7 +15,7 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-11)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-12)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
@@ -44,6 +44,8 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-11)
      of legacy installs and preserves occupied Start menu and URL entries.
 
 2. Shared desktop client (mac/clients/desktop/)
+   - main.mjs: identifies the local workspace on coordinator ports so
+     account-scoped requests such as question card answers reach the Host.
    - Cross-platform changes shared by the macOS, Windows and Linux clients:
      platform.mjs, main.mjs, connection.mjs, settings.mjs, sounds.mjs,
      connect.css, native-provider.mjs, codex-bridge.mjs, codex-process.mjs,
