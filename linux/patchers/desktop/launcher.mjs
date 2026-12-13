@@ -1,11 +1,9 @@
 // Generate the Linux portable launcher wrapper, user-level installer/uninstaller,
 // XDG .desktop entry and optional AppArmor profile for Ubuntu 24.04+ kernels.
-
 export const APP_ID = 'grokbot-local';
 export const APP_NAME = 'Grok Bot Local';
-
 export function launcherScript() {
-  return `#!/usr/bin/env sh
+    return `#!/usr/bin/env sh
 set -eu
 
 SELF=$0
@@ -57,9 +55,8 @@ fi
 exec "$BIN" --class=${APP_ID} "$@"
 `;
 }
-
 export function apparmorProfile(binaryPath) {
-  return `abi <abi/4.0>,
+    return `abi <abi/4.0>,
 include <tunables/global>
 
 profile "${APP_ID}" "${binaryPath}" flags=(unconfined) {
@@ -70,9 +67,8 @@ profile "${APP_ID}" "${binaryPath}" flags=(unconfined) {
 }
 `;
 }
-
 export function setupAppArmorScript() {
-  return `#!/usr/bin/env sh
+    return `#!/usr/bin/env sh
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -109,11 +105,10 @@ else
 fi
 `;
 }
-
 export function desktopEntry(execPath) {
-  const escaped = execPath.replace(/([\\"$`])/g, '\\$1');
-  const quoted = /\s/.test(execPath) ? `"${escaped}"` : execPath;
-  return `[Desktop Entry]
+    const escaped = execPath.replace(/([\\"$`])/g, '\\$1');
+    const quoted = /\s/.test(execPath) ? `"${escaped}"` : execPath;
+    return `[Desktop Entry]
 Name=${APP_NAME}
 Comment=Self-hosted Grok Bot desktop client
 Exec=${quoted} %U
@@ -125,9 +120,8 @@ MimeType=x-scheme-handler/${APP_ID};
 Categories=Development;Network;
 `;
 }
-
 export function installScript() {
-  return `#!/usr/bin/env sh
+    return `#!/usr/bin/env sh
 set -eu
 
 SOURCE_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -248,9 +242,8 @@ if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && \
 fi
 `;
 }
-
 export function uninstallScript() {
-  return `#!/usr/bin/env sh
+    return `#!/usr/bin/env sh
 set -eu
 
 DATA_HOME="\${XDG_DATA_HOME:-$HOME/.local/share}"

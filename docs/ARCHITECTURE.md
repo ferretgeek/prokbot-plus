@@ -315,7 +315,31 @@ Bot 和技能发布到自己的 Host，或在管理页「分享」导出、导�
 <a id="testing"></a>
 ## 测试与维护
 
-需要 Node.js 22.12+、Python 3.10+。提交前六套测试必须全部通过，每条单独运行：
+开发环境需要 Node.js 22.12+ 和 Python 3.10+。Node.js 22.12 的 Host 测试还要启用 `NODE_OPTIONS=--experimental-sqlite`。类型检查、Host 和网页版测试前先运行 `npm ci --prefix host/server --omit=dev --ignore-scripts`。
+
+**TypeScript 源码和交付文件**。修改 `src/` 下的源码。例如 `src/host/runtime/model-routing.mts` 生成 `host/runtime/model-routing.mjs`，浏览器端 `.ts` 生成 `.js`。Host 和桌面包各自包含一份由 `src/host/clients/shared/` 生成的通知频率与 Tailcat 模块，两份字节一致。Android 和网页共用桥接，网页组包时替换原生接口适配器。
+
+首次运行 `pnpm install --frozen-lockfile` 和 `npm ci --prefix host/server --omit=dev --ignore-scripts`。新增产物路径先登记在 `.gitattributes` 中。修改后运行 `pnpm build:ts`、`pnpm lint:ts` 和 `pnpm check:generated`。最后一条命令在临时目录严格编译两个项目并逐字节核对产物。发布包和 Docker 直接运行生成的 JavaScript。
+
+**手写 JavaScript 的范围**。花括号合并同类文件。只有第一行是种子清单锁定的运行时依赖，其余为当前的集成和维护取舍。测试保留 Node 直接执行的形式，方便解压独立平台包后验证。
+
+| 文件 | 保留原因 |
+| --- | --- |
+| `host/runtime/codex-prompt.mjs, reliability/{handoff-store,tool-journal,tool-order}.mjs` | Host d0a4baa 的种子清单逐字节校验这四项。 |
+| `host/runtime/reliability/{prepare,seed-manifest}.mjs` | 负责生成和校验上述清单。保留独立实现，便于排查种子差异。 |
+| `host/runtime/host.mjs, host-extensions.mjs, host-network.mjs` | 分别负责加载原版 Host、注册其私有扩展、替换 Node 内置网络函数。保留启动顺序和动态绑定。 |
+| `host/runtime/recovered-{blob-worker,computer,engine,harness,host-core,host-execution,host-flow,host-kernel,prompt-tools,storage,tool-framework,worker-pool}.mjs` | 各自绑定从原包生成的私有工厂。blob-worker 还内嵌工作线程代码。通用依赖排序和工厂构造已迁至 recovered-modules.mts。 |
+| `host/runtime/remote-box.mjs` | 与原版执行接口对接，内嵌 Python 文件传输程序。 |
+| `host/server/public/locales-en.js` | 翻译字典由 locales-en.d.ts 描述，保留单份可编辑数据。 |
+| `mac/clients/desktop/{main,browser-providers,local-exec}.mjs` | 分别接入 Electron 主进程、原包动态模块和按版本替换的执行守护程序。需要原生平台联调。 |
+| `mac/clients/desktop/{connect-preload,preload,preload-vnc,workspace-keys}.cjs` | 预加载入口使用 CommonJS，快捷键脚本还会被直接嵌入。 |
+| `mac/clients/desktop/{account-,computer-,general-,update-,}settings-extension.js` | 0.71.2 设置页补丁的源码，保留历史输入。 |
+| `windows/tools/desktop-recipes/{build,spec}.mjs, extensions/{account-section,computer-view,eager-app,general-pane,grok-local-i18n,library,update-view}.js` | 五平台共用的生成器、锚点和插入片段一起维护。片段字节变更会改变补丁。 |
+| `android/client/compat.js, web/client/boot-data.js, android/client/vnc-bridge.js` | 前两项必须在模块前作为传统脚本启动。后一项直接注入 VNC 页面。 |
+| `android/shell/release-shell.mjs` | 负责调用 Gradle 并更新 APK 摘要，改动需配套重建外壳。 |
+| `scripts/check-generated.mjs` | 先于编译器输出运行，负责生成和检查交付文件。 |
+
+提交前六套测试必须全部通过，每条单独运行：
 
 ```sh
 node ci/check-inputs.mjs                 # 固定版本、补丁清单和预编译外壳摘要
@@ -328,7 +352,6 @@ node --test "android/tests/*.test.mjs"   # Android 客户端
 node --test "web/tests/*.test.mjs"       # 网页版
 ```
 
-- Host 和网页版测试需要先执行 `npm ci --prefix host/server --omit=dev --ignore-scripts`。
 - 在 Git Bash 里运行 Host 测试时，PATH 里的 `/usr/bin/tar` 会让两项部署用例失败，要把 `C:\Windows\System32` 放在前面，使用 Windows 自带的 `tar.exe`。
 - **可靠性层的启动检查**：生成的 `seed/release-reliability/manifest.json`（`grokbot-release-seed/v2`）除了生成文件，还记录这些文件导入的运行时模块（目前是 `host/runtime/codex-prompt.mjs` 和 `host/runtime/reliability/` 的 `handoff-store.mjs`、`tool-journal.mjs`、`tool-order.mjs`，以及它们的相对导入）的 SHA-256。Host 启动时 `reliability/prepare.mjs` 逐一核对，并核对 `/data/runtime/reliable-core/<摘要>/` 里的缓存，任何一处被改过就拒绝启动。改了这几个模块或给它们加了导入，`host/tests/reliability-prepare.test.mjs` 会失败，需要重新生成 manifest recipe：用 `host/release/patch-host.py` 从官方 Host 原包生成到新目录；以原 `manifest.json` 的 `status` 为参数调用 `seed-manifest.mjs` 的 `writeSeedManifest(<输出>/seed/release-reliability, host/runtime, status)`；再运行 `python host/release/bytepatch.py create --source <输出>/original/host-main.cjs --target <输出>/seed/release-reliability/manifest.json --output <新文件>`，用它替换 `host/recipes/host/release-reliability__manifest.json.gbp.gz`。
 - **预编译 Tailcat**：`host/bin/grokbot-tailcat`、`host/bin/linux-arm64/grokbot-tailcat`、`mac/dist/network/grokbot-tailcat`、`mac/dist/network/x64/grokbot-tailcat` 和 `windows/dist/network/grokbot-tailcat.exe` 都由 `host/network/tailcat` 用 `host/network/build-tailcat.py --target linux-amd64|linux-arm64|darwin-arm64|darwin-amd64|windows-amd64 --output <目录>` 编译（Go 版本由 `go.mod` 经 `GOTOOLCHAIN` 固定，`CGO_ENABLED=0`）。先提交源码改动，再在干净的工作区编译、输出到仓库外，`go version -m` 才会显示 `vcs.modified=false`；之后复制进来并恢复可执行权限。`host/network/tailcat` 和 `ios/network/tailcat` 要保持一致。

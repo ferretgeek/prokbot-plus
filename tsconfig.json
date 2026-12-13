@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "lib": ["ES2022", "ES2024.Promise"],
+    "types": ["node"],
+    "rootDirs": ["src/host/clients", "src/mac/clients"],
+    "paths": {
+      "yaml": ["./host/server/node_modules/yaml/dist/index.d.ts"],
+      "@msgpack/msgpack": ["./host/server/node_modules/@msgpack/msgpack/dist.esm/index.d.ts"],
+      "@ozymandiasthegreat/vad": ["./host/server/node_modules/@ozymandiasthegreat/vad/typings/index.d.ts"],
+      "@modelcontextprotocol/sdk/*": ["./host/server/node_modules/@modelcontextprotocol/sdk/dist/esm/*"]
+    },
+    "rootDir": "src",
+    "strict": true,
+    "noEmit": true,
+    "noEmitOnError": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "newLine": "lf"
+  },
+  "include": ["src/**/*.mts"]
+}

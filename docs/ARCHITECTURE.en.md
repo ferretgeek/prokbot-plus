@@ -315,7 +315,31 @@ Per-Bot visibility for shared private skills and Host skills: `host/server/skill
 <a id="testing"></a>
 ## Tests and maintenance
 
-You need Node.js 22.12+ and Python 3.10+. All six suites must pass before a commit; run each command separately:
+Development requires Node.js 22.12+ and Python 3.10+. On Node.js 22.12, set `NODE_OPTIONS=--experimental-sqlite` for the Host tests. Run `npm ci --prefix host/server --omit=dev --ignore-scripts` before type checking and running the Host and web client tests.
+
+**TypeScript sources and shipped files**. Edit the files under `src/`. For example, `src/host/runtime/model-routing.mts` emits `host/runtime/model-routing.mjs`, and browser `.ts` files emit `.js`. Host and desktop archives each receive identical copies of the shared notification and Tailcat modules from `src/host/clients/shared/`. Android and Web share the same bridge. The web bundle replaces the native adapter.
+
+Run `pnpm install --frozen-lockfile` and `npm ci --prefix host/server --omit=dev --ignore-scripts` once. Register new output paths in `.gitattributes`. Run `pnpm build:ts`, `pnpm lint:ts` and `pnpm check:generated` after edits. The last command compiles both strict projects in a temporary directory and compares each output byte for byte. Platform packages and Docker run the generated JavaScript directly.
+
+**Handwritten JavaScript**. These paths use brace notation for related files. Only the first row lists hash-pinned runtime dependencies. For the others, the right column describes the integration or maintenance tradeoff. Tests run directly under Node for compatibility with standalone ZIPs.
+
+| Files | Why they stay separate |
+| --- | --- |
+| `host/runtime/codex-prompt.mjs, reliability/{handoff-store,tool-journal,tool-order}.mjs` | The d0a4baa seed manifest verifies these four files by hash. |
+| `host/runtime/reliability/{prepare,seed-manifest}.mjs` | These build and verify the seed manifest. Keeping them independent makes changes to the verifier easy to audit. |
+| `host/runtime/host.mjs, host-extensions.mjs, host-network.mjs` | These load the original Host, register private extensions and wrap Node networking functions. Initialization order and dynamic bindings matter. |
+| `host/runtime/recovered-{blob-worker,computer,engine,harness,host-core,host-execution,host-flow,host-kernel,prompt-tools,storage,tool-framework,worker-pool}.mjs` | These bind private factories generated from the original. The blob worker also embeds worker code. Shared dependency ordering and construction live in recovered-modules.mts. |
+| `host/runtime/remote-box.mjs` | The original execution interface runs embedded Python for file transfers. |
+| `host/server/public/locales-en.js` | The translation dictionary has one editable copy with a locales-en.d.ts declaration. |
+| `mac/clients/desktop/{main,browser-providers,local-exec}.mjs` | These integrate the Electron main process, original dynamic modules and version-specific daemon edits. Each needs native platform verification. |
+| `mac/clients/desktop/{connect-preload,preload,preload-vnc,workspace-keys}.cjs` | The preload entry points use CommonJS. The key handler is also embedded as a script. |
+| `mac/clients/desktop/{account-,computer-,general-,update-,}settings-extension.js` | These are source fragments for the 0.71.2 settings patches. |
+| `windows/tools/desktop-recipes/{build,spec}.mjs, extensions/{account-section,computer-view,eager-app,general-pane,grok-local-i18n,library,update-view}.js` | The five-platform recipe builder, anchors and inserted fragments stay together. Changing fragment bytes changes the patches. |
+| `android/client/compat.js, web/client/boot-data.js, android/client/vnc-bridge.js` | The first two run as classic scripts before modules. The third is injected directly into the VNC page. |
+| `android/shell/release-shell.mjs` | This invokes Gradle and updates the APK digest. Changes require a new shell build. |
+| `scripts/check-generated.mjs` | The build driver must run before compiler outputs exist. |
+
+All six suites must pass before a commit. Run each command separately:
 
 ```sh
 node ci/check-inputs.mjs                 # pinned versions, patch manifests and prebuilt shell digests
@@ -328,7 +352,6 @@ node --test "android/tests/*.test.mjs"   # Android client
 node --test "web/tests/*.test.mjs"       # web client
 ```
 
-- Run `npm ci --prefix host/server --omit=dev --ignore-scripts` before the Host and web client tests.
 - When running the Host tests in Git Bash, `/usr/bin/tar` on the PATH makes two deployment tests fail; put `C:\Windows\System32` first so the Windows `tar.exe` is used.
 - **Reliability layer startup check**: the generated `seed/release-reliability/manifest.json` (`grokbot-release-seed/v2`) records the SHA-256 of the generated files and also of the runtime modules they import (currently `host/runtime/codex-prompt.mjs` and `handoff-store.mjs`, `tool-journal.mjs` and `tool-order.mjs` in `host/runtime/reliability/`, plus their relative imports). At startup `reliability/prepare.mjs` checks each of them and the cache in `/data/runtime/reliable-core/<digest>/`, and refuses to start if anything was changed. If you change one of these modules or add an import to it, `host/tests/reliability-prepare.test.mjs` fails and the manifest recipe has to be regenerated: generate the Host files from the official Host archive into a new directory with `host/release/patch-host.py`; call `writeSeedManifest(<output>/seed/release-reliability, host/runtime, status)` from `seed-manifest.mjs`, passing the `status` of the existing `manifest.json`; then run `python host/release/bytepatch.py create --source <output>/original/host-main.cjs --target <output>/seed/release-reliability/manifest.json --output <new file>` and replace `host/recipes/host/release-reliability__manifest.json.gbp.gz` with it.
 - **Prebuilt Tailcat**: `host/bin/grokbot-tailcat`, `host/bin/linux-arm64/grokbot-tailcat`, `mac/dist/network/grokbot-tailcat`, `mac/dist/network/x64/grokbot-tailcat` and `windows/dist/network/grokbot-tailcat.exe` are all built from `host/network/tailcat` with `host/network/build-tailcat.py --target linux-amd64|linux-arm64|darwin-arm64|darwin-amd64|windows-amd64 --output <directory>` (the Go version pinned in `go.mod` through `GOTOOLCHAIN`, `CGO_ENABLED=0`). Commit the source change first and build from a clean tree with the output outside the repository, so `go version -m` shows `vcs.modified=false`; then copy the files in and restore the executable bits. Keep `host/network/tailcat` and `ios/network/tailcat` identical.

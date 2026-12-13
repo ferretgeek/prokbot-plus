@@ -30,7 +30,7 @@ jobs:
         run: throw 'Native installer acceptance requires a disposable GitHub-hosted Windows x64 VM.'
 
       - name: Check out only the installer source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, as in ci/regression-tests.yml
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, as in .github/workflows/ci.yml
         with:
           fetch-depth: 1
           persist-credentials: false

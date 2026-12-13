@@ -3,26 +3,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, realpath, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import {
-  currentProcessIdentity,
-  cursorPluginId,
-  isProcessIdentityStale,
-  PROCESS_INSTANCE_ID,
-  resolveCursorPluginStateDir,
-  withCursorPluginLeaseLock,
-} from '../server/cursor-plugins.mjs';
+import { currentProcessIdentity, cursorPluginId, isProcessIdentityStale, PROCESS_INSTANCE_ID, resolveCursorPluginStateDir, withCursorPluginLeaseLock, } from '../server/cursor-plugins.mjs';
 import { readJson } from '../server/storage.mjs';
 import { packagePath } from '../server/package-files.mjs';
-
 // compose.memory.yaml mounts host-data/plugins read-only at this exact path on same-machine Boxes.
 export const MOUNTED_PLUGINS_ROOT = '/data/runtime/host-data/plugins';
 // Managed remote/unmounted mirror stays outside /workspace (like /home/box/.grokbot-apps).
 export const BOX_PLUGINS_ROOT = '/home/box/.grokbot-plugins';
-
 const RETIRED_BOX_PREFIX_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}-[0-9a-f]{12}$/;
 const LEASE_HOLDER_KEY = `${process.pid}:${PROCESS_INSTANCE_ID}`;
-const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
-
+const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 const PY_DIR_HELPERS = `import os,stat,hashlib,json,shutil,sys
 DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 FILE_FLAGS=os.O_RDONLY|os.O_NOFOLLOW
@@ -90,7 +80,6 @@ def prefix_fingerprint(dfd):
  if not walk(dfd, ''): return None
  return hashlib.sha256(json.dumps(entries, separators=(',', ':')).encode('utf-8')).hexdigest()
 `;
-
 const quickCheckPrefixes = `${PY_DIR_HELPERS}
 try:
  root_fd=open_root(sys.argv[1], create=False)
@@ -113,7 +102,6 @@ try:
 finally:
  os.close(root_fd)
 `;
-
 const checkFromManifest = `${PY_DIR_HELPERS}
 root_fd=open_root(sys.argv[1], create=True)
 try:
@@ -175,7 +163,6 @@ try:
 finally:
  os.close(root_fd)
 `;
-
 // Unlink the uploaded file immediately after opening its FD, verify SHA-256 on the unlinked FD,
 // write verified bytes to an O_CREAT|O_EXCL|O_NOFOLLOW temp file inside the target dir FD,
 // atomically replace, and confirm the final file's (st_dev, st_ino) matches the written FD.
@@ -234,7 +221,6 @@ try:
 finally:
  os.close(root_fd)
 `;
-
 const sealPrefixes = `${PY_DIR_HELPERS}
 root_fd=open_root(sys.argv[1], create=False)
 try:
@@ -263,7 +249,6 @@ try:
 finally:
  os.close(root_fd)
 `;
-
 const removeRetiredFromManifest = `${PY_DIR_HELPERS}
 if not shutil.rmtree.avoids_symlink_attacks: raise ValueError('unsafe rmtree')
 try:
@@ -293,12 +278,10 @@ try:
 finally:
  os.close(root_fd)
 `;
-
 const ensureRootDir = `${PY_DIR_HELPERS}
 root_fd=open_root(sys.argv[1], create=True)
 os.close(root_fd)
 `;
-
 const pluginTurn = new AsyncLocalStorage();
 const pinnedPluginManifest = new AsyncLocalStorage();
 const activePluginTurns = new Set();
@@ -310,295 +293,293 @@ let leaseQueue = Promise.resolve();
 let publishedStoreQueue = Promise.resolve();
 let sweep;
 let cleanupRetryAt = 0;
-
 export function withPinnedPluginManifest(manifest, callback) {
-  return pinnedPluginManifest.run(manifest, callback);
+    return pinnedPluginManifest.run(manifest, callback);
 }
-
 export function currentPinnedPluginManifest() {
-  return pinnedPluginManifest.getStore();
+    return pinnedPluginManifest.getStore();
 }
-
 function defaultHostDataDir(env = process.env) {
-  return resolve(env?.SAND_DATA_ROOT ?? join(env?.GROKBOT_STATE_DIR ?? '/research/state', 'host-data'));
+    return resolve(env?.SAND_DATA_ROOT ?? join(env?.GROKBOT_STATE_DIR ?? '/research/state', 'host-data'));
 }
-
 function resolveStateDir({ stateDir, dataDir, hostDataDir, env = process.env } = {}) {
-  return resolveCursorPluginStateDir({ stateDir, dataDir, hostDataDir, env });
+    return resolveCursorPluginStateDir({ stateDir, dataDir, hostDataDir, env });
 }
-
 async function writeAtomicJson(destination, payload, mode = 0o600) {
-  await mkdir(join(destination, '..'), { recursive: true, mode: 0o700 });
-  const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode });
-  await chmod(temporary, mode);
-  await rename(temporary, destination);
+    await mkdir(join(destination, '..'), { recursive: true, mode: 0o700 });
+    const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode });
+    await chmod(temporary, mode);
+    await rename(temporary, destination);
 }
-
 async function isRevisionDirPresent(hostDataDir, revKey) {
-  const [id, rev12, ...extra] = String(revKey).split('/');
-  if (!id || !rev12 || extra.length) return false;
-  try {
-    const dirPath = join(resolve(hostDataDir), 'plugins', 'cursor-plugins', cursorPluginId(id), packagePath(rev12));
-    const info = await lstat(dirPath);
-    return !info.isSymbolicLink() && info.isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-export async function allRevisionDirsExist(hostDataDir, revKeys) {
-  for (const revKey of revKeys ?? []) {
-    if (!await isRevisionDirPresent(hostDataDir, revKey)) return false;
-  }
-  return true;
-}
-
-async function verifyRevisionDirsExist(hostDataDir, revKeys) {
-  const base = join(resolve(hostDataDir), 'plugins', 'cursor-plugins');
-  for (const revKey of revKeys) {
     const [id, rev12, ...extra] = String(revKey).split('/');
-    if (!id || !rev12 || extra.length) throw new Error(`Invalid plugin revision lease key: ${revKey}`);
-    const dirPath = join(base, cursorPluginId(id), packagePath(rev12));
-    const info = await lstat(dirPath);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new Error(`Plugin revision directory unavailable for lease: ${revKey}`);
+    if (!id || !rev12 || extra.length)
+        return false;
+    try {
+        const dirPath = join(resolve(hostDataDir), 'plugins', 'cursor-plugins', cursorPluginId(id), packagePath(rev12));
+        const info = await lstat(dirPath);
+        return !info.isSymbolicLink() && info.isDirectory();
     }
-  }
+    catch {
+        return false;
+    }
 }
-
-async function flushActiveHostLeasesLocked(hostDataDir, stateDir, verifyRevKeys = []) {
-  const resolvedHost = resolve(hostDataDir);
-  const resolvedState = resolve(stateDir);
-  if (verifyRevKeys.length) await verifyRevisionDirsExist(resolvedHost, verifyRevKeys);
-  const path = join(resolvedState, 'active-leases.json');
-  const existing = await readJson(path, null);
-  const holders = {};
-  if (existing && typeof existing === 'object') {
-    if (existing.holders && typeof existing.holders === 'object') {
-      for (const [holderKey, entry] of Object.entries(existing.holders)) {
-        if (Array.isArray(entry)) {
-          const pid = Number(holderKey);
-          if (isProcessIdentityStale({ pid })) continue;
-          const revs = [...new Set(entry.filter(item => typeof item === 'string' && item))].sort();
-          if (revs.length) holders[holderKey] = { pid, revisions: revs };
-        } else if (entry && typeof entry === 'object' && Array.isArray(entry.revisions)) {
-          if (isProcessIdentityStale(entry)) continue;
-          const revs = [...new Set(entry.revisions.filter(item => typeof item === 'string' && item))].sort();
-          if (revs.length) holders[holderKey] = { ...entry, revisions: revs };
+export async function allRevisionDirsExist(hostDataDir, revKeys) {
+    for (const revKey of revKeys ?? []) {
+        if (!await isRevisionDirPresent(hostDataDir, revKey))
+            return false;
+    }
+    return true;
+}
+async function verifyRevisionDirsExist(hostDataDir, revKeys) {
+    const base = join(resolve(hostDataDir), 'plugins', 'cursor-plugins');
+    for (const revKey of revKeys) {
+        const [id, rev12, ...extra] = String(revKey).split('/');
+        if (!id || !rev12 || extra.length)
+            throw new Error(`Invalid plugin revision lease key: ${revKey}`);
+        const dirPath = join(base, cursorPluginId(id), packagePath(rev12));
+        const info = await lstat(dirPath);
+        if (info.isSymbolicLink() || !info.isDirectory()) {
+            throw new Error(`Plugin revision directory unavailable for lease: ${revKey}`);
         }
-      }
-    } else if (Array.isArray(existing.revisions) && !isProcessIdentityStale(existing)) {
-      const revs = [...new Set(existing.revisions.filter(item => typeof item === 'string' && item))].sort();
-      if (revs.length) holders[String(existing.pid)] = { pid: existing.pid, revisions: revs };
     }
-  }
-  const counts = activeHostLeasesByStateDir.get(resolvedState);
-  const ownRevisions = counts ? [...counts.keys()].sort() : [];
-  if (ownRevisions.length) {
-    holders[LEASE_HOLDER_KEY] = { ...currentProcessIdentity(), revisions: ownRevisions };
-  } else {
-    delete holders[LEASE_HOLDER_KEY];
-  }
-  const merged = [...new Set(Object.values(holders).flatMap(entry => entry.revisions ?? []))].sort();
-  await writeAtomicJson(path, { version: 3, ...currentProcessIdentity(), holders, revisions: merged }, 0o600);
 }
-
+async function flushActiveHostLeasesLocked(hostDataDir, stateDir, verifyRevKeys = []) {
+    const resolvedHost = resolve(hostDataDir);
+    const resolvedState = resolve(stateDir);
+    if (verifyRevKeys.length)
+        await verifyRevisionDirsExist(resolvedHost, verifyRevKeys);
+    const path = join(resolvedState, 'active-leases.json');
+    const existing = await readJson(path, null);
+    const holders = {};
+    if (existing && typeof existing === 'object') {
+        if (existing.holders && typeof existing.holders === 'object') {
+            for (const [holderKey, entry] of Object.entries(existing.holders)) {
+                if (Array.isArray(entry)) {
+                    const pid = Number(holderKey);
+                    if (isProcessIdentityStale({ pid }))
+                        continue;
+                    const revs = [...new Set(entry.filter((item) => typeof item === 'string' && item.length > 0))].sort();
+                    if (revs.length)
+                        holders[holderKey] = { pid, revisions: revs };
+                }
+                else if (entry && typeof entry === 'object' && 'revisions' in entry && Array.isArray(entry.revisions)) {
+                    if (isProcessIdentityStale(entry))
+                        continue;
+                    const revs = [...new Set(entry.revisions.filter((item) => typeof item === 'string' && item.length > 0))].sort();
+                    if (revs.length)
+                        holders[holderKey] = { ...entry, revisions: revs };
+                }
+            }
+        }
+        else if (Array.isArray(existing.revisions) && !isProcessIdentityStale(existing)) {
+            const revs = [...new Set(existing.revisions.filter((item) => typeof item === 'string' && item.length > 0))].sort();
+            if (revs.length)
+                holders[String(existing.pid)] = { pid: existing.pid, revisions: revs };
+        }
+    }
+    const counts = activeHostLeasesByStateDir.get(resolvedState);
+    const ownRevisions = counts ? [...counts.keys()].sort() : [];
+    if (ownRevisions.length) {
+        holders[LEASE_HOLDER_KEY] = { ...currentProcessIdentity(), revisions: ownRevisions };
+    }
+    else {
+        Reflect.deleteProperty(holders, LEASE_HOLDER_KEY);
+    }
+    const merged = [...new Set(Object.values(holders).flatMap(entry => entry.revisions ?? []))].sort();
+    await writeAtomicJson(path, { version: 3, ...currentProcessIdentity(), holders, revisions: merged }, 0o600);
+}
 function scheduleLeaseFlushRetry(hostDataDir, stateDir, log = console.warn) {
-  const resolvedState = resolve(stateDir);
-  if (leaseFlushRetryTimers.has(resolvedState)) return;
-  const timer = setTimeout(() => {
-    leaseFlushRetryTimers.delete(resolvedState);
-    const op = leaseQueue.catch(() => {}).then(() =>
-      withCursorPluginLeaseLock(resolvedState, () => flushActiveHostLeasesLocked(hostDataDir, resolvedState)),
-    );
-    leaseQueue = op.catch(error => {
-      log(`[cursor-plugins] retry flushing released host leases failed: ${error.message}`);
-    });
-  }, 1000);
-  timer.unref();
-  leaseFlushRetryTimers.set(resolvedState, timer);
+    const resolvedState = resolve(stateDir);
+    if (leaseFlushRetryTimers.has(resolvedState))
+        return;
+    const timer = setTimeout(() => {
+        leaseFlushRetryTimers.delete(resolvedState);
+        const op = leaseQueue.catch(() => { }).then(() => withCursorPluginLeaseLock(resolvedState, () => flushActiveHostLeasesLocked(hostDataDir, resolvedState)));
+        leaseQueue = op.catch(error => {
+            log(`[cursor-plugins] retry flushing released host leases failed: ${error.message}`);
+        });
+    }, 1000);
+    timer.unref();
+    leaseFlushRetryTimers.set(resolvedState, timer);
 }
-
 /**
  * Acquire ref-counted Host revision leases under the cross-process lease lock shared with
  * admin materializer pruning. Verifies every revision directory still exists on disk before
  * recording the lease and fails closed on any verification or persistence error.
  */
-export async function acquireHostLeases(
-  hostDataDir,
-  revKeys,
-  { stateDir, dataDir, env = process.env, timeoutMs } = {},
-) {
-  const uniqueKeys = [...new Set((revKeys ?? []).filter(item => typeof item === 'string' && item))];
-  if (!uniqueKeys.length) return;
-  const resolvedHost = resolve(hostDataDir);
-  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir: resolvedHost, env });
-  const op = leaseQueue.catch(() => {}).then(() =>
-    withCursorPluginLeaseLock(resolvedState, async () => {
-      let counts = activeHostLeasesByStateDir.get(resolvedState);
-      if (!counts) {
-        counts = new Map();
-        activeHostLeasesByStateDir.set(resolvedState, counts);
-      }
-      for (const key of uniqueKeys) counts.set(key, (counts.get(key) ?? 0) + 1);
-      try {
-        await flushActiveHostLeasesLocked(resolvedHost, resolvedState, uniqueKeys);
-      } catch (error) {
-        for (const key of uniqueKeys) {
-          const count = counts.get(key) ?? 0;
-          if (count <= 1) counts.delete(key);
-          else counts.set(key, count - 1);
+export async function acquireHostLeases(hostDataDir, revKeys, { stateDir, dataDir, env = process.env, timeoutMs } = {}) {
+    const uniqueKeys = [...new Set((revKeys ?? []).filter(item => typeof item === 'string' && item))];
+    if (!uniqueKeys.length)
+        return;
+    const resolvedHost = resolve(hostDataDir);
+    const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir: resolvedHost, env });
+    const op = leaseQueue.catch(() => { }).then(() => withCursorPluginLeaseLock(resolvedState, async () => {
+        let counts = activeHostLeasesByStateDir.get(resolvedState);
+        if (!counts) {
+            counts = new Map();
+            activeHostLeasesByStateDir.set(resolvedState, counts);
         }
-        if (counts.size === 0) activeHostLeasesByStateDir.delete(resolvedState);
-        throw error;
-      }
-    }, timeoutMs ? { timeoutMs } : undefined),
-  );
-  leaseQueue = op.catch(() => {});
-  return op;
+        for (const key of uniqueKeys)
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+        try {
+            await flushActiveHostLeasesLocked(resolvedHost, resolvedState, uniqueKeys);
+        }
+        catch (error) {
+            for (const key of uniqueKeys) {
+                const count = counts.get(key) ?? 0;
+                if (count <= 1)
+                    counts.delete(key);
+                else
+                    counts.set(key, count - 1);
+            }
+            if (counts.size === 0)
+                activeHostLeasesByStateDir.delete(resolvedState);
+            throw error;
+        }
+    }, timeoutMs ? { timeoutMs } : undefined));
+    leaseQueue = op.catch(() => { });
+    return op;
 }
-
 /**
  * Release ref-counted Host revision leases. Decrements in-memory refcounts before acquiring
  * the cross-process lock so a transient lock timeout never leaks a revision permanently;
  * schedules an unref'd flush retry if persistence fails.
  */
-export async function releaseHostLeases(
-  hostDataDir,
-  revKeys,
-  { stateDir, dataDir, env = process.env, timeoutMs, log = console.warn } = {},
-) {
-  const uniqueKeys = [...new Set((revKeys ?? []).filter(item => typeof item === 'string' && item))];
-  if (!uniqueKeys.length) return;
-  const resolvedHost = resolve(hostDataDir);
-  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir: resolvedHost, env });
-  const op = leaseQueue.catch(() => {}).then(async () => {
-    const counts = activeHostLeasesByStateDir.get(resolvedState);
-    if (!counts) return;
-    let changed = false;
-    for (const key of uniqueKeys) {
-      const count = counts.get(key) ?? 0;
-      if (count <= 1) {
-        if (counts.delete(key)) changed = true;
-      } else {
-        counts.set(key, count - 1);
-      }
-    }
-    if (counts.size === 0) activeHostLeasesByStateDir.delete(resolvedState);
-    if (!changed) return;
-    try {
-      await withCursorPluginLeaseLock(
-        resolvedState,
-        () => flushActiveHostLeasesLocked(resolvedHost, resolvedState),
-        timeoutMs ? { timeoutMs } : undefined,
-      );
-    } catch (error) {
-      log(`[cursor-plugins] failed to flush released host leases: ${error.message}`);
-      scheduleLeaseFlushRetry(resolvedHost, resolvedState, log);
-    }
-  });
-  leaseQueue = op.catch(() => {});
-  return op;
+export async function releaseHostLeases(hostDataDir, revKeys, { stateDir, dataDir, env = process.env, timeoutMs, log = console.warn } = {}) {
+    const uniqueKeys = [...new Set((revKeys ?? []).filter(item => typeof item === 'string' && item))];
+    if (!uniqueKeys.length)
+        return;
+    const resolvedHost = resolve(hostDataDir);
+    const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir: resolvedHost, env });
+    const op = leaseQueue.catch(() => { }).then(async () => {
+        const counts = activeHostLeasesByStateDir.get(resolvedState);
+        if (!counts)
+            return;
+        let changed = false;
+        for (const key of uniqueKeys) {
+            const count = counts.get(key) ?? 0;
+            if (count <= 1) {
+                if (counts.delete(key))
+                    changed = true;
+            }
+            else {
+                counts.set(key, count - 1);
+            }
+        }
+        if (counts.size === 0)
+            activeHostLeasesByStateDir.delete(resolvedState);
+        if (!changed)
+            return;
+        try {
+            await withCursorPluginLeaseLock(resolvedState, () => flushActiveHostLeasesLocked(resolvedHost, resolvedState), timeoutMs ? { timeoutMs } : undefined);
+        }
+        catch (error) {
+            log(`[cursor-plugins] failed to flush released host leases: ${error.message}`);
+            scheduleLeaseFlushRetry(resolvedHost, resolvedState, log);
+        }
+    });
+    leaseQueue = op.catch(() => { });
+    return op;
 }
-
 function boxKeyFor(box, env = process.env) {
-  const described = box?.describe?.();
-  if (typeof described?.host === 'string' && described.host.trim()) return `remote:${described.host.trim()}`;
-  if (typeof env?.GROKBOT_EXECUTION_URL === 'string' && env.GROKBOT_EXECUTION_URL.trim()) {
-    return `url:${env.GROKBOT_EXECUTION_URL.trim()}`;
-  }
-  return 'default';
+    const described = box?.describe?.();
+    if (typeof described?.host === 'string' && described.host.trim())
+        return `remote:${described.host.trim()}`;
+    if (typeof env?.GROKBOT_EXECUTION_URL === 'string' && env.GROKBOT_EXECUTION_URL.trim()) {
+        return `url:${env.GROKBOT_EXECUTION_URL.trim()}`;
+    }
+    return 'default';
 }
-
 function mutateBoxPublished(stateDir, mutator) {
-  const storePath = join(resolve(stateDir), 'box-published.json');
-  const next = publishedStoreQueue.catch(() => {}).then(async () => {
-    const state = await readJson(storePath, { version: 1, boxes: {} });
-    if (!state.boxes || typeof state.boxes !== 'object') state.boxes = {};
-    const result = await mutator(state.boxes);
-    await writeAtomicJson(storePath, { version: 1, boxes: state.boxes }, 0o600);
-    return result;
-  });
-  publishedStoreQueue = next;
-  return next;
+    const storePath = join(resolve(stateDir), 'box-published.json');
+    const next = publishedStoreQueue.catch(() => { }).then(async () => {
+        const state = await readJson(storePath, { version: 1, boxes: {} });
+        if (!state.boxes || typeof state.boxes !== 'object')
+            state.boxes = {};
+        const result = await mutator(state.boxes);
+        await writeAtomicJson(storePath, { version: 1, boxes: state.boxes }, 0o600);
+        return result;
+    });
+    publishedStoreQueue = next;
+    return next;
 }
-
 /** True when the execution desktop reads host-data/plugins through the read-only mount. */
 export function pluginsMountedOnBox(pluginsRoot, env = process.env) {
-  return env?.GROKBOT_HOST_MEMORY_MOUNTS === '1'
-    && !env?.GROKBOT_EXECUTION_URL
-    && resolve(pluginsRoot) === MOUNTED_PLUGINS_ROOT;
+    return env?.GROKBOT_HOST_MEMORY_MOUNTS === '1'
+        && !env?.GROKBOT_EXECUTION_URL
+        && resolve(pluginsRoot) === MOUNTED_PLUGINS_ROOT;
 }
-
 /** Deterministic Box-readable install root for a materialized Cursor plugin. */
 export function resolvePluginBoxInstallPath(plugin, { hostDataDir, env = process.env } = {}) {
-  const hostInstallPath = resolve(plugin.installPath);
-  const pluginsRoot = join(resolve(hostDataDir ?? defaultHostDataDir(env)), 'plugins');
-  if (pluginsMountedOnBox(pluginsRoot, env)) return hostInstallPath;
-  const prefix = packagePath(`${cursorPluginId(plugin.id)}-${String(plugin.revision).slice(0, 12)}`);
-  return `${BOX_PLUGINS_ROOT}/${prefix}`;
+    const hostInstallPath = resolve(plugin.installPath);
+    const pluginsRoot = join(resolve(hostDataDir ?? defaultHostDataDir(env)), 'plugins');
+    if (pluginsMountedOnBox(pluginsRoot, env))
+        return hostInstallPath;
+    const prefix = packagePath(`${cursorPluginId(plugin.id)}-${String(plugin.revision).slice(0, 12)}`);
+    return `${BOX_PLUGINS_ROOT}/${prefix}`;
 }
-
 /** Track all Harness runs (parent turns and subagents) so Box sweeps and Host lease releases wait until completion. */
 export function wrapCursorPluginTurns(createRunShell) {
-  return (...args) => {
-    const shell = createRunShell(...args);
-    return {
-      ...shell,
-      async run(...runArgs) {
-        const turn = { leasedHostRevisions: null, leasedHostDataDir: null, leasedStateDir: null };
-        activePluginTurns.add(turn);
-        try {
-          if (sweep) await sweep;
-          return await pluginTurn.run(turn, () => shell.run(...runArgs));
-        } finally {
-          activePluginTurns.delete(turn);
-          if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
-            await releaseHostLeases(turn.leasedHostDataDir, turn.leasedHostRevisions, {
-              stateDir: turn.leasedStateDir,
-            });
-          }
-        }
-      },
+    return (...args) => {
+        const shell = createRunShell(...args);
+        return {
+            ...shell,
+            async run(...runArgs) {
+                const turn = { leasedHostRevisions: null, leasedHostDataDir: null, leasedStateDir: null };
+                activePluginTurns.add(turn);
+                try {
+                    if (sweep)
+                        await sweep;
+                    return await pluginTurn.run(turn, () => shell.run(...runArgs));
+                }
+                finally {
+                    activePluginTurns.delete(turn);
+                    if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
+                        await releaseHostLeases(turn.leasedHostDataDir, turn.leasedHostRevisions, {
+                            stateDir: turn.leasedStateDir ?? undefined,
+                        });
+                    }
+                }
+            },
+        };
     };
-  };
 }
-
 export function currentCursorPlugins() {
-  return pluginTurn.getStore()?.cursorPlugins;
+    return pluginTurn.getStore()?.cursorPlugins;
 }
-
 export function recordShadowedPluginSubagents(keys) {
-  const turn = pluginTurn.getStore();
-  if (!turn) return;
-  turn.shadowedPluginSubagents = new Set(keys);
+    const turn = pluginTurn.getStore();
+    if (!turn)
+        return;
+    turn.shadowedPluginSubagents = new Set(keys);
 }
-
 export function isPluginSubagentShadowedInTurn(key) {
-  return Boolean(key && pluginTurn.getStore()?.shadowedPluginSubagents?.has(key));
+    return Boolean(key && pluginTurn.getStore()?.shadowedPluginSubagents?.has(key));
 }
-
 async function readVerifiedHostFile(installPath, relativePath, expectedSha256) {
-  const realRoot = await realpath(installPath);
-  const target = join(realRoot, ...packagePath(relativePath).split('/'));
-  const realTarget = await realpath(target);
-  if (realTarget !== target || !realTarget.startsWith(`${realRoot}/`)) {
-    throw new Error(`Refusing plugin file outside install root: ${relativePath}`);
-  }
-  const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) throw new Error(`Plugin entry is not a regular file: ${relativePath}`);
-    const bytes = await handle.readFile();
-    const actualSha256 = createHash('sha256').update(bytes).digest('hex');
-    if (actualSha256 !== expectedSha256) throw new Error(`Plugin file changed during sync: ${relativePath}`);
-    return bytes;
-  } finally {
-    await handle.close();
-  }
+    const realRoot = await realpath(installPath);
+    const target = join(realRoot, ...packagePath(relativePath).split('/'));
+    const realTarget = await realpath(target);
+    if (realTarget !== target || !realTarget.startsWith(`${realRoot}/`)) {
+        throw new Error(`Refusing plugin file outside install root: ${relativePath}`);
+    }
+    const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    try {
+        const info = await handle.stat();
+        if (!info.isFile())
+            throw new Error(`Plugin entry is not a regular file: ${relativePath}`);
+        const bytes = await handle.readFile();
+        const actualSha256 = createHash('sha256').update(bytes).digest('hex');
+        if (actualSha256 !== expectedSha256)
+            throw new Error(`Plugin file changed during sync: ${relativePath}`);
+        return bytes;
+    }
+    finally {
+        await handle.close();
+    }
 }
-
 /**
  * Expose materialized .cursor-plugin directory trees to the execution Box read-only.
  * Same-machine deployments with compose.memory.yaml reuse the read-only host-data/plugins mount
@@ -608,330 +589,302 @@ async function readVerifiedHostFile(installPath, relativePath, expectedSha256) {
  * caching (skipping re-hashing and disk writes when active revisions are already verified),
  * and persisted published-version tracking for idle-only reclamation.
  */
-export async function syncCursorPluginFiles(
-  options,
-  library,
-  {
-    host = defaultHostDataDir(),
-    dataDir,
-    stateDir,
-    env = process.env,
-    turn = pluginTurn.getStore(),
-    manifest: preloadedManifest,
-    forceVerify = false,
-  } = {},
-) {
-  const box = options?.remoteBox;
-  if (!host || !box) return new Map();
-  const hostDataDir = resolve(host);
-  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir, env });
-  const manifestPath = join(resolvedState, 'cursor-plugins-manifest.json');
-  const manifest = preloadedManifest ?? await readJson(manifestPath, { plugins: [] });
-  const activePlugins = manifest.plugins ?? [];
-  const paths = new Map();
-
-  const revKeys = activePlugins.map(plugin => `${plugin.id}/${String(plugin.revision).slice(0, 12)}`);
-  if (turn && activePluginTurns.has(turn) && revKeys.length && !turn.leasedHostRevisions) {
-    // Register Host revision leases for BOTH mounted and remote turns (FileSkillStore reads Host files).
-    await acquireHostLeases(hostDataDir, revKeys, { stateDir: resolvedState });
-    turn.leasedHostRevisions = revKeys;
-    turn.leasedHostDataDir = hostDataDir;
-    turn.leasedStateDir = resolvedState;
-  }
-
-  if (pluginsMountedOnBox(join(hostDataDir, 'plugins'), env)) {
-    for (const plugin of activePlugins) {
-      const hostInstallPath = resolve(plugin.installPath);
-      paths.set(plugin.id, { hostInstallPath, boxInstallPath: hostInstallPath, revision: plugin.revision });
+export async function syncCursorPluginFiles(options, library, { host = defaultHostDataDir(), dataDir, stateDir, env = process.env, turn = pluginTurn.getStore(), manifest: preloadedManifest, forceVerify = false, } = {}) {
+    const box = options?.remoteBox;
+    if (!host || !box)
+        return new Map();
+    const hostDataDir = resolve(host);
+    const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir, env });
+    const manifestPath = join(resolvedState, 'cursor-plugins-manifest.json');
+    const manifest = preloadedManifest ?? await readJson(manifestPath, { plugins: [] });
+    const activePlugins = manifest.plugins ?? [];
+    const paths = new Map();
+    const revKeys = activePlugins.map(plugin => `${plugin.id}/${String(plugin.revision).slice(0, 12)}`);
+    if (turn && activePluginTurns.has(turn) && revKeys.length && !turn.leasedHostRevisions) {
+        // Register Host revision leases for BOTH mounted and remote turns (FileSkillStore reads Host files).
+        await acquireHostLeases(hostDataDir, revKeys, { stateDir: resolvedState });
+        turn.leasedHostRevisions = revKeys;
+        turn.leasedHostDataDir = hostDataDir;
+        turn.leasedStateDir = resolvedState;
     }
-    return paths;
-  }
-
-  const boxKey = boxKeyFor(box, env);
-  const prior = owners.get(box) ?? Promise.resolve();
-  const pending = prior.catch(() => {}).then(async () => {
-    const files = [];
-    const activePrefixes = [];
-    const manifestKeyByPrefix = new Map();
-    for (const plugin of activePlugins) {
-      const id = cursorPluginId(plugin.id);
-      const rev12 = String(plugin.revision).slice(0, 12);
-      const prefix = packagePath(`${id}-${rev12}`);
-      const hostInstallPath = resolve(plugin.installPath);
-      const boxInstallPath = `${BOX_PLUGINS_ROOT}/${prefix}`;
-      activePrefixes.push(prefix);
-      paths.set(id, { hostInstallPath, boxInstallPath, revision: plugin.revision });
-      const prefixEntries = [];
-      for (const file of plugin.files ?? []) {
-        const rel = packagePath(file.path);
-        const boxRelativePath = `${prefix}/${rel}`;
-        prefixEntries.push(`${rel}:${file.sha256}`);
-        files.push({
-          prefix,
-          hostInstallPath,
-          relativePath: rel,
-          boxRelativePath,
-          sha256: file.sha256,
-        });
-      }
-      prefixEntries.sort();
-      manifestKeyByPrefix.set(prefix, createHash('sha256').update(prefixEntries.join('\n')).digest('hex'));
-    }
-
-    const soleActiveTurn = () => (!turn && activePluginTurns.size === 0)
-      || (turn && activePluginTurns.size === 1 && activePluginTurns.has(turn));
-    const canSweep = soleActiveTurn();
-
-    const publishedStorePath = join(resolvedState, 'box-published.json');
-    const publishedStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
-    const knownForBox = new Set(Array.isArray(publishedStore.boxes?.[boxKey]) ? publishedStore.boxes[boxKey] : []);
-    const verifiedForBox = verifiedPrefixesByBox.get(box);
-    const cachedPrefixes = [];
-    const unverifiedPrefixes = [];
-    for (const prefix of activePrefixes) {
-      const entry = !forceVerify && verifiedForBox ? verifiedForBox.get(prefix) : undefined;
-      if (entry && entry.manifestKey === manifestKeyByPrefix.get(prefix) && typeof entry.statFingerprint === 'string' && entry.statFingerprint) {
-        cachedPrefixes.push(prefix);
-      } else {
-        unverifiedPrefixes.push(prefix);
-      }
-    }
-    const activePrefixSet = new Set(activePrefixes);
-    const hasPotentialRetired = canSweep
-      && Date.now() >= cleanupRetryAt
-      && [...knownForBox].some(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !activePrefixSet.has(name));
-
-    if (cachedPrefixes.length === 0 && unverifiedPrefixes.length === 0 && !hasPotentialRetired) {
-      return paths;
-    }
-
-    const [ctx, cancel] = library.createContext().withCancel();
-    const timer = setTimeout(() => cancel(new Error('Cursor plugin synchronization timed out')), files.length ? 120_000 : 10_000);
-    const { shellExecutorResource, buildHostShellArgs } = library.getComputerRecoveryBindings();
-    let shell;
-    const ensureShell = async () => {
-      if (shell) return shell;
-      const connection = await box.ensureReady(ctx, options.getAgentId?.());
-      shell = connection.remoteAccessor.get(shellExecutorResource);
-      return shell;
-    };
-    const run = async command => {
-      const result = await shell.execute(ctx, buildHostShellArgs({
-        command,
-        name: 'python3',
-        workingDirectory: '/workspace',
-        toolCallId: `cursor-plugins-sync-${randomUUID()}`,
-      }));
-      if (result.result?.case !== 'success' || result.result.value.exitCode !== 0) {
-        throw new Error('Cursor plugin synchronization failed on the execution node');
-      }
-      return result.result.value.stdout;
-    };
-
-    try {
-      // Cheap per-turn integrity probe for cached prefixes: verifies 0555/0444 sealing and
-      // inode/size/mtime/ctime fingerprint without reading file contents or rewriting metadata.
-      if (cachedPrefixes.length) {
-        await ensureShell();
-        const quickResult = JSON.parse(await run(
-          `python3 -c ${quote(quickCheckPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify(cachedPrefixes))}`,
-        ));
-        for (const prefix of cachedPrefixes) {
-          const expected = verifiedForBox?.get(prefix)?.statFingerprint;
-          if (!expected || quickResult?.[prefix] !== expected) {
-            verifiedForBox?.delete(prefix);
-            unverifiedPrefixes.push(prefix);
-          }
+    if (pluginsMountedOnBox(join(hostDataDir, 'plugins'), env)) {
+        for (const plugin of activePlugins) {
+            const hostInstallPath = resolve(plugin.installPath);
+            paths.set(plugin.id, { hostInstallPath, boxInstallPath: hostInstallPath, revision: plugin.revision });
         }
-      }
-
-      const unverifiedSet = new Set(unverifiedPrefixes);
-      const filesToCheck = files.filter(file => unverifiedSet.has(file.prefix));
-
-      if (filesToCheck.length) {
-        const needsPublishedRecord = unverifiedPrefixes.some(prefix => !knownForBox.has(prefix));
-        if (needsPublishedRecord) {
-          // Record intent before uploading so interrupted uploads are still tracked for reclamation.
-          await mutateBoxPublished(resolvedState, boxes => {
-            const next = new Set(Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []);
-            for (const prefix of unverifiedPrefixes) next.add(prefix);
-            boxes[boxKey] = [...next].sort();
-          });
+        return paths;
+    }
+    const boxKey = boxKeyFor(box, env);
+    const prior = owners.get(box) ?? Promise.resolve();
+    const pending = prior.catch(() => { }).then(async () => {
+        const files = [];
+        const activePrefixes = [];
+        const manifestKeyByPrefix = new Map();
+        for (const plugin of activePlugins) {
+            const id = cursorPluginId(plugin.id);
+            const rev12 = String(plugin.revision).slice(0, 12);
+            const prefix = packagePath(`${id}-${rev12}`);
+            const hostInstallPath = resolve(plugin.installPath);
+            const boxInstallPath = `${BOX_PLUGINS_ROOT}/${prefix}`;
+            activePrefixes.push(prefix);
+            paths.set(id, { hostInstallPath, boxInstallPath, revision: plugin.revision });
+            const prefixEntries = [];
+            for (const file of plugin.files ?? []) {
+                const rel = packagePath(file.path);
+                const boxRelativePath = `${prefix}/${rel}`;
+                prefixEntries.push(`${rel}:${file.sha256}`);
+                files.push({
+                    prefix,
+                    hostInstallPath,
+                    relativePath: rel,
+                    boxRelativePath,
+                    sha256: file.sha256,
+                });
+            }
+            prefixEntries.sort();
+            manifestKeyByPrefix.set(prefix, createHash('sha256').update(prefixEntries.join('\n')).digest('hex'));
         }
-        await ensureShell();
-        await run(`python3 -c ${quote(ensureRootDir)} ${quote(BOX_PLUGINS_ROOT)}`);
-        const manifestName = `.manifest-${randomUUID()}.json`;
-        const manifestPayload = {
-          files: filesToCheck.map(({ boxRelativePath, sha256 }) => ({ path: boxRelativePath, sha256 })),
-          prefixes: unverifiedPrefixes,
+        const soleActiveTurn = () => (!turn && activePluginTurns.size === 0)
+            || (turn && activePluginTurns.size === 1 && activePluginTurns.has(turn));
+        const canSweep = soleActiveTurn();
+        const publishedStorePath = join(resolvedState, 'box-published.json');
+        const publishedStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
+        const knownForBox = new Set(Array.isArray(publishedStore.boxes?.[boxKey]) ? publishedStore.boxes[boxKey] : []);
+        const verifiedForBox = verifiedPrefixesByBox.get(box);
+        const cachedPrefixes = [];
+        const unverifiedPrefixes = [];
+        for (const prefix of activePrefixes) {
+            const entry = !forceVerify && verifiedForBox ? verifiedForBox.get(prefix) : undefined;
+            if (entry && entry.manifestKey === manifestKeyByPrefix.get(prefix) && typeof entry.statFingerprint === 'string' && entry.statFingerprint) {
+                cachedPrefixes.push(prefix);
+            }
+            else {
+                unverifiedPrefixes.push(prefix);
+            }
+        }
+        const activePrefixSet = new Set(activePrefixes);
+        const hasPotentialRetired = canSweep
+            && Date.now() >= cleanupRetryAt
+            && [...knownForBox].some(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !activePrefixSet.has(name));
+        if (cachedPrefixes.length === 0 && unverifiedPrefixes.length === 0 && !hasPotentialRetired) {
+            return paths;
+        }
+        const [ctx, cancel] = library.createContext().withCancel();
+        const timer = setTimeout(() => cancel(new Error('Cursor plugin synchronization timed out')), files.length ? 120_000 : 10_000);
+        const { shellExecutorResource, buildHostShellArgs } = library.getComputerRecoveryBindings();
+        // Each run follows ensureShell() or the sweep's resource lookup.
+        let shell;
+        const ensureShell = async () => {
+            if (shell)
+                return shell;
+            const connection = await box.ensureReady(ctx, options.getAgentId?.());
+            shell = connection.remoteAccessor.get(shellExecutorResource);
+            return shell;
         };
-        await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${manifestName}`, Buffer.from(JSON.stringify(manifestPayload)));
-        const checkResult = JSON.parse(await run(
-          `python3 -c ${quote(checkFromManifest)} ${quote(BOX_PLUGINS_ROOT)} ${quote(manifestName)}`,
-        ));
-        const missing = new Set(Array.isArray(checkResult?.missing) ? checkResult.missing : []);
-        const prefixesToSeal = new Set(Array.isArray(checkResult?.unsealed) ? checkResult.unsealed : []);
-        const fingerprints = { ...(checkResult?.fingerprints && typeof checkResult.fingerprints === 'object' ? checkResult.fingerprints : {}) };
-        for (const file of filesToCheck) {
-          if (!missing.has(file.boxRelativePath)) continue;
-          const bytes = await readVerifiedHostFile(file.hostInstallPath, file.relativePath, file.sha256);
-          const stagingName = `.upload-${randomUUID()}`;
-          const targetTmpName = `.pub-${randomUUID()}`;
-          await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${stagingName}`, bytes);
-          await run(
-            `python3 -c ${quote(publishFile)} ${quote(BOX_PLUGINS_ROOT)} ${quote(stagingName)} ${quote(file.boxRelativePath)} ${quote(file.sha256)} ${quote(targetTmpName)}`,
-          );
-          prefixesToSeal.add(file.prefix);
-        }
-        if (prefixesToSeal.size) {
-          const sealResult = JSON.parse(await run(
-            `python3 -c ${quote(sealPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify([...prefixesToSeal]))}`,
-          ));
-          if (sealResult?.fingerprints && typeof sealResult.fingerprints === 'object') {
-            Object.assign(fingerprints, sealResult.fingerprints);
-          }
-        }
-        let verified = verifiedPrefixesByBox.get(box);
-        if (!verified) {
-          verified = new Map();
-          verifiedPrefixesByBox.set(box, verified);
-        }
-        for (const prefix of unverifiedPrefixes) {
-          if (typeof fingerprints[prefix] === 'string' && fingerprints[prefix]) {
-            verified.set(prefix, {
-              manifestKey: manifestKeyByPrefix.get(prefix),
-              statFingerprint: fingerprints[prefix],
-            });
-          } else {
-            verified.delete(prefix);
-          }
-        }
-      }
-
-      if (hasPotentialRetired) {
-        const runSweep = async () => {
-          const latest = await readJson(manifestPath, { plugins: [] });
-          const currentStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
-          const publishedForBox = Array.isArray(currentStore.boxes?.[boxKey]) ? currentStore.boxes[boxKey] : [];
-          const keep = new Set([
-            ...activePrefixes,
-            ...(latest.plugins ?? []).map(p => `${p.id}-${String(p.revision).slice(0, 12)}`),
-          ]);
-          const retired = publishedForBox.filter(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !keep.has(name));
-          if (!retired.length) return;
-          if (!soleActiveTurn()) return;
-          if (!shell) {
-            const accessor = box.mcpResourceAccessor
-              ? await box.mcpResourceAccessor(ctx)
-              : (await box.ensureReady(ctx, options.getAgentId?.())).remoteAccessor;
-            shell = accessor.get(shellExecutorResource);
-          }
-          if (!soleActiveTurn()) return;
-          await run(`python3 -c ${quote(ensureRootDir)} ${quote(BOX_PLUGINS_ROOT)}`);
-          const retireManifestName = `.retire-${randomUUID()}.json`;
-          await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${retireManifestName}`, Buffer.from(JSON.stringify(retired)));
-          await run(`python3 -c ${quote(removeRetiredFromManifest)} ${quote(BOX_PLUGINS_ROOT)} ${quote(retireManifestName)}`);
-          const retiredSet = new Set(retired);
-          const verified = verifiedPrefixesByBox.get(box);
-          if (verified) {
-            for (const name of retired) verified.delete(name);
-          }
-          await mutateBoxPublished(resolvedState, boxes => {
-            const remaining = (Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []).filter(name => !retiredSet.has(name));
-            if (remaining.length) boxes[boxKey] = remaining;
-            else delete boxes[boxKey];
-          });
+        const run = async (command) => {
+            const result = await shell.execute(ctx, buildHostShellArgs({
+                command,
+                name: 'python3',
+                workingDirectory: '/workspace',
+                toolCallId: `cursor-plugins-sync-${randomUUID()}`,
+            }));
+            if (result.result?.case !== 'success' || result.result.value.exitCode !== 0) {
+                throw new Error('Cursor plugin synchronization failed on the execution node');
+            }
+            return result.result.value.stdout;
         };
-        sweep = runSweep().catch(() => {
-          cleanupRetryAt = Date.now() + 5 * 60_000;
-          console.error('[cursor-plugins] Box cleanup deferred');
-        }).finally(() => { sweep = undefined; });
-        await sweep;
-      }
-
-      return paths;
-    } finally {
-      clearTimeout(timer);
-      cancel();
-    }
-  });
-  owners.set(box, pending);
-  return pending;
+        try {
+            // Cheap per-turn integrity probe for cached prefixes: verifies 0555/0444 sealing and
+            // inode/size/mtime/ctime fingerprint without reading file contents or rewriting metadata.
+            if (cachedPrefixes.length) {
+                await ensureShell();
+                const quickResult = JSON.parse(await run(`python3 -c ${quote(quickCheckPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify(cachedPrefixes))}`));
+                for (const prefix of cachedPrefixes) {
+                    const expected = verifiedForBox?.get(prefix)?.statFingerprint;
+                    if (!expected || quickResult?.[prefix] !== expected) {
+                        verifiedForBox?.delete(prefix);
+                        unverifiedPrefixes.push(prefix);
+                    }
+                }
+            }
+            const unverifiedSet = new Set(unverifiedPrefixes);
+            const filesToCheck = files.filter(file => unverifiedSet.has(file.prefix));
+            if (filesToCheck.length) {
+                const needsPublishedRecord = unverifiedPrefixes.some(prefix => !knownForBox.has(prefix));
+                if (needsPublishedRecord) {
+                    // Record intent before uploading so interrupted uploads are still tracked for reclamation.
+                    await mutateBoxPublished(resolvedState, boxes => {
+                        const next = new Set(Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []);
+                        for (const prefix of unverifiedPrefixes)
+                            next.add(prefix);
+                        boxes[boxKey] = [...next].sort();
+                    });
+                }
+                await ensureShell();
+                await run(`python3 -c ${quote(ensureRootDir)} ${quote(BOX_PLUGINS_ROOT)}`);
+                const manifestName = `.manifest-${randomUUID()}.json`;
+                const manifestPayload = {
+                    files: filesToCheck.map(({ boxRelativePath, sha256 }) => ({ path: boxRelativePath, sha256 })),
+                    prefixes: unverifiedPrefixes,
+                };
+                await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${manifestName}`, Buffer.from(JSON.stringify(manifestPayload)));
+                const checkResult = JSON.parse(await run(`python3 -c ${quote(checkFromManifest)} ${quote(BOX_PLUGINS_ROOT)} ${quote(manifestName)}`));
+                const missing = new Set(Array.isArray(checkResult?.missing) ? checkResult.missing : []);
+                const prefixesToSeal = new Set(Array.isArray(checkResult?.unsealed) ? checkResult.unsealed : []);
+                const fingerprints = { ...(checkResult?.fingerprints && typeof checkResult.fingerprints === 'object' ? checkResult.fingerprints : {}) };
+                for (const file of filesToCheck) {
+                    if (!missing.has(file.boxRelativePath))
+                        continue;
+                    const bytes = await readVerifiedHostFile(file.hostInstallPath, file.relativePath, file.sha256);
+                    const stagingName = `.upload-${randomUUID()}`;
+                    const targetTmpName = `.pub-${randomUUID()}`;
+                    await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${stagingName}`, bytes);
+                    await run(`python3 -c ${quote(publishFile)} ${quote(BOX_PLUGINS_ROOT)} ${quote(stagingName)} ${quote(file.boxRelativePath)} ${quote(file.sha256)} ${quote(targetTmpName)}`);
+                    prefixesToSeal.add(file.prefix);
+                }
+                if (prefixesToSeal.size) {
+                    const sealResult = JSON.parse(await run(`python3 -c ${quote(sealPrefixes)} ${quote(BOX_PLUGINS_ROOT)} ${quote(JSON.stringify([...prefixesToSeal]))}`));
+                    if (sealResult?.fingerprints && typeof sealResult.fingerprints === 'object') {
+                        Object.assign(fingerprints, sealResult.fingerprints);
+                    }
+                }
+                let verified = verifiedPrefixesByBox.get(box);
+                if (!verified) {
+                    verified = new Map();
+                    verifiedPrefixesByBox.set(box, verified);
+                }
+                for (const prefix of unverifiedPrefixes) {
+                    if (typeof fingerprints[prefix] === 'string' && fingerprints[prefix]) {
+                        verified.set(prefix, {
+                            manifestKey: manifestKeyByPrefix.get(prefix),
+                            statFingerprint: fingerprints[prefix],
+                        });
+                    }
+                    else {
+                        verified.delete(prefix);
+                    }
+                }
+            }
+            if (hasPotentialRetired) {
+                const runSweep = async () => {
+                    const latest = await readJson(manifestPath, { plugins: [] });
+                    const currentStore = await readJson(publishedStorePath, { version: 1, boxes: {} });
+                    const publishedForBox = Array.isArray(currentStore.boxes?.[boxKey]) ? currentStore.boxes[boxKey] : [];
+                    const keep = new Set([
+                        ...activePrefixes,
+                        ...(latest.plugins ?? []).map(p => `${p.id}-${String(p.revision).slice(0, 12)}`),
+                    ]);
+                    const retired = publishedForBox.filter(name => RETIRED_BOX_PREFIX_PATTERN.test(name) && !keep.has(name));
+                    if (!retired.length)
+                        return;
+                    if (!soleActiveTurn())
+                        return;
+                    if (!shell) {
+                        const accessor = box.mcpResourceAccessor
+                            ? await box.mcpResourceAccessor(ctx)
+                            : (await box.ensureReady(ctx, options.getAgentId?.())).remoteAccessor;
+                        shell = accessor.get(shellExecutorResource);
+                    }
+                    if (!soleActiveTurn())
+                        return;
+                    await run(`python3 -c ${quote(ensureRootDir)} ${quote(BOX_PLUGINS_ROOT)}`);
+                    const retireManifestName = `.retire-${randomUUID()}.json`;
+                    await box.uploadFile(ctx, options.getAgentId?.(), `${BOX_PLUGINS_ROOT}/${retireManifestName}`, Buffer.from(JSON.stringify(retired)));
+                    await run(`python3 -c ${quote(removeRetiredFromManifest)} ${quote(BOX_PLUGINS_ROOT)} ${quote(retireManifestName)}`);
+                    const retiredSet = new Set(retired);
+                    const verified = verifiedPrefixesByBox.get(box);
+                    if (verified) {
+                        for (const name of retired)
+                            verified.delete(name);
+                    }
+                    await mutateBoxPublished(resolvedState, boxes => {
+                        const remaining = (Array.isArray(boxes[boxKey]) ? boxes[boxKey] : []).filter(name => !retiredSet.has(name));
+                        if (remaining.length)
+                            boxes[boxKey] = remaining;
+                        else
+                            Reflect.deleteProperty(boxes, boxKey);
+                    });
+                };
+                sweep = runSweep().catch(() => {
+                    cleanupRetryAt = Date.now() + 5 * 60_000;
+                    console.error('[cursor-plugins] Box cleanup deferred');
+                }).finally(() => { sweep = undefined; });
+                await sweep;
+            }
+            return paths;
+        }
+        finally {
+            clearTimeout(timer);
+            cancel();
+        }
+    });
+    owners.set(box, pending);
+    return pending;
 }
-
 const emptySkillCache = () => ({ fetchedAt: Date.now(), currentUserId: null, skills: [], authBlocked: [] });
-
 async function readManifestWithFallback(hostDataDir, resolvedState, pinned) {
-  const manifestPath = join(resolvedState, 'cursor-plugins-manifest.json');
-  if (pinned) {
-    const revKeys = (pinned.plugins ?? [])
-      .filter(p => p?.id && p?.revision)
-      .map(p => `${p.id}/${String(p.revision).slice(0, 12)}`);
-    if (!revKeys.length || await allRevisionDirsExist(hostDataDir, revKeys)) {
-      return pinned;
+    const manifestPath = join(resolvedState, 'cursor-plugins-manifest.json');
+    if (pinned) {
+        const revKeys = (pinned.plugins ?? [])
+            .filter(p => p?.id && p?.revision)
+            .map(p => `${p.id}/${String(p.revision).slice(0, 12)}`);
+        if (!revKeys.length || await allRevisionDirsExist(hostDataDir, revKeys)) {
+            return pinned;
+        }
     }
-  }
-  return await readJson(manifestPath, { plugins: [] });
+    return await readJson(manifestPath, { plugins: [] });
 }
-
 /**
  * Pin ONE single-generation plugin snapshot (skillCache + Box paths) per turn.
  * Repeated resolveRules() calls in the same turn return the pinned snapshot instead of overwriting it.
  * Plugin sync is best-effort: if leasing or Box sync fails, logs the error, releases any leases,
  * hides plugin skills for this turn, and allows the Bot turn to proceed normally.
  */
-export async function prepareTurnCursorPlugins(
-  options,
-  library,
-  {
-    host = defaultHostDataDir(),
-    dataDir,
-    stateDir,
-    env = process.env,
-    log = console.warn,
-  } = {},
-) {
-  const turn = pluginTurn.getStore();
-  const hostDataDir = resolve(host);
-  const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir, env });
-  if (turn && activePluginTurns.has(turn)) {
-    if (turn.cursorPluginsPreparing) return turn.cursorPluginsPreparing;
-    turn.cursorPluginsPreparing = (async () => {
-      try {
-        const manifest = await readManifestWithFallback(hostDataDir, resolvedState, currentPinnedPluginManifest());
-        const index = manifest.skillCache ?? await readJson(join(hostDataDir, 'plugin-skills', 'cache.json'), null);
-        const paths = await syncCursorPluginFiles(options, library, {
-          host: hostDataDir,
-          dataDir,
-          stateDir: resolvedState,
-          env,
-          turn,
-          manifest,
-        });
-        turn.cursorPlugins = { index, paths, manifest };
-        return paths;
-      } catch (error) {
-        if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
-          const leased = turn.leasedHostRevisions;
-          const dir = turn.leasedHostDataDir;
-          const leaseState = turn.leasedStateDir;
-          turn.leasedHostRevisions = null;
-          turn.leasedHostDataDir = null;
-          turn.leasedStateDir = null;
-          await releaseHostLeases(dir, leased, { stateDir: leaseState, log });
-        }
-        log(`[cursor-plugins] skipping plugin skills for this turn: ${error.message}`);
-        const degraded = { index: emptySkillCache(), paths: new Map(), manifest: { plugins: [] } };
-        turn.cursorPlugins = degraded;
-        return degraded.paths;
-      }
-    })();
-    return turn.cursorPluginsPreparing;
-  }
-  try {
-    return await syncCursorPluginFiles(options, library, { host: hostDataDir, dataDir, stateDir: resolvedState, env, turn });
-  } catch (error) {
-    log(`[cursor-plugins] skipping plugin skills: ${error.message}`);
-    return new Map();
-  }
+export async function prepareTurnCursorPlugins(options, library, { host = defaultHostDataDir(), dataDir, stateDir, env = process.env, log = console.warn, } = {}) {
+    const turn = pluginTurn.getStore();
+    const hostDataDir = resolve(host);
+    const resolvedState = resolveStateDir({ stateDir, dataDir, hostDataDir, env });
+    if (turn && activePluginTurns.has(turn)) {
+        if (turn.cursorPluginsPreparing)
+            return turn.cursorPluginsPreparing;
+        turn.cursorPluginsPreparing = (async () => {
+            try {
+                const manifest = await readManifestWithFallback(hostDataDir, resolvedState, currentPinnedPluginManifest());
+                const index = manifest.skillCache ?? await readJson(join(hostDataDir, 'plugin-skills', 'cache.json'), null);
+                const paths = await syncCursorPluginFiles(options, library, {
+                    host: hostDataDir,
+                    dataDir,
+                    stateDir: resolvedState,
+                    env,
+                    turn,
+                    manifest,
+                });
+                turn.cursorPlugins = { index, paths, manifest };
+                return paths;
+            }
+            catch (error) {
+                if (turn.leasedHostRevisions?.length && turn.leasedHostDataDir) {
+                    const leased = turn.leasedHostRevisions;
+                    const dir = turn.leasedHostDataDir;
+                    const leaseState = turn.leasedStateDir;
+                    turn.leasedHostRevisions = null;
+                    turn.leasedHostDataDir = null;
+                    turn.leasedStateDir = null;
+                    await releaseHostLeases(dir, leased, { stateDir: leaseState ?? undefined, log });
+                }
+                log(`[cursor-plugins] skipping plugin skills for this turn: ${error.message}`);
+                const degraded = { index: emptySkillCache(), paths: new Map(), manifest: { plugins: [] } };
+                turn.cursorPlugins = degraded;
+                return degraded.paths;
+            }
+        })();
+        return turn.cursorPluginsPreparing;
+    }
+    try {
+        return await syncCursorPluginFiles(options, library, { host: hostDataDir, dataDir, stateDir: resolvedState, env, turn });
+    }
+    catch (error) {
+        log(`[cursor-plugins] skipping plugin skills: ${error.message}`);
+        return new Map();
+    }
 }

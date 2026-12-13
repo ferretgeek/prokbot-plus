@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+// Build the Android client. The interface comes from the user's own copy of the
+// official Grok Bot Windows installer (verified against pinned hashes) with the
+// ProkBot Plus desktop recipes applied; the shell APK and the bridge in
+// android/client are ProkBot Plus code. The APK is signed with the user's own key.
+// supported.json names the recommended interface release and older fallbacks.
+import { readFile, writeFile, mkdir, mkdtemp, rm, stat, readdir, chmod } from 'node:fs/promises';
+import { createHash, createPrivateKey } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { createReadStream } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { desktopEdges } from '../../mac/clients/desktop/local-services.mjs';
+import { applyReleaseRecipes } from '../../mac/patchers/desktop/release-recipes.mjs';
+import { acquireDesktopSource } from '../../mac/patchers/desktop/download-original.mjs';
+import { applicationIcon } from '../../windows/patchers/desktop/pe.mjs';
+import { unpackOriginal } from '../../windows/patchers/desktop/original.mjs';
+import { selectWindowsRelease } from '../../windows/patchers/desktop/inputs.mjs';
+import { withInstallerDiagnostic } from '../../windows/patchers/desktop/input-diagnostic.mjs';
+import { readZip, writeZip, createEntry, entryBytes, signApk, verifyApk, createSigningIdentity, certificateFingerprint } from './apk.mjs';
+import { rendererPatches, applyPinnedRendererPatch } from './renderer-patches.mjs';
+import { checkBuildOutput, writeBuildOutput } from './output.mjs';
+import { verifyShellVersion, verifyClientVersions } from './shell-version.mjs';
+
+type Asar = typeof import('../../../mac/patchers/desktop/node_modules/@electron/asar/lib/asar.js');
+type Renderer = {
+  desktopVersion: string;
+  rendererIndexSha256: string;
+  preloadSha256: string;
+  vncPreloadSha256: string;
+};
+type ShellPin = import('./shell-version.mjs').ShellVersion & { sha256: string; path: string };
+export type AndroidBuild = Renderer & { shell: ShellPin; fallback?: Renderer[] };
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const androidRoot = path.resolve(here, '..');
+const repo = path.resolve(androidRoot, '..');
+const sharedAssets = ['i18n.mjs', 'external-url.mjs', 'connectors.mjs', 'dictation.mjs', 'workspace.css', 'workspace-keys.cjs'];
+const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+async function hashFile(filename: string) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filename)) hash.update(chunk);
+  return hash.digest('hex');
+}
+const exists = async (filename: string) => { try { await stat(filename); return true; } catch (error) { if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false; throw error; } };
+
+// compat.js is a classic script: it runs before every module, so missing built-ins exist first.
+export const BRIDGE_TAGS = '<script src="../client/boot-data.js"></script>\n    <script src="../client/compat.js"></script>\n    <script src="../client/desktop/workspace-keys.js"></script>\n    <script type="module" src="../client/bridge.js"></script>\n    <link rel="stylesheet" href="../client/android.css">\n    <link rel="stylesheet" href="../client/desktop/workspace.css">\n    ';
+const MODULE_ANCHOR = '<script type="module" crossorigin src="./assets/index-';
+// 0.71.2 lists sand-html-preview, sand-canvas and sand-mcp-app; 1.1.0 adds sand-visualization.
+const FRAME_ANCHOR = /frame-src sand-html-preview: sand-canvas: sand-mcp-app:(?: sand-[a-z-]+:)*;/g;
+
+/** Inserts the bridge ahead of the renderer and lets the computer view frame load from the shell. */
+export function androidIndexHtml(html: string) {
+  const at = html.indexOf(MODULE_ANCHOR);
+  const frames = [...html.matchAll(FRAME_ANCHOR)];
+  if (at < 0 || html.indexOf(MODULE_ANCHOR, at + 1) >= 0 || frames.length !== 1)
+    throw new Error('界面入口与支持的版本不一致。');
+  return (html.slice(0, at) + BRIDGE_TAGS + html.slice(at))
+    .replace(FRAME_ANCHOR, sources => `${sources.slice(0, -1)} http://127.0.0.1:*;`);
+}
+
+/** RPC method names of the `main` edge declared by the original preload, as the desktop main process reads them. */
+export function preloadMethods(source: string) {
+  return [...desktopEdges(source).main].sort();
+}
+
+/** Methods of the other edges (1.1.0 desktop mount panels and Spotlight), which only official windows serve. */
+export function preloadEdges(source: string) {
+  return Object.fromEntries([...desktopEdges(source).others].map(([edge, methods]) => [edge, [...methods].sort()]));
+}
+
+/** The recommended interface release first, then the fallbacks, each with its pins. */
+export function androidRenderers(build: AndroidBuild) {
+  const pins = ({ desktopVersion, rendererIndexSha256, preloadSha256, vncPreloadSha256 }: Renderer) =>
+    ({ desktopVersion, rendererIndexSha256, preloadSha256, vncPreloadSha256 });
+  return [pins(build), ...(build.fallback ?? []).map(pins)];
+}
+
+export function wrapPreload(source: string) {
+  return `// Generated by android/patchers/patch.mjs from the original preload.cjs of the user's download.\nexport const methods = ${JSON.stringify(preloadMethods(source))};\nexport const edges = ${JSON.stringify(preloadEdges(source))};\nexport default function preload(require, process) {\nconst module = { exports: {} };\n(function (module, exports) {\n${source}\n}).call(module.exports, module, module.exports);\n}\n`;
+}
+
+// Both originals are CommonJS bundles (`module.exports = ...`); the VNC one installs itself on load.
+export function wrapVncPreload(source: string) {
+  return `// Generated by android/patchers/patch.mjs from the original preload-vnc.cjs of the user's download.\n(function (require, process) {\nconst module = { exports: {} };\n(function (module, exports) {\n${source}\n}).call(module.exports, module, module.exports);\n})(window.__grokbotVncPreload.require, window.__grokbotVncPreload.process);\n`;
+}
+
+export async function readPinnedShell(filename: string, pin: ShellPin) {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of createReadStream(filename)) {
+    size += chunk.length;
+    if (size > 16 * 1024 * 1024) throw new Error('Android 外壳 APK 超出大小限制。');
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks, size);
+  const digest = sha(bytes);
+  if (digest !== pin.sha256) throw new Error('Android 外壳 APK 摘要不匹配，请使用与 android/dist/ 完全相同的外壳。');
+  const { entries } = readZip(bytes);
+  const manifest = verifyShellVersion(entries, pin);
+  return { entries, manifest, sha256: digest };
+}
+
+// extractAll buffers the entire ASAR. Stage individual reviewed members instead; include existing
+// recipe destinations so the shared replayer still detects collisions with a declared new file.
+export async function stageAndroidArchive(
+  asar: Pick<Asar, 'listPackage' | 'extractFile' | 'statFile'>,
+  archive: string, unpacked: string, recipes: string, verifyOnly: boolean, patches: ReturnType<typeof rendererPatches>,
+) {
+  const manifest: { files: { path: string; source?: string | null }[] } = JSON.parse(await readFile(path.join(recipes, 'manifest.json'), 'utf8'));
+  const members = new Set(asar.listPackage(archive, { isPack: false }).map(name => name.replaceAll('\\', '/').replace(/^\//, '')));
+  const needed = new Set(['dist/renderer/index.html', 'dist/electron-preload/preload.cjs', 'dist/electron-preload/preload-vnc.cjs',
+    ...patches.map(patch => `dist/renderer/${patch.file}`)]);
+  for (const file of manifest.files) {
+    needed.add(file.path);
+    if (file.source !== null) needed.add(file.source ?? file.path);
+  }
+  if (!verifyOnly) for (const name of members) if (name.startsWith('dist/renderer/')) needed.add(name);
+  for (const name of needed) {
+    if (typeof name !== 'string' || name.includes('\\') || path.win32.parse(name).root || name.split('/').some(p => !p || p === '.' || p === '..'))
+      throw new Error(`Invalid ASAR member path: ${name}`);
+    if (!members.has(name)) continue; // A recipe can create an input for a later step.
+    const member = path.normalize(name);
+    const target = path.join(unpacked, member);
+    const info = asar.statFile(archive, member, false);
+    if ('link' in info) throw new Error(`Unexpected link in Android inputs: ${name}`);
+    if ('files' in info) { await mkdir(target, { recursive: true }); continue; }
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, asar.extractFile(archive, member, false));
+  }
+  await applyReleaseRecipes(unpacked, recipes);
+  return manifest.files.length;
+}
+
+// Build and verify replay exactly the same transformations, in scratch. Only a build packages the results.
+// The web client (web/patchers) stages the same interface with its own entry page.
+export async function verifyStagedRenderer(dist: string, build: Renderer, patches = rendererPatches(build.desktopVersion), indexHtml = androidIndexHtml) {
+  const pinned = async (name: string, digest: string) => {
+    const bytes = await readFile(path.join(dist, name));
+    if (sha(bytes) !== digest) throw new Error(`${name} 与支持的版本不一致。`);
+    return bytes.toString('utf8');
+  };
+  const index = 'renderer/index.html';
+  const patchedHtml = indexHtml(await pinned(index, build.rendererIndexSha256));
+  await writeFile(path.join(dist, index), patchedHtml);
+  const preload = await pinned('electron-preload/preload.cjs', build.preloadSha256);
+  const vncPreload = await pinned('electron-preload/preload-vnc.cjs', build.vncPreloadSha256);
+  for (const patch of patches) {
+    const file = path.join(dist, 'renderer', patch.file);
+    await writeFile(file, applyPinnedRendererPatch(patch, await readFile(file)));
+  }
+  for (const file of [path.join(androidRoot, 'client/bridge.js'), path.join(androidRoot, 'client/android.css'),
+    ...sharedAssets.map(name => path.join(repo, 'mac/clients/desktop', name))])
+    if (!(await stat(file)).isFile()) throw new Error(`Missing Android bridge input: ${path.basename(file)}`);
+  return { preload, vncPreload };
+}
+
+async function listFiles(root: string, prefix = ''): Promise<string[]> {
+  const result = [];
+  for (const item of await readdir(path.join(root, prefix), { withFileTypes: true })) {
+    const relative = prefix ? `${prefix}/${item.name}` : item.name;
+    if (item.isDirectory()) result.push(...await listFiles(root, relative));
+    else if (item.isFile()) result.push(relative);
+  }
+  return result.sort();
+}
+
+export async function loadSigningIdentity(filename: string) {
+  if (await exists(filename)) {
+    const record: { schema: string; privateKey: string; certificate: string } = JSON.parse(await readFile(filename, 'utf8'));
+    if (record.schema !== 'grokbot-android-signing/v1') throw new Error(`签名文件格式不正确：${filename}`);
+    return { created: false, privateKey: createPrivateKey(record.privateKey), certificate: Buffer.from(record.certificate, 'base64') };
+  }
+  const identity = createSigningIdentity();
+  await mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+  await writeFile(filename, `${JSON.stringify({ schema: 'grokbot-android-signing/v1', createdAt: new Date().toISOString(),
+    privateKey: identity.privateKey.export({ type: 'pkcs8', format: 'pem' }), certificate: identity.certificate.toString('base64') }, null, 2)}\n`,
+  { mode: 0o600, flag: 'wx' });
+  await chmod(filename, 0o600).catch(() => {});
+  return { created: true, ...identity };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const arg = (name: string) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : null; };
+  const build: AndroidBuild = JSON.parse(await readFile(path.join(here, 'supported.json'), 'utf8'));
+  const renderers = androidRenderers(build);
+  const accepted = renderers.map(renderer => renderer.desktopVersion);
+  const { versionName, versionCode } = build.shell;
+  if (!/^\d+\.\d+\.\d+$/.test(versionName) || !Number.isSafeInteger(versionCode) || versionCode <= 0)
+    throw new Error('Invalid Android shell version pin.');
+  const base = `GrokBotLocal-${versionName}-android`;
+  const apkName = `${base}.apk`;
+  const reportName = `${base}.patch.json`;
+  if (args.includes('--help')) {
+    const [recommended, ...older] = accepted;
+    console.log(`node android/patchers/patch.mjs [--source <Grok_Bot_${recommended}_Setup.exe | app-64.7z | 安装目录>] [--version <${accepted.join('|')}>]
+    [--output <目录>] [--signing-key <文件>] [--shell <外壳 APK>] [--force] [--verify-only]
+自开发 Android 外壳 ${versionName}（versionCode ${versionCode}）；界面推荐取自 Windows renderer ${recommended}${older.length ? `，${recommended} 用不了时再用 ${older.join('、')}` : ''}。
+--source 指定的官方 Windows 原版按摘要自动识别版本；省略 --source 时自动下载并校验 ${recommended}（或 --version 指定的版本）Windows x64 安装包。
+--shell 只接受与发行清单的 SHA-256、包名和版本完全相符的外壳副本。
+--verify-only 在临时目录验证原包、外壳、Windows recipe、Android 入口和界面补丁；不生成 APK，不读取签名密钥。
+签名密钥默认保存在 ~/.grokbot-local/android-signing.json；升级 App 时必须使用同一个密钥，请备份。
+默认输出到 android/output/：${apkName} 和 ${reportName}。`);
+    return;
+  }
+  const startedAt = performance.now();
+  const shellPath = path.resolve(arg('--shell') ?? path.join(repo, build.shell.path));
+  const verifyOnly = args.includes('--verify-only');
+  const checkedShell = verifyOnly ? await readPinnedShell(shellPath, build.shell) : null;
+
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'grokbot-android-patch-'));
+  try {
+    const explicitSource = arg('--source');
+    const { directory: windowsDesktop, supported } = await selectWindowsRelease({ source: explicitSource, version: arg('--version'), accepted });
+    const renderer = renderers.find(item => item.desktopVersion === supported.version);
+    if (!renderer) throw new Error(`没有 Windows ${supported.version} 界面的 Android 补丁。`);
+    const versions = { shell: { versionName, versionCode }, rendererVersion: renderer.desktopVersion };
+    const source = await acquireDesktopSource({ source: explicitSource, cacheDirectory: verifyOnly ? path.join(temporary, 'download') : path.join(androidRoot, '.cache'), supported,
+      onDownload: ({ version }) => console.error(`正在下载 Grok Bot ${version} Windows x64 安装包（Android 客户端使用其中的界面）…`) });
+    const app = await withInstallerDiagnostic(unpackOriginal(source, temporary, supported), explicitSource && source, supported, accepted);
+    const originalExe = path.join(app, 'Grok Bot.exe');
+    const originalAsar = path.join(app, 'resources/app.asar');
+    const exeSha256 = await hashFile(originalExe);
+    const asarSha256 = await hashFile(originalAsar);
+    if (exeSha256 !== supported.exeSha256 || asarSha256 !== supported.asarSha256)
+      throw new Error(`不支持此发行包。仅支持未经修改的 Grok Bot ${supported.version} Windows ${supported.architecture}；程序或 ASAR 摘要不匹配。`);
+    const shell = checkedShell ?? await readPinnedShell(shellPath, build.shell);
+
+    let asar: Asar;
+    try { asar = createRequire(path.join(repo, 'mac/patchers/desktop/package.json'))('@electron/asar'); }
+    catch { throw new Error('缺少 @electron/asar；执行 npm install --prefix mac/patchers/desktop。'); }
+    const unpacked = path.join(temporary, 'app');
+    const patches = rendererPatches(renderer.desktopVersion);
+    const windowsRecipes = await stageAndroidArchive(asar, originalAsar, unpacked, path.join(windowsDesktop, 'recipes'), verifyOnly, patches);
+    const dist = path.join(unpacked, 'dist');
+    const { preload, vncPreload } = await verifyStagedRenderer(dist, renderer, patches);
+    const checks = { windowsRecipes, androidRendererPatches: patches.length };
+    const recommended = renderer.desktopVersion === accepted[0];
+    if (verifyOnly) {
+      console.log(JSON.stringify({ verified: true, ...versions, recommended, packageName: shell.manifest.packageName, asarSha256, shellSha256: shell.sha256, checks }));
+      return;
+    }
+    const outputRoot = path.resolve(arg('--output') ?? path.join(androidRoot, 'output'));
+    const apkPath = path.join(outputRoot, apkName);
+    const manifestPath = path.join(outputRoot, reportName);
+    const signingPath = path.resolve(arg('--signing-key') ?? path.join(os.homedir(), '.grokbot-local', 'android-signing.json'));
+    const force = args.includes('--force');
+    await checkBuildOutput({ source, shell: shellPath, key: signingPath, targets: [apkPath, manifestPath], force });
+
+    const files = new Map<string, Buffer>();
+    const add = (name: string, bytes: Buffer | string) => { if (files.has(name)) throw new Error(`重复的文件：${name}`); files.set(name, Buffer.from(bytes)); };
+    const rendererFiles = await listFiles(path.join(dist, 'renderer'));
+    for (const name of rendererFiles) {
+      add(`assets/web/renderer/${name}`, await readFile(path.join(dist, 'renderer', name)));
+    }
+    for (const name of await listFiles(path.join(androidRoot, 'client'))) add(`assets/web/client/${name}`, await readFile(path.join(androidRoot, 'client', name)));
+    for (const name of sharedAssets)
+      add(`assets/web/client/desktop/${name.replace(/\.cjs$/, '.js')}`, await readFile(path.join(repo, 'mac/clients/desktop', name)));
+    add('assets/web/client/official-preload.js', wrapPreload(preload));
+    add('assets/web/client/vnc-preload.js', wrapVncPreload(vncPreload));
+    const icon = applicationIcon(await readFile(originalExe)).png;
+    add('assets/web/client/icon.png', icon);
+    const builtAt = new Date().toISOString();
+    add('assets/web/client/build.json', JSON.stringify({ ...versions, sourceAsarSha256: asarSha256, builtAt }));
+
+    const placeholder = await readFile(path.join(androidRoot, 'shell/app/src/main/res/drawable-nodpi/app_icon.png'));
+    let iconReplaced = false;
+    const entries = [];
+    for (const entry of shell.entries) {
+      if (entry.name.startsWith('META-INF/') && /\.(SF|RSA|EC|DSA|MF)$/i.test(entry.name)) continue;
+      if (entry.name.startsWith('assets/web/')) throw new Error('外壳 APK 已包含界面文件，请使用 android/dist/ 中的原始外壳。');
+      if (entry.name.startsWith('res/') && entry.size === placeholder.length && entryBytes(entry).equals(placeholder)) {
+        entries.push(createEntry(entry.name, icon, { store: true }));
+        iconReplaced = true;
+      } else entries.push(entry);
+    }
+    if (!iconReplaced) throw new Error('外壳 APK 中没有找到图标占位文件。');
+    for (const [name, bytes] of [...files].sort(([a], [b]) => a.localeCompare(b))) entries.push(createEntry(name, bytes));
+
+    const identity = await loadSigningIdentity(signingPath);
+    const apk = signApk(writeZip(entries), identity);
+    const certificate = verifyApk(apk);
+    const installed = verifyClientVersions(readZip(apk).entries, build, renderer.desktopVersion);
+    const manifest = { builtAt, output: apkPath, ...versions, packageName: installed.packageName, checks,
+      source, originalAsarSha256: asarSha256, shellSha256: shell.sha256, apkSha256: sha(apk), bytes: apk.length,
+      files: files.size, signing: { key: signingPath, created: identity.created, certificateSha256: certificateFingerprint(identity.certificate),
+        subject: certificate.subject.replace(/\n/g, ', '), scheme: 'v2' },
+      timings: { totalSeconds: Number(((performance.now() - startedAt) / 1000).toFixed(3)) } };
+    await writeBuildOutput(outputRoot, [{ target: apkPath, bytes: apk },
+      { target: manifestPath, bytes: JSON.stringify(manifest, null, 2) }], force);
+    console.log(JSON.stringify(manifest, null, 2));
+    if (identity.created) console.error(`已生成新的签名密钥：${signingPath}\n请备份这个文件。以后升级 App 必须使用同一个密钥，否则需要先卸载旧版（会清除配对）。`);
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

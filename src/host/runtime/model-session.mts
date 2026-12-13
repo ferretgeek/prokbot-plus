@@ -1,0 +1,574 @@
+// Model session for the original Harness: one streamed turn per call, in the configured
+// API format. Formats share request selection, cancellation, usage and completion.
+import { randomUUID } from 'node:crypto';
+import { ModelRequestError, REGISTER_BUFFERED_TOOL_PROGRESS, isObject,
+  type Message, type ModelTurn, type Tool, type WaitForIO } from './model-common.mjs';
+import { MessageHistory, streamResults, type RequestId } from './stream-results.mjs';
+import { isInputTokenLimitError, parseContextLimitDetailsFromError } from './model-errors.mjs';
+import { clampSupportedEffort, summaryThresholdFor } from './model-policy.mjs';
+import { contextEntryKey, persistObservedCeiling, readContextCacheSync, resolveEffectiveContext, resolveEffectiveEfforts } from './model-context-cache.mjs';
+import { chatEndpoint, chatTurn, convertChatMessages, convertChatTools } from './openai-chat.mjs';
+import { responsesEndpoint, responsesTurn } from './openai-responses.mjs';
+import { anthropicEndpoint, anthropicTurn } from './anthropic-messages.mjs';
+
+import { API_FORMATS } from './model-routing.mjs';
+import type { ContextPolicy } from './context-policy.mjs';
+import type { ModelPolicy } from './model-policy.mjs';
+import type { Candidate, Observation } from './model-context-cache.mjs';
+import type { Usage, UsageEvent } from './usage-ledger.mjs';
+
+type Ceilings = Map<string, Observation>;
+type Selection = Candidate & Pick<ModelTurn, 'apiKey' | 'effort' | 'requestOptions' | 'providerId'> & {
+  profileId?: string; profileName?: string; providerName?: string;
+};
+type Configured = ReturnType<typeof requestCandidate>;
+type PublicCandidate = ReturnType<typeof publicCandidate>;
+type Fallback = {
+  from: PublicCandidate; to?: PublicCandidate; attempt: number; reason: string; skipped?: PublicCandidate[];
+};
+type Choice = Selection & { fallbacks?: Selection[] };
+type SessionOptions = Selection & Pick<ModelTurn, 'headers'> & {
+  fetchImpl?: typeof fetch;
+  policy?: ModelPolicy;
+  idleTimeoutMs?: number;
+  contextCachePath?: string;
+  observedCeilings?: Ceilings;
+  onRequestId?(id: RequestId): void;
+  mapError?(error: unknown): unknown;
+  onUsage?(event: UsageEvent): void | Promise<void>;
+  onFallback?(event: Fallback): void | Promise<void>;
+  selectRequest?(input: Pick<ModelTurn, 'messages' | 'signal'>): Choice | Promise<Choice>;
+};
+type Limits = { maxTokens?: number; now?: number };
+type Cache = ReturnType<typeof readCacheOnce>;
+export const OBSERVED_CEILING_TTL_MS = 6 * 60 * 60 * 1000;
+export const MAX_OBSERVED_CEILINGS = 256;
+const DEFAULT_OBSERVED_CEILINGS = new Map<string, Observation>();
+
+export function clearObservedContextCeilings() {
+  DEFAULT_OBSERVED_CEILINGS.clear();
+}
+
+function readCacheOnce(contextCachePath?: string) {
+  return contextCachePath ? readContextCacheSync(contextCachePath) : undefined;
+}
+
+function resolveCandidateContext(candidate: Configured, observedCeilings: Ceilings, cache: Cache, { maxTokens, now = Date.now() }: Limits = {}) {
+  const resolved = resolveEffectiveContext(candidate, {
+    cache,
+    observedCeilings,
+    now,
+    maxTokens,
+    observedMemoryTtlMs: OBSERVED_CEILING_TTL_MS,
+  });
+  return {
+    contextWindowTokens: resolved.contextWindowTokens,
+    summaryThresholdTokens: resolved.summaryThresholdTokens,
+  };
+}
+
+function resolveCandidateEfforts(candidate: Configured, cache: Cache, fallbackEfforts?: string[], rawEffort?: string) {
+  let efforts = candidate.efforts ?? fallbackEfforts;
+  let effort = rawEffort;
+  if (candidate.effortsMode === 'auto') {
+    const resolved = resolveEffectiveEfforts(candidate, { cache });
+    if (resolved.efforts.length) {
+      efforts = resolved.efforts;
+      effort = clampSupportedEffort(rawEffort, efforts);
+    }
+  }
+  return { efforts, effort };
+}
+
+function recordObservedCeiling(candidate: Configured, parsedError: ReturnType<typeof parseContextLimitDetailsFromError>,
+  observedCeilings: Ceilings, contextCachePath: string | undefined, { maxTokens, now = Date.now() }: Limits = {}) {
+  if (!parsedError) return null;
+  const observedLimit = parsedError.limit;
+  if (!observedCeilings || !Number.isSafeInteger(observedLimit) || observedLimit < 1_024) return null;
+  if (candidate.contextMode !== 'auto') {
+    return null;
+  }
+  const key = contextEntryKey(candidate);
+  let existing = observedCeilings.get(key);
+  if (existing && Number.isFinite(existing.observedAt) && now - existing.observedAt >= OBSERVED_CEILING_TTL_MS) {
+    observedCeilings.delete(key);
+    existing = undefined;
+  }
+  const cache = readCacheOnce(contextCachePath);
+  const current = resolveCandidateContext(candidate, observedCeilings, cache, { maxTokens, now });
+  const effectiveWindow = current.contextWindowTokens ?? 0;
+  const effectiveThreshold = current.summaryThresholdTokens ?? 0;
+  const observedThreshold = summaryThresholdFor(observedLimit, {
+    apiFormat: candidate.apiFormat,
+    model: candidate.model,
+    maxTokens,
+    outputReserve: parsedError.reserve,
+  });
+  const awaitingConfirmation = Boolean(existing && !existing.persisted && existing.contextWindowTokens === observedLimit);
+  if (effectiveWindow > 0 && observedLimit > effectiveWindow) return null;
+  if (!awaitingConfirmation && effectiveWindow > 0 && observedLimit === effectiveWindow &&
+      effectiveThreshold > 0 && effectiveThreshold <= observedThreshold) return null;
+  const nextWindow = existing ? Math.min(existing.contextWindowTokens, observedLimit) : observedLimit;
+  const nextThreshold = !existing || nextWindow === observedLimit
+    ? observedThreshold
+    : Math.min(existing.summaryThresholdTokens, observedThreshold);
+  const confirmCount = existing && existing.contextWindowTokens === observedLimit ? (existing.confirmCount ?? 1) + 1 : 1;
+  const shouldPersist = Boolean(contextCachePath && (parsedError.isComparison || confirmCount >= 2));
+  const entry = {
+    contextWindowTokens: nextWindow,
+    summaryThresholdTokens: nextThreshold,
+    observedAt: now,
+    confirmCount,
+    persisted: Boolean(existing?.persisted || shouldPersist),
+  };
+  if (existing) {
+    observedCeilings.delete(key);
+  } else if (observedCeilings.size >= MAX_OBSERVED_CEILINGS) {
+    for (const [entryKey, item] of observedCeilings) {
+      if (Number.isFinite(item?.observedAt) && now - item.observedAt >= OBSERVED_CEILING_TTL_MS) {
+        observedCeilings.delete(entryKey);
+      }
+    }
+    while (observedCeilings.size >= MAX_OBSERVED_CEILINGS) {
+      const oldestKey = observedCeilings.keys().next().value;
+      if (oldestKey === undefined) break;
+      observedCeilings.delete(oldestKey);
+    }
+  }
+  observedCeilings.set(key, entry);
+  // Persist 30-day ceilings only on unambiguous comparison errors (a + b > c / a > c) or two consistent observations.
+  if (contextCachePath && shouldPersist) {
+    void persistObservedCeiling(contextCachePath, candidate, entry).catch(error => {
+      console.warn(`[model-session] Unable to persist observed context ceiling: ${error.code ?? error.name}`);
+    });
+  }
+  if (!existing || nextWindow < existing.contextWindowTokens || nextThreshold < existing.summaryThresholdTokens) {
+    console.warn(`[model-session] Observed provider context ceiling ${nextWindow} for ${candidate.model}; clamping compaction threshold to ${nextThreshold}`);
+  }
+  return entry;
+}
+
+export { ModelRequestError };
+export const SUPPORTED_MODELS = Object.freeze([
+  'deepseek-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-sg',
+]);
+export { API_FORMATS };
+
+/** Translate the original Harness CoreMessage representation (OpenAI Chat) without losing screenshots. */
+export const convertMessages = (messages: Message[]) => convertChatMessages(messages);
+export const convertTools = convertChatTools;
+
+const FORMATS = {
+  openai: { endpoint: chatEndpoint, turn: chatTurn },
+  'openai-responses': { endpoint: responsesEndpoint, turn: responsesTurn },
+  anthropic: { endpoint: anthropicEndpoint, turn: anthropicTurn },
+};
+
+function abortError(reason?: unknown) {
+  return reason instanceof Error ? reason : new DOMException('Model stream was canceled', 'AbortError');
+}
+
+// Arm a deadline only while waiting for upstream I/O, never while paused at a yield.
+function ioDeadline(controller: AbortController, ms: number): WaitForIO {
+  const { signal } = controller;
+  return async action => {
+    signal.throwIfAborted();
+    const canceled = Promise.withResolvers<never>();
+    const onAbort = () => canceled.reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(new DOMException(`Model upstream idle for ${ms} ms`, 'TimeoutError')), ms);
+    timer.unref();
+    try { return await Promise.race([canceled.promise, Promise.resolve().then(() => { signal.throwIfAborted(); return action(); })]); }
+    finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort); }
+  };
+}
+
+function candidateKey(candidate: Configured) {
+  // Stable IDs keep provider URLs and credentials out of adaptation state and logs.
+  return candidate.profileId ?? `${candidate.apiFormat}\n${candidate.baseUrl}\n${candidate.model}`;
+}
+
+function requestCandidate(value: Selection | undefined, defaults: Selection & { apiFormat: typeof API_FORMATS[number]; model: string }) {
+  const candidate = {
+    baseUrl: value?.baseUrl ?? defaults.baseUrl,
+    apiKey: value?.apiKey ?? defaults.apiKey,
+    apiFormat: value?.apiFormat ?? defaults.apiFormat,
+    model: value?.model ?? defaults.model,
+    effort: value?.effort ?? defaults.effort,
+    efforts: value?.efforts ?? defaults.efforts,
+    effortsMode: value?.effortsMode ?? defaults.effortsMode,
+    requestOptions: value?.requestOptions ?? defaults.requestOptions,
+    contextWindowTokens: value?.contextWindowTokens ?? defaults.contextWindowTokens,
+    summaryThresholdTokens: value?.summaryThresholdTokens ?? defaults.summaryThresholdTokens,
+    contextMode: value?.contextMode ?? defaults.contextMode,
+    profileId: value?.profileId ?? defaults.profileId,
+    profileName: value?.profileName ?? defaults.profileName,
+    providerId: value?.providerId ?? defaults.providerId,
+    providerName: value?.providerName ?? defaults.providerName,
+  };
+  if (typeof candidate.baseUrl !== 'string' || !candidate.baseUrl ||
+      (candidate.apiKey !== undefined && typeof candidate.apiKey !== 'string') ||
+      typeof candidate.model !== 'string' || !candidate.model.trim() ||
+      !FORMATS[candidate.apiFormat]) {
+    throw new TypeError('selected model must include a configured provider, format, and model');
+  }
+  return { ...candidate, baseUrl: candidate.baseUrl };
+}
+
+function quotaExhausted(error: unknown) {
+  if (!isObject(error)) return false;
+  const code = typeof error?.code === 'string' ? error.code : '';
+  if (code === 'API_KEY_QUOTA_EXHAUSTED' || code === 'insufficient_quota') return true;
+  // A bare 402 is a balance error, but a 429 or a model-specific quota
+  // message can be temporary and must remain retryable.
+  if (error?.status === 402 && !code) return true;
+  return /(?:api[ _-]?key|account)\s+(?:quota|credit|balance)\s+(?:is\s+)?(?:exhausted|used up|depleted|exceeded)|(?:账户|账户余额|API\s*额度|额度)\s*(?:已)?\s*(?:用完|耗尽|不足)/i.test(String(error.message ?? ''));
+}
+
+// Stream parts the user never sees: reasoning text and the signed or encrypted reasoning
+// that the Anthropic and Responses adapters replay on the next request.
+const HIDDEN_STREAM_PARTS = new Set(['reasoning', 'redacted-reasoning', 'reasoning-signature']);
+
+function retryableFailure(error: unknown, { controller, upstreamSignal, idleTimedOut }: {
+  controller: AbortController; upstreamSignal?: AbortSignal; idleTimedOut: boolean;
+}) {
+  if (controller.signal.aborted || upstreamSignal?.aborted) return idleTimedOut;
+  if (!isObject(error)) return false;
+  if (error?.name === 'TimeoutError') return true;
+  if (error?.name === 'AbortError') return false;
+  if (error?.status === 408 || error?.status === 402 || error?.status === 429 ||
+      (typeof error.status === 'number' && Number.isInteger(error.status) && error.status >= 500 && error.status <= 599)) return true;
+  if (Number.isInteger(error?.status) || error instanceof ModelRequestError) return false;
+  return error?.name === 'TypeError' || ['ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH',
+    'ENETUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'].includes(String(error.code));
+}
+
+function publicCandidate(candidate: Configured) {
+  return { profileId: candidate.profileId, profileName: candidate.profileName,
+    providerId: candidate.providerId, providerName: candidate.providerName,
+    apiFormat: candidate.apiFormat, model: candidate.model };
+}
+
+function compactionCapabilities({ contextWindowTokens, summaryThresholdTokens }: ContextPolicy) {
+  if (!Number.isSafeInteger(contextWindowTokens) || !Number.isSafeInteger(summaryThresholdTokens) ||
+      summaryThresholdTokens <= 0 || summaryThresholdTokens >= contextWindowTokens) return {};
+  return { supportsSelfSummary: true, earlyCompactionContextTokenThreshold: summaryThresholdTokens };
+}
+
+/** Usage arrives normalized to OpenAI Chat fields from every format. */
+function usageValues(raw: Usage = {}, contextWindowTokens = 0) {
+  const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+  const inputTokens = count(raw.prompt_tokens);
+  const outputTokens = count(raw.completion_tokens);
+  return {
+    usage: { promptTokens: inputTokens, completionTokens: outputTokens,
+      totalTokens: count(raw.total_tokens ?? inputTokens + outputTokens) },
+    extendedUsage: { inputTokens, outputTokens,
+      cacheReadTokens: count(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens),
+      cacheWriteTokens: count(raw.cache_creation_input_tokens), maxTokens: count(contextWindowTokens) },
+  };
+}
+
+export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFormat = 'openai', policy,
+  fetchImpl = globalThis.fetch, headers = {}, requestOptions = {}, contextWindowTokens = 0,
+  summaryThresholdTokens = 0, contextMode, effortsMode, mapError = error => error, onUsage = async () => {}, selectRequest,
+  onFallback = async () => {}, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts,
+  observedCeilings = DEFAULT_OBSERVED_CEILINGS, contextCachePath }: SessionOptions = {}) {
+  if (typeof model !== 'string' || !model.trim() || model !== model.trim() || model.length > 256 || /[\r\n\0]/.test(model)) {
+    throw new TypeError('model must be an explicitly selected, nonempty model ID');
+  }
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+  if (typeof mapError !== 'function') throw new TypeError('mapError must be a function');
+  if (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2_147_483_647) {
+    throw new TypeError('idleTimeoutMs must be a positive timer interval');
+  }
+  if (!Number.isSafeInteger(contextWindowTokens) || contextWindowTokens < 0) {
+    throw new TypeError('contextWindowTokens must be a nonnegative integer');
+  }
+  if (!FORMATS[apiFormat]) throw new TypeError(`apiFormat must be one of ${API_FORMATS.join(', ')}`);
+  // Adaptive routing may select models with different parameter and replay support.
+  const adaptations = new Map<string, ModelTurn['state']>();
+  // Once a fallback accepts a call, keep using it for the rest of this session.
+  // The Harness opens a session per turn, so the next turn tries the primary
+  // again. Returning to a primary that expects its own signed thinking within
+  // the tool loop would make the next step invalid when the fallback stripped it.
+  let preferredKey: string | undefined;
+  const defaults = { baseUrl, apiKey, apiFormat, model, requestOptions, contextWindowTokens,
+    summaryThresholdTokens, contextMode, effortsMode, profileId, providerId, effort, efforts };
+  const effortsFor = (id: string) => policy?.models?.find(entry => entry.id === id)?.efforts;
+  let resolvedModelId: string | undefined;
+  let selectedContext = { contextWindowTokens, summaryThresholdTokens };
+  let earlyCompaction: { threshold: number; inputTokens: number } | undefined;
+
+  class Executor extends MessageHistory {
+    constructor(initialMessages: Message | Message[] | undefined, readonly trackModel: boolean) {
+      super(initialMessages);
+    }
+    stream(ctx?: { signal?: AbortSignal }, invocationId?: RequestId, tools?: Tool[], options: Limits = {}) {
+      const { slots, promises } = streamResults<undefined>();
+      const controller = new AbortController();
+      const signal = ctx?.signal;
+      const waitForIO = ioDeadline(controller, idleTimeoutMs);
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        for (const slot of Object.values(slots)) slot.reject(error);
+      };
+      const messages = this.getMessages();
+      const trackModel = this.trackModel;
+      let toolProgressListener: (() => void) | undefined;
+      const reportToolProgress = () => {
+        if (!toolProgressListener || controller.signal.aborted) return;
+        try { toolProgressListener(); } catch { /* Observers do not control model execution. */ }
+      };
+      async function* produce() {
+        let notified = false;
+        let recordedUsage: Usage | undefined;
+        let reportedModel = defaults.model;
+        let reportedId: RequestId | undefined;
+        let selectedEffort: string | undefined;
+        let reportedCandidate: Configured | undefined;
+        let usageWrite: Promise<void> | undefined;
+        let usagePending = false;
+        const attemptUsages: UsageEvent[] = [];
+        const snapshotUsage = () => {
+          if (!recordedUsage) return;
+          attemptUsages.push({
+            raw: recordedUsage,
+            model: reportedModel,
+            requestId: reportedId,
+            effort: selectedEffort,
+            profileId: reportedCandidate?.profileId,
+            providerId: reportedCandidate?.providerId,
+          });
+          recordedUsage = undefined;
+        };
+        const recordUsage = () => {
+          snapshotUsage();
+          if (!usageWrite || usagePending) {
+            usagePending = true;
+            const queued = usageWrite ?? Promise.resolve();
+            usageWrite = queued.then(async () => {
+              for (const usage of attemptUsages.splice(0)) await onUsage(usage);
+            }).catch(error => console.error(`[usage] ${error.message}`))
+              .finally(() => { usagePending = false; });
+          }
+          return usageWrite;
+        };
+        const notifyRequest = (id: RequestId | null) => {
+          if (!notified && id) {
+            notified = true;
+            try { onRequestId?.(id); } catch { /* Observers do not control model execution. */ }
+          }
+        };
+        try {
+          controller.signal.throwIfAborted();
+          const selected = selectRequest ? await waitForIO(async () => selectRequest({ messages, signal: controller.signal })) : undefined;
+          const requested = requestCandidate(selected, defaults);
+          const configured = [requested,
+            ...((selected?.fallbacks ?? []).map(candidate => requestCandidate(candidate, defaults)))];
+          const preferredIndex = preferredKey ? configured.findIndex(candidate => candidateKey(candidate) === preferredKey) : -1;
+          const ordered = preferredIndex > 0
+            ? [configured[preferredIndex], ...configured.filter((_, index) => index !== preferredIndex)]
+            : configured;
+          const primary = ordered[0];
+          let candidates = ordered;
+          const initialCache = readCacheOnce(contextCachePath);
+          let requestContext = resolveCandidateContext(primary, observedCeilings, initialCache, { maxTokens: options.maxTokens });
+          if (trackModel) { selectedContext = requestContext; earlyCompaction = undefined; }
+          let turn: { id?: RequestId | null; model: string; content: NonNullable<Message['content']>; toolCalls: number; usage?: Usage } | undefined;
+          let activeIterator: AsyncIterator<unknown, unknown> | undefined;
+          for (let attempt = 0; attempt < candidates.length; attempt++) {
+            const candidate = candidates[attempt];
+            const attemptCache = attempt === 0 ? initialCache : readCacheOnce(contextCachePath);
+            requestContext = resolveCandidateContext(candidate, observedCeilings, attemptCache, { maxTokens: options.maxTokens });
+            if (trackModel) selectedContext = requestContext;
+            const format = FORMATS[candidate.apiFormat];
+            const attemptController = new AbortController();
+            const onCancel = () => attemptController.abort(controller.signal.reason);
+            controller.signal.addEventListener('abort', onCancel, { once: true });
+            const attemptSignal = attemptController.signal;
+            let idleTimedOut = false;
+            attemptSignal.addEventListener('abort', () => {
+              if (attemptSignal.reason?.name === 'TimeoutError') idleTimedOut = true;
+            }, { once: true });
+            const attemptWaitForIO = ioDeadline(attemptController, idleTimeoutMs);
+            const adaptationKey = candidateKey(candidate);
+            let state = adaptations.get(adaptationKey);
+            if (!state) {
+              state = { dropped: new Set(), stripReasoning: false, toolImagesAsMessage: false };
+              adaptations.set(adaptationKey, state);
+            }
+            let emittedVisibleOutput = false;
+            recordedUsage = undefined;
+            reportedId = undefined;
+            reportedModel = candidate.model;
+            const rawEffort = candidate.effort ?? candidate.requestOptions?.reasoning_effort;
+            const { efforts: resolvedEfforts, effort: resolvedEffort } = resolveCandidateEfforts(
+              candidate, attemptCache, effortsFor(candidate.model), rawEffort,
+            );
+            let attemptRequestOptions = candidate.requestOptions;
+            if (resolvedEffort !== rawEffort && attemptRequestOptions &&
+                (Object.hasOwn(attemptRequestOptions, 'reasoning_effort') || Object.hasOwn(attemptRequestOptions, 'thinking'))) {
+              const { reasoning_effort: _ignoredEffort, thinking: _ignoredThinking, ...rest } = attemptRequestOptions;
+              attemptRequestOptions = rest;
+            }
+            selectedEffort = resolvedEffort;
+            reportedCandidate = candidate;
+            try {
+              const iterator = format.turn({ fetchImpl, endpoint: format.endpoint(candidate.baseUrl), apiKey: candidate.apiKey,
+                headers, model: candidate.model, messages, tools,
+                effort: resolvedEffort,
+                efforts: resolvedEfforts, maxTokens: options.maxTokens,
+                requestOptions: attemptRequestOptions, signal: attemptSignal, waitForIO: attemptWaitForIO,
+                state, notifyRequest,
+                providerId: candidate.providerId,
+                onModel: value => { reportedModel = value; }, onId: value => { reportedId = value; },
+                onUsage: value => { recordedUsage = value; },
+                onToolProgress: () => { if (!attemptSignal.aborted) reportToolProgress(); } });
+              activeIterator = iterator;
+              while (true) {
+                const next = await iterator.next();
+                if (next.done) { turn = next.value; break; }
+                // Reasoning is hidden. A fallback is still safe until text or a tool call escapes.
+                if (!HIDDEN_STREAM_PARTS.has(next.value?.type)) emittedVisibleOutput = true;
+                yield next.value;
+              }
+              activeIterator = undefined;
+              break;
+            } catch (error) {
+              // A cancellation can arrive while onFallback() is still awaiting. Do
+              // not attach another request to an already-canceled controller.
+              controller.signal.throwIfAborted();
+              const status = isObject(error) && typeof error.status === 'number' ? error.status : undefined;
+              if (isObject(error) && isInputTokenLimitError({ status, code: error.code, message: error.message })) {
+                const parsedLimit = parseContextLimitDetailsFromError(error.message);
+                const recorded = recordObservedCeiling(candidate, parsedLimit, observedCeilings, contextCachePath, { maxTokens: options.maxTokens });
+                if (recorded && trackModel) {
+                  requestContext = resolveCandidateContext(candidate, observedCeilings, readCacheOnce(contextCachePath), { maxTokens: options.maxTokens });
+                  selectedContext = requestContext;
+                }
+              }
+              if (quotaExhausted(error)) {
+                // Only later candidates on the exhausted key are skipped. Candidates already tried keep
+                // their positions, so attempt + 1 still names the next untried candidate.
+                const later = candidates.slice(attempt + 1);
+                const skipped = later.filter(item => item.apiKey === candidate.apiKey);
+                candidates = [...candidates.slice(0, attempt + 1), ...later.filter(item => item.apiKey !== candidate.apiKey)];
+                const nextDistinct = candidates[attempt + 1];
+                if (skipped.length) {
+                  try {
+                    await onFallback({ from: publicCandidate(candidate), to: nextDistinct ? publicCandidate(nextDistinct) : undefined,
+                      attempt: attempt + 1, reason: 'quota', skipped: skipped.map(publicCandidate) });
+                  } catch (logError) {
+                    console.warn(`[model-session] Unable to record skipped model fallback: ${isObject(logError) ? logError.code ?? logError.name : 'Error'}`);
+                  }
+                }
+              }
+              const next = candidates[attempt + 1];
+              if (emittedVisibleOutput || !next || !retryableFailure(error, {
+                controller: attemptController, upstreamSignal: signal, idleTimedOut,
+              })) throw error;
+              try {
+                await onFallback({ from: publicCandidate(candidate), to: publicCandidate(next), attempt: attempt + 1,
+                  reason: idleTimedOut ? 'timeout'
+                    : Number.isInteger(status) ? `HTTP ${status}` : 'network' });
+              } catch (logError) {
+                console.warn(`[model-session] Unable to record model fallback: ${isObject(logError) ? logError.code ?? logError.name : 'Error'}`);
+              }
+              preferredKey = candidateKey(next);
+              controller.signal.throwIfAborted();
+            } finally {
+              if (activeIterator) {
+                await activeIterator.return?.().catch(() => {});
+                activeIterator = undefined;
+              }
+              controller.signal.removeEventListener('abort', onCancel);
+              attemptController.abort();
+            }
+          }
+          if (!turn) throw new ModelRequestError('All configured model attempts failed');
+          controller.signal.throwIfAborted();
+          const responseId = turn.id ?? randomUUID();
+          notifyRequest(responseId);
+          const timestamp = new Date();
+          // Harness interprets maxTokens as context capacity, not the output token limit.
+          const values = usageValues(turn.usage, requestContext.contextWindowTokens);
+          const compaction = compactionCapabilities(requestContext);
+          if (trackModel) {
+            resolvedModelId = turn.model;
+            earlyCompaction = compaction.earlyCompactionContextTokenThreshold === undefined ? undefined : {
+              threshold: compaction.earlyCompactionContextTokenThreshold,
+              inputTokens: values.extendedUsage.inputTokens,
+            };
+          }
+          slots.response.resolve({ id: responseId, timestamp, modelId: turn.model,
+            messages: [{ id: responseId, role: 'assistant', content: turn.content }], ...compaction });
+          slots.usage.resolve(values.usage);
+          slots.extendedUsage.resolve(values.extendedUsage);
+          slots.providerMetadata.resolve(undefined);
+          slots.invocationId.resolve(invocationId ?? responseId);
+          settled = true;
+          // A consumer may stop on finish without ever asking for the iterator's done step.
+          signal?.removeEventListener('abort', onAbort);
+          recordUsage();
+          yield { type: 'finish', finishReason: turn.toolCalls ? 'tool-calls' : 'stop',
+            usage: values.usage, response: { id: responseId, timestamp, modelId: turn.model } };
+        } catch (error) {
+          let mapped: unknown;
+          try { mapped = controller.signal.aborted ? controller.signal.reason : mapError(error); }
+          catch (mappingError) { mapped = mappingError; }
+          fail(mapped);
+          throw mapped;
+        } finally {
+          signal?.removeEventListener('abort', onAbort);
+          if (!settled) fail(abortError());
+          await recordUsage();
+        }
+      }
+      const iterator = produce();
+      let closing: Promise<Awaited<ReturnType<typeof iterator.return>> | undefined> | undefined;
+      const cancel = (error: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (!settled) { controller.abort(error); fail(controller.signal.reason); }
+      };
+      const onAbort = () => {
+        cancel(abortError(signal?.reason));
+        // A paused consumer need not pull again to unlock the reader and record observed usage.
+        closing ??= iterator.return().catch(() => undefined);
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+      const fullStream = {
+        [Symbol.asyncIterator]() { return this; },
+        async next(value?: unknown) {
+          controller.signal.throwIfAborted();
+          const step = await iterator.next(value);
+          controller.signal.throwIfAborted();
+          return step;
+        },
+        async return(value?: undefined) {
+          cancel(abortError());
+          return closing ? await closing : iterator.return(value);
+        },
+        throw: (error: unknown) => { cancel(error); return iterator.throw(error); },
+      };
+      return {
+        fullStream,
+        [REGISTER_BUFFERED_TOOL_PROGRESS](listener?: () => void) {
+          toolProgressListener = typeof listener === 'function' ? listener : undefined;
+        },
+        ...promises,
+      };
+    }
+  }
+  return {
+    getModelId: () => model,
+    getResolvedModelId: () => resolvedModelId,
+    getEarlyCompaction: () => earlyCompaction && { ...earlyCompaction },
+    getLocalContextPolicy: () => ({ ...selectedContext }),
+    getExecutor: (state?: Message | Message[]) => new Executor(state, true),
+    getExecutorWithoutResolvedModelTracking: (state?: Message | Message[]) => new Executor(state, false),
+  };
+}

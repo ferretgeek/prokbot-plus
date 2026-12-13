@@ -1,0 +1,186 @@
+// The web client's stand-in for android/client/native.js. In the Android app these calls go
+// to the shell; here the page is served by the Host itself, so each one is a browser feature
+// or a call to the Host's /web/api. The exports match the Android module, which the bridge,
+// gateway and services import unchanged.
+import { boot, toBytes, type NativeResult } from './native-common.js';
+export { boot, toBase64, fromBase64, toBytes, combineSignals, timeout } from './native-common.js';
+
+type Save = { name: string; mime: string; chunks: Uint8Array[] };
+type NativeInput = {
+  key?: string; value?: unknown; edit?: boolean; server?: string; ops?: { op: string; key: string; value?: unknown }[];
+  name?: string; mime?: string; id?: string; ok?: boolean; dark?: boolean; background?: string;
+  agentId?: string; url?: string; message?: string;
+};
+
+const SETTINGS = 'grokbot-web:settings';
+const PERSISTENCE = 'grokbot-web:persistence';
+const SETTING_KEYS = new Set(['theme', 'language', 'realtimeVoice', 'botColor', 'spellCheck', 'timeZone', 'backgroundNotifications']);
+const AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const chinese = () => /^zh/i.test(document.documentElement.lang || boot.locale || navigator.language || '');
+const text = (zh: string, en: string) => chinese() ? zh : en;
+
+function writeStore(key: string, value: unknown) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  // Private browsing or a full quota: keep the state for this page only.
+  catch (error) { console.warn('[grokbot-web] could not save', key, error instanceof Error ? error.name : error); return false; }
+}
+
+const settings = { ...(boot.settings ?? {}) };
+const persistence = { ...(boot.persistence ?? {}) };
+const saves = new Map<string, Save>();
+let pendingAgent = boot.pendingAgent ?? null;
+
+/** Shared with web-shell.js: the Bot on screen, so its replies do not raise notifications. */
+export const webState = { viewingAgent: '' };
+
+async function hostCall(path: string, body: unknown, method = 'POST'): Promise<NativeResult> {
+  const response = await fetch(path, {
+    method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    headers: { 'content-type': 'application/json', 'x-grokbot-web': '1' },
+    ...(method === 'GET' ? {} : { body: JSON.stringify(body ?? {}) }),
+  });
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(value?.error ?? `HTTP ${response.status}`);
+  return value;
+}
+
+function setThemeColor(background: string) {
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (!meta) {
+    meta = document.createElement('meta');
+    meta.name = 'theme-color';
+    document.head.append(meta);
+  }
+  meta.content = background;
+}
+
+function deviceName() {
+  const agent = navigator.userAgent;
+  const system = /iPhone/.test(agent) ? 'iPhone' : /iPad/.test(agent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 'iPad'
+    : /Android/.test(agent) ? 'Android' : /Mac OS X/.test(agent) ? 'Mac' : /Windows/.test(agent) ? 'Windows' : /Linux/.test(agent) ? 'Linux' : '';
+  const browser = /Edg\//.test(agent) ? 'Edge' : /Firefox\//.test(agent) ? 'Firefox' : /Chrome\//.test(agent) ? 'Chrome'
+    : /Safari\//.test(agent) ? 'Safari' : '';
+  return [system, browser].filter(Boolean).join(' · ') || text('浏览器', 'Browser');
+}
+
+function download(name: string, mime: string, chunks: Uint8Array[]) {
+  const url = URL.createObjectURL(new Blob(chunks, { type: mime }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.rel = 'noopener';
+  link.style.display = 'none';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // Safari starts reading the blob after the click returns.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+const calls: Record<string, (input: NativeInput) => NativeResult | Promise<NativeResult>> = {
+  status: () => hostCall('/web/api/session', null, 'GET'),
+  async pair({ server, key, edit }) {
+    let target = location.origin;
+    try { if (server) target = new URL(server).origin; } catch {}
+    if (target !== location.origin)
+      return { ok: false, error: text('网页版只连接提供这个网页的 Host。要换 Host，请打开那台 Host 的网页版。',
+        'The web client connects only to the Host that serves this page. To use another Host, open its web client.') };
+    if (edit || !key) return { ok: true };
+    await hostCall('/web/api/pair', { pairingKey: key, deviceName: deviceName() });
+    location.assign('/web/');
+    return { ok: true };
+  },
+  async disconnect() {
+    await hostCall('/web/api/logout', {}).catch(() => {});
+    location.assign('/web/login');
+    return { ok: true };
+  },
+  unauthorized() {
+    location.assign('/web/login?expired=1');
+    return { ok: true };
+  },
+  settings({ key, value }) {
+    if (!key || !SETTING_KEYS.has(key)) throw new Error('Invalid setting');
+    settings[key] = value;
+    writeStore(SETTINGS, settings);
+    return { ok: true, settings: { ...settings } };
+  },
+  persistence({ ops }) {
+    if (!Array.isArray(ops)) throw new Error('Invalid persistence update');
+    for (const { op, key, value } of ops) {
+      if (typeof key !== 'string') continue;
+      if (op === 'remove') Reflect.deleteProperty(persistence, key); else persistence[key] = value;
+    }
+    writeStore(PERSISTENCE, persistence);
+    return { ok: true };
+  },
+  theme({ dark, background }) {
+    if (/^#[0-9a-fA-F]{6}$/.test(background ?? '')) setThemeColor(background ?? '');
+    document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+    return { ok: true, systemDark: matchMedia('(prefers-color-scheme: dark)').matches };
+  },
+  'open-external'({ url }) {
+    if (typeof url !== 'string' || !url) throw new Error('Invalid link');
+    const target = new URL(url, location.href);
+    if (!['http:', 'https:', 'mailto:'].includes(target.protocol) || target.username || target.password) throw new Error('Invalid link');
+    if (target.protocol === 'mailto:') location.href = target.href;
+    else window.open(target.href, '_blank', 'noopener,noreferrer');
+    return { ok: true };
+  },
+  'viewing-agent'({ agentId }) {
+    webState.viewingAgent = AGENT_ID.test(agentId ?? '') ? agentId ?? '' : '';
+    return { ok: true };
+  },
+  ready() {
+    const value = pendingAgent;
+    pendingAgent = null;
+    return { ok: true, pendingAgent: value };
+  },
+  reload() {
+    location.reload();
+    return { ok: true };
+  },
+  async 'notification-permission'() {
+    if (typeof Notification !== 'function') return { ok: true, granted: false };
+    return { ok: true, granted: (await Notification.requestPermission()) === 'granted' };
+  },
+  'save-begin'({ name, mime }) {
+    const id = crypto.randomUUID();
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: remove unsafe characters from download names
+    saves.set(id, { name: String(name || 'download').replace(/[/\\\u0000-\u001f]/g, '_').slice(0, 200),
+      mime: /^[\w.+-]+\/[\w.+-]+$/.test(mime ?? '') ? mime ?? 'application/octet-stream' : 'application/octet-stream', chunks: [] });
+    return { ok: true, id };
+  },
+  'save-end'({ id, ok }) {
+    const pending = id ? saves.get(id) : undefined;
+    if (!pending) throw new Error('Unknown download');
+    if (id) saves.delete(id);
+    if (ok) download(pending.name, pending.mime, pending.chunks);
+    return { ok: true };
+  },
+  log({ message }) {
+    console.info('[grokbot-web]', String(message).slice(0, 4000));
+    return { ok: true };
+  },
+};
+
+export async function native(name: string, body: NativeInput | null = {}, { binary }: { binary?: Uint8Array } = {}) {
+  const chunk = /^save-chunk\?id=(.+)$/.exec(name);
+  if (chunk) {
+    const pending = saves.get(decodeURIComponent(chunk[1]));
+    if (!pending) throw new Error('Unknown download');
+    pending.chunks.push(toBytes(binary).slice());
+    return { ok: true };
+  }
+  const call = Object.hasOwn(calls, name) ? calls[name] : null;
+  if (!call) throw new Error('Unknown native call');
+  const value = await call(body ?? {});
+  if (value?.ok === false) throw new Error(value.error);
+  return value;
+}
+
+export function log(...parts: unknown[]) {
+  const message = parts.map(part => part instanceof Error ? `${part.name}: ${part.message}` :
+    typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
+  console.info('[grokbot-web]', message.slice(0, 4000));
+}

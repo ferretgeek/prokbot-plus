@@ -15,7 +15,7 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-12)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-13)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
@@ -876,6 +876,21 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-12)
       preview) plus unit and Playwright tests.
     - host/tools/host-admin.mjs: cursor-plugin-update accepts --installed to
       re-add a package that a client removed.
+
+44. Incremental TypeScript migration and test maintenance.
+    - src/ contains strict TypeScript sources for all three model API
+      adapters, routing, streaming sessions, auto-review, storage, admin
+      authentication, OAuth and MCP connectors, webhooks, voice, Host
+      supervision and administration, desktop services, Android and Web
+      bridges, platform patchers and release input checks.
+      The platform packages retain JavaScript entry points. The shared
+      notification and Tailcat modules have a single source for both packages.
+    - Model adapters validate streamed content and retain fallback behavior
+      for malformed Chat lists. The web uploader checks the Host's final state.
+    - CI checks generated files and regression suites. Host, desktop,
+      Android and iOS tests share fixtures and exercise runtime behavior.
+    - host/release/data_init.py uses a directory descriptor for ownership
+      and mode changes on Linux builds without no-follow chmod support.
 
 Upstream ProkBot changes incorporated
 -------------------------------------

@@ -15,8 +15,14 @@ MODE = 0o750
 
 def metadata(path, *, uid=UID, gid=GID, mode=MODE):
     if os.name == 'posix':
-        os.chown(path, uid, gid, follow_symlinks=False)
-        path.chmod(mode, follow_symlinks=False)
+        # Some Linux builds lack chmod(follow_symlinks=False). Pin the new
+        # directory once so both operations apply to the same inode.
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
 
 
 def ensure_directory(path, *, trusted_root=Path('/data'), uid=UID, gid=GID, mode=MODE):

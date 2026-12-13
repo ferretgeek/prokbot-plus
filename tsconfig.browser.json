@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "rootDirs": ["src/android/client", "src/web/client", "src/mac/clients"],
+    "types": []
+  },
+  "include": ["src/host/server/public/**/*.ts", "src/android/client/**/*.ts", "src/web/client/**/*.ts", "src/mac/clients/desktop/connect.ts"]
+}

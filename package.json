@@ -1,0 +1,17 @@
+{
+  "name": "prokbot-plus",
+  "private": true,
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "build:ts": "node scripts/check-generated.mjs --write",
+    "check:generated": "node scripts/check-generated.mjs",
+    "typecheck": "tsc && tsc -p tsconfig.browser.json",
+    "lint:ts": "biome lint src scripts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "1.9.4",
+    "@types/node": "22.15.29",
+    "@types/ws": "8.18.1",
+    "typescript": "5.8.3"
+  }
+}
