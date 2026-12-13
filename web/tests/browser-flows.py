@@ -145,8 +145,9 @@ def workspace(run, phone):
     page, fixture = run.page, run.fixture
     view = page.locator('html')
     field = page.locator('.sand-prompt-form [contenteditable="true"]')
-    expect(page.get_by_role('log', name='Conversation transcript')).to_be_visible()
-    expect(field).to_be_visible()
+    # The bridge waits up to 15s for the first Bot row before applying a deep link.
+    expect(page.get_by_role('log', name='Conversation transcript')).to_be_visible(timeout=20000)
+    expect(field).to_be_visible(timeout=10000)
     if phone:
         expect(view).to_have_class(CHAT)
     # The Bot's screenshot renders; in Safari that needs compat.js for the interface's image sizing.

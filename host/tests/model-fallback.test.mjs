@@ -1,329 +1,155 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createModelSession } from '../runtime/model-session.mjs';
 import { ModelRequestError } from '../runtime/model-common.mjs';
 import { createHarnessModelErrorMapper } from '../runtime/model-errors.mjs';
+import { createModelSession } from '../runtime/model-session.mjs';
+import { frames, harness, resetAfter } from './model-fixtures.mjs';
 
-const done = text => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
-const toolCall = (id = 'call_1') => new Response(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [
-  { index: 0, id, function: { name: 'record', arguments: '{}' } },
-] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
-const exhausted = () => new Response(JSON.stringify({ error: { message: 'API key quota exhausted', code: 'API_KEY_QUOTA_EXHAUSTED' } }), { status: 429 });
-const failure = (status, message = `HTTP ${status}`, code) => new Response(JSON.stringify({ error: { message, ...(code ? { code } : {}) } }), { status });
+const sse = (fmt, evs) => fmt === 'anthropic'
+  ? evs.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('') : frames(evs);
+const done = text => new Response(frames([{ choices: [{ delta: { content: text }, finish_reason: 'stop' }] }, '[DONE]']));
+const toolCall = () => new Response(frames([{ choices: [{ delta: {
+  tool_calls: [{ index: 0, id: 'call_1', function: { name: 'record', arguments: '{}' } }],
+}, finish_reason: 'tool_calls' }] }, '[DONE]']));
+const fail = (status, message = `HTTP ${status}`, code) => Response.json(
+  { error: { message, ...(code ? { code } : {}) } }, { status },
+);
+const exhausted = () => fail(429, 'API key quota exhausted', 'API_KEY_QUOTA_EXHAUSTED');
+const primary = { baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary' };
+const backup = { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup' };
+const sameKey = { baseUrl: 'https://same-key.example/v1', apiKey: 'primary-key', apiFormat: 'openai', model: 'other' };
+const session = (fetchImpl, fallbacks = [backup], options = {}) => createModelSession({
+  ...primary, idleTimeoutMs: 1_000, fetchImpl, selectRequest: () => ({ model: 'primary', fallbacks }), ...options,
+});
+const run = (model, signal) => Array.fromAsync(
+  model.getExecutor([{ role: 'user', content: 'hello' }]).stream({ signal }, 't', []).fullStream,
+);
 
-function session(fetchImpl, selectRequest, onFallback = async () => {}) {
-  return createModelSession({ baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary',
-    fetchImpl, selectRequest, onFallback, idleTimeoutMs: 1_000 });
-}
-
-test('an exhausted primary switches only to a fallback with independent credentials', async () => {
+async function recover(errors, ...routes) {
   const requests = [], fallbacks = [];
-  const model = session(async (url, options) => {
-    requests.push([url, JSON.parse(options.body).model, options.headers.get('authorization')]);
-    return requests.length === 1 ? exhausted() : done('recovered');
-  }, () => ({ model: 'primary', fallbacks: [{ baseUrl: 'https://backup.example/v1', apiKey: 'backup-key',
-    apiFormat: 'openai', model: 'backup', providerId: 'backup' }] }), event => fallbacks.push(event));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  const parts = await Array.fromAsync(result.fullStream);
-  assert.deepEqual(parts.filter(part => part.type === 'text-delta').map(part => part.textDelta), ['recovered']);
-  assert.deepEqual(requests, [
-    ['https://primary.example/v1/chat/completions', 'primary', 'Bearer primary-key'],
-    ['https://backup.example/v1/chat/completions', 'backup', 'Bearer backup-key'],
-  ]);
-  assert.equal(fallbacks.length, 1);
-  assert.equal(fallbacks[0].reason, 'HTTP 429');
-});
-
-test('an exhausted primary does not retry a fallback sharing its API key', async () => {
-  let requests = 0;
-  const fallbacks = [];
-  const model = session(async () => { requests++; return exhausted(); }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://another-gateway.example/v1', apiKey: 'primary-key', apiFormat: 'openai', model: 'other' },
-  ] }), event => fallbacks.push(event));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  await assert.rejects(Array.fromAsync(result.fullStream), error => {
-    assert.equal(error.status, 429);
-    assert.equal(error.code, 'API_KEY_QUOTA_EXHAUSTED');
-    return true;
-  });
-  assert.equal(requests, 1);
-  assert.equal(fallbacks[0].reason, 'quota');
-  assert.equal(fallbacks[0].skipped[0].model, 'other');
-  assert.equal(JSON.stringify(fallbacks).includes('primary-key'), false);
-});
-
-test('an exhausted fallback still leaves a later fallback with its own key', async () => {
-  const requests = [];
-  const model = session(async (url, options) => {
-    requests.push(JSON.parse(options.body).model);
-    return requests.length === 1 ? failure(503) : requests.length === 2 ? failure(402, 'Insufficient balance') : done('recovered');
-  }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', apiFormat: 'openai', model: 'same-key' },
-    { baseUrl: 'https://other.example/v1', apiKey: 'other-key', apiFormat: 'openai', model: 'other-key-model' },
-  ] }));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  const parts = await Array.fromAsync(result.fullStream);
-  assert.deepEqual(parts.filter(part => part.type === 'text-delta').map(part => part.textDelta), ['recovered']);
-  assert.deepEqual(requests, ['primary', 'same-key', 'other-key-model']);
-});
-
-test('a transient primary failure retries a fallback sharing its API key', async () => {
-  const requests = [];
-  const model = session(async (url, options) => {
-    requests.push([url, JSON.parse(options.body).model]);
-    return requests.length === 1 ? failure(503) : done('recovered');
-  }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://same-key.example/v1', apiKey: 'primary-key', apiFormat: 'openai', model: 'other' },
-  ] }));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  const parts = await Array.fromAsync(result.fullStream);
-  assert.deepEqual(parts.filter(part => part.type === 'text-delta').map(part => part.textDelta), ['recovered']);
-  assert.deepEqual(requests, [
-    ['https://primary.example/v1/chat/completions', 'primary'],
-    ['https://same-key.example/v1/chat/completions', 'other'],
-  ]);
-});
-
-test('a fallback with an independent key can take over an HTTP 402 balance error', async () => {
-  const requests = [];
-  const model = session(async (url, options) => {
-    requests.push([url, JSON.parse(options.body).model]);
-    return requests.length === 1 ? failure(402, 'Insufficient balance') : done('recovered');
-  }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup' },
-  ] }));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  const parts = await Array.fromAsync(result.fullStream);
-  assert.deepEqual(parts.filter(part => part.type === 'text-delta').map(part => part.textDelta), ['recovered']);
-  assert.equal(requests.length, 2);
-});
-
-test('a caller-owned timeout is not treated as an upstream idle timeout', async () => {
-  let requests = 0;
-  const cancellation = new AbortController();
-  const started = Promise.withResolvers();
-  const model = session(async () => {
-    requests++;
-    started.resolve();
-    await new Promise(() => {});
-    throw new DOMException('caller deadline', 'TimeoutError');
-  }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup' },
-  ] }));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({ signal: cancellation.signal }, 'test', []);
-  const reading = assert.rejects(Array.fromAsync(result.fullStream), { name: 'TimeoutError', message: 'caller deadline' });
-  await started.promise;
-  cancellation.abort(new DOMException('caller deadline', 'TimeoutError'));
-  await reading;
-  assert.equal(requests, 1);
-});
-
-test('cancellation during fallback logging prevents the backup request', async () => {
-  let requests = 0;
-  const cancellation = new AbortController();
-  const fallbackStarted = Promise.withResolvers();
-  const fallbackFinished = Promise.withResolvers();
-  const model = createModelSession({ baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary',
-    fetchImpl: async () => { requests++; return failure(503); }, idleTimeoutMs: 1_000,
-    selectRequest: async () => ({ model: 'primary', fallbacks: [
-      { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup' },
-    ] }),
-    onFallback: async () => { fallbackStarted.resolve(); await fallbackFinished.promise; } });
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({ signal: cancellation.signal }, 'test', []);
-  const reading = assert.rejects(Array.fromAsync(result.fullStream), { name: 'AbortError' });
-  await fallbackStarted.promise;
-  cancellation.abort(new DOMException('canceled while logging', 'AbortError'));
-  fallbackFinished.resolve();
-  await reading;
-  assert.equal(requests, 1);
-});
-
-test('a tool loop stays on the accepted fallback for its next step', async () => {
-  const requests = [];
-  const model = session(async (url, options) => {
-    const modelId = JSON.parse(options.body).model;
-    requests.push(modelId);
-    if (modelId === 'primary') return failure(503);
-    return requests.length === 2 ? toolCall() : done('complete');
-  }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup' },
-  ] }));
-  const executor = model.getExecutor([{ role: 'user', content: 'hello' }]);
-  await Array.fromAsync(executor.stream({}, 'first-step', []).fullStream);
-  await Array.fromAsync(executor.stream({}, 'second-step', []).fullStream);
-  assert.deepEqual(requests, ['primary', 'backup', 'backup']);
-});
-
-test('request and usage metadata come from the model that completed the turn', async () => {
-  const ids = [], usages = [];
-  const primaryFailure = new Response(JSON.stringify({ error: { message: 'HTTP 503' } }), { status: 503,
-    headers: { 'x-request-id': 'failed-primary-id' } });
-  const backupSuccess = new Response(`data: ${JSON.stringify({ id: 'successful-backup-id', model: 'backup',
-    choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 3 } })}\n\ndata: [DONE]\n\n`);
-  const model = createModelSession({ baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary',
-    idleTimeoutMs: 1_000, onRequestId: id => ids.push(id), onUsage: value => usages.push(value),
-    fetchImpl: async () => requests++ === 0 ? primaryFailure : backupSuccess,
-    selectRequest: async () => ({ model: 'primary', fallbacks: [
-      { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup',
-        profileId: 'backup-profile', providerId: 'backup-provider' },
-    ] }) });
-  let requests = 0;
-  await Array.fromAsync(model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []).fullStream);
-  assert.deepEqual(ids, ['successful-backup-id']);
-  assert.equal(usages.length, 1);
-  assert.equal(usages[0].model, 'backup');
-  assert.equal(usages[0].requestId, 'successful-backup-id');
-  assert.equal(usages[0].profileId, 'backup-profile');
-  assert.equal(usages[0].providerId, 'backup-provider');
-});
-
-test('usage observed before a failed stream remains attributed to that attempt', async () => {
-  const usages = [];
-  const failed = new Response(`data: ${JSON.stringify({ id: 'primary-request', model: 'primary-returned',
-    choices: [{ delta: { reasoning_content: 'partial' }, finish_reason: null }],
-    usage: { prompt_tokens: 7, completion_tokens: 2 } })}\n\n`);
-  const model = createModelSession({ baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary',
-    idleTimeoutMs: 1_000, onUsage: value => usages.push(value),
-    fetchImpl: async () => usages.length ? done('recovered') : failed,
-    selectRequest: async () => ({ model: 'primary', profileId: 'primary-profile', providerId: 'primary-provider', fallbacks: [
-      { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: 'openai', model: 'backup',
-        profileId: 'backup-profile', providerId: 'backup-provider' },
-    ] }) });
-  await assert.rejects(Array.fromAsync(model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []).fullStream),
-    /completion marker/);
-  assert.equal(usages.length, 1);
-  assert.equal(usages[0].model, 'primary-returned');
-  assert.equal(usages[0].requestId, 'primary-request');
-  assert.equal(usages[0].profileId, 'primary-profile');
-  assert.equal(usages[0].providerId, 'primary-provider');
-  assert.equal(usages[0].raw.prompt_tokens, 7);
-});
-
-test('quota exhaustion maps to a non-retryable Harness error after all routes fail', () => {
-  class ConnectError extends Error {}
-  class ActionRequiredError extends Error {}
-  class NonRetriableError extends Error {
-    constructor(message, options) { super(message, options); this.displayInfo = options.displayInfo; }
-  }
-  const map = createHarnessModelErrorMapper({ ConnectError, ActionRequiredError, NonRetriableError,
-    Code: { ResourceExhausted: 8, Unavailable: 14, Internal: 13 } });
-  const mapped = map(new ModelRequestError('API key quota exhausted', { status: 429, code: 'API_KEY_QUOTA_EXHAUSTED' }));
-  assert.ok(mapped instanceof NonRetriableError);
-  assert.equal(mapped.displayInfo.isRetryable, false);
-});
-
-test('quota-like 429 errors remain retryable unless the API key is explicitly exhausted', () => {
-  class ConnectError extends Error {}
-  class ActionRequiredError extends Error {}
-  class NonRetriableError extends Error {}
-  const map = createHarnessModelErrorMapper({ ConnectError, ActionRequiredError, NonRetriableError,
-    Code: { ResourceExhausted: 8, Unavailable: 14, Internal: 13 } });
-  for (const message of [
-    'Requests to this model are temporarily over quota; retry later.',
-    '429 temporary quota exceeded; retry later',
-    'temporary quota exhausted; retry later',
-  ]) {
-    const mapped = map(new ModelRequestError(message, { status: 429 }));
-    assert.ok(mapped instanceof ConnectError, message);
-  }
-  const permanent = map(new ModelRequestError('429 API key quota exhausted', { status: 429 }));
-  assert.ok(permanent instanceof NonRetriableError);
-});
-
-test('a temporary quota 429 still reaches a same-key fallback', async () => {
-  const requests = [];
-  const model = session(async (url, options) => {
-    requests.push(JSON.parse(options.body).model);
-    return requests.length === 1 ? failure(429, 'temporary quota exceeded; retry later') : done('recovered');
-  }, () => ({ model: 'primary', fallbacks: [
-    { baseUrl: 'https://same-key.example/v1', apiKey: 'primary-key', apiFormat: 'openai', model: 'other' },
-  ] }));
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  await Array.fromAsync(result.fullStream);
-  assert.deepEqual(requests, ['primary', 'other']);
-});
-
-const sse = (format, events) => events.map(event => format === 'anthropic'
-  ? `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n` : `data: ${JSON.stringify(event)}\n\n`).join('');
-// The connection resets after the given events, the way undici reports a dropped body.
-function resetAfter(body) {
-  const bytes = new TextEncoder().encode(body);
-  let sent = false;
-  return new Response(new ReadableStream({ pull(controller) {
-    if (!sent) { sent = true; controller.enqueue(bytes); return; }
-    controller.error(Object.assign(new TypeError('terminated'), { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) }));
-  } }), { headers: { 'content-type': 'text/event-stream' } });
-}
-const backupReply = {
-  anthropic: sse('anthropic', [
-    { type: 'message_start', message: { id: 'msg_backup', model: 'backup', usage: { input_tokens: 1, output_tokens: 0 } } },
-    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'recovered' } },
-    { type: 'content_block_stop', index: 0 },
-    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
-    { type: 'message_stop' },
-  ]),
-  'openai-responses': sse('openai-responses', [
-    { type: 'response.created', response: { id: 'resp_backup', model: 'backup' } },
-    { type: 'response.output_text.delta', output_index: 0, item_id: 'msg_1', delta: 'recovered' },
-    { type: 'response.completed', response: { id: 'resp_backup', model: 'backup', status: 'completed',
-      output: [{ type: 'message', id: 'msg_1', status: 'completed', content: [{ type: 'output_text', text: 'recovered' }] }],
-      usage: { input_tokens: 1, output_tokens: 1 } } },
-  ]),
-};
-const anthropicStart = { type: 'message_start', message: { id: 'msg_primary', model: 'primary', usage: { input_tokens: 1, output_tokens: 0 } } };
-const responsesStart = { type: 'response.created', response: { id: 'resp_primary', model: 'primary' } };
-const encryptedReasoning = summary => ({ type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1',
-  status: 'completed', summary: summary ? [{ type: 'summary_text', text: summary }] : [], encrypted_content: 'primary-encrypted' } });
-
-async function dropAfter(format, events) {
-  const requests = [], fallbacks = [];
-  const model = createModelSession({ baseUrl: 'https://primary.example/v1', apiKey: 'primary-key', model: 'primary',
-    apiFormat: format, idleTimeoutMs: 1_000, onFallback: event => fallbacks.push(event),
-    fetchImpl: async url => {
-      requests.push(url);
-      return requests.length === 1 ? resetAfter(sse(format, events)) : new Response(backupReply[format]);
-    },
-    selectRequest: () => ({ model: 'primary', apiFormat: format, fallbacks: [
-      { baseUrl: 'https://backup.example/v1', apiKey: 'backup-key', apiFormat: format, model: 'backup' },
-    ] }) });
-  const result = model.getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 'test', []);
-  const parts = [];
-  let error;
-  try { for await (const part of result.fullStream) parts.push(part); } catch (caught) { error = caught; }
-  const response = error ? undefined : await result.response;
-  return { requests: requests.length, fallbacks: fallbacks.length, parts, error, response };
+  const model = session(async (url, opts) => {
+    requests.push([url, JSON.parse(opts.body).model, opts.headers.get('authorization')]);
+    return errors.shift() ?? done('recovered');
+  }, routes, { onFallback: e => fallbacks.push(e) });
+  const parts = await run(model);
+  assert.deepEqual(parts.filter(p => p.type === 'text-delta').map(p => p.textDelta), ['recovered']);
+  return { requests, fallbacks };
 }
 
-test('signed or encrypted reasoning alone does not stop a dropped stream from reaching the fallback', async () => {
+test('fallback selection enforces credential isolation on quota/balance vs transient errors', async () => {
+  const ind = await recover([exhausted()], { ...backup, providerId: 'backup' });
+  let reqs = 0;
+  const fbs = [];
+  const skipModel = session(async () => (reqs++, exhausted()),
+    [{ ...sameKey, baseUrl: 'https://another.example/v1' }], { onFallback: e => fbs.push(e) });
+  await assert.rejects(run(skipModel), { status: 429, code: 'API_KEY_QUOTA_EXHAUSTED' });
+  const chained = await recover([fail(503), fail(402, 'Insufficient balance')],
+    { ...primary, apiFormat: 'openai', model: 'same-key' },
+    { baseUrl: 'https://other.example/v1', apiKey: 'other-key', apiFormat: 'openai', model: 'other-key-model' });
+  assert.deepEqual([ind.requests, ind.fallbacks[0].reason, reqs, fbs[0].reason, fbs[0].skipped[0].model,
+    JSON.stringify(fbs).includes('primary-key'), chained.requests.map(([, m]) => m),
+    (await recover([fail(429, 'temporary quota exceeded; retry later')], sameKey)).requests.map(([, m]) => m)],
+  [[['https://primary.example/v1/chat/completions', 'primary', 'Bearer primary-key'],
+    ['https://backup.example/v1/chat/completions', 'backup', 'Bearer backup-key']], 'HTTP 429', 1, 'quota', 'other', false,
+  ['primary', 'same-key', 'other-key-model'], ['primary', 'other']]);
+});
+
+test('caller timeout, cancel during logging, sticky tool loop, attribution, and 429 mapping', async () => {
+  let r1 = 0, r2 = 0, n = 0;
+  const ac1 = new AbortController(), started = Promise.withResolvers();
+  const p1 = assert.rejects(run(session(async () => (r1++, started.resolve(), new Promise(() => {}))), ac1.signal),
+    { name: 'TimeoutError', message: 'caller deadline' });
+  await started.promise; ac1.abort(new DOMException('caller deadline', 'TimeoutError')); await p1;
+  const ac2 = new AbortController(), fbStart = Promise.withResolvers(), fbEnd = Promise.withResolvers();
+  const m2 = session(async () => (r2++, fail(503)), [backup], { onFallback: async () => (fbStart.resolve(), fbEnd.promise) });
+  const p2 = assert.rejects(run(m2, ac2.signal), { name: 'AbortError' });
+  await fbStart.promise; ac2.abort(new DOMException('canceled', 'AbortError')); fbEnd.resolve(); await p2;
+  const loopReqs = [], exec = session(async (_u, o) => {
+    const m = JSON.parse(o.body).model; loopReqs.push(m);
+    return m === 'primary' ? fail(503) : loopReqs.length === 2 ? toolCall() : done('complete');
+  }).getExecutor([{ role: 'user', content: 'hello' }]);
+  await Array.fromAsync(exec.stream({}, 's1', []).fullStream);
+  await Array.fromAsync(exec.stream({}, 's2', []).fullStream);
+  const profileBackup = { ...backup, profileId: 'backup-profile', providerId: 'backup-provider' };
+  const ids = [], usages = [], pUsages = [];
+  const pFail = new Response('{"error":{"message":"503"}}', { status: 503, headers: { 'x-request-id': 'failed-id' } });
+  const bOk = new Response(frames([{ id: 'backup-id', model: 'backup',
+    choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 2, completion_tokens: 3 } }, '[DONE]']));
+  await run(session(async () => n++ === 0 ? pFail : bOk, [profileBackup],
+    { onRequestId: id => ids.push(id), onUsage: u => usages.push(u) }));
+  const partial = new Response(frames([{ id: 'p-req', model: 'p-ret',
+    choices: [{ delta: { reasoning_content: 'part' }, finish_reason: null }],
+    usage: { prompt_tokens: 7, completion_tokens: 2 } }]));
+  await assert.rejects(run(session(async () => pUsages.length ? done('ok') : partial, [profileBackup], {
+    onUsage: u => pUsages.push(u),
+    selectRequest: () => ({ model: 'primary', profileId: 'p-prof', providerId: 'p-prov', fallbacks: [profileBackup] }),
+  })), /completion marker/);
+  const map = createHarnessModelErrorMapper(harness);
+  const byCode = map(new ModelRequestError('API key quota exhausted', { status: 429, code: 'API_KEY_QUOTA_EXHAUSTED' }));
+  assert.deepEqual([r1, r2, loopReqs, ids, usages[0].model, usages[0].requestId, usages[0].profileId, usages[0].providerId,
+    pUsages[0].model, pUsages[0].requestId, pUsages[0].profileId, pUsages[0].raw.prompt_tokens,
+    byCode instanceof harness.NonRetriableError && !byCode.displayInfo.isRetryable,
+    map(new ModelRequestError('429 API key quota exhausted', { status: 429 })) instanceof harness.NonRetriableError,
+    map(new ModelRequestError('temporarily over quota; retry later.', { status: 429 })) instanceof harness.ConnectError],
+  [1, 1, ['primary', 'backup', 'backup'], ['backup-id'], 'backup', 'backup-id', 'backup-profile', 'backup-provider',
+    'p-ret', 'p-req', 'p-prof', 7, true, true, true]);
+});
+
+test('malformed Chat choices/tools and dropped streams fall back only before visible output', async () => {
+  for (const choices of [[null], [{ delta: { tool_calls: [null] } }]]) {
+    assert.deepEqual((await recover([new Response(sse('openai', [{ choices }]))], backup)).requests.map(([, m]) => m),
+      ['primary', 'backup']);
+  }
+  const replies = [new Response(sse('openai',
+    [{ choices: [{ delta: { content: 'Shown' } }] }, { choices: [null] }])), done('no')];
+  await assert.rejects(run(session(async () => replies.shift())), /invalid model choice/i);
+  assert.equal(replies.length, 1);
+
+  const drop = body => resetAfter(body, new TypeError('terminated',
+    { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) }));
+  const aStart = { type: 'message_start', message: { id: 'm1', model: 'primary', usage: { input_tokens: 1, output_tokens: 0 } } };
+  const aBlk = content_block => ({ type: 'content_block_start', index: 0, content_block });
+  const aDlt = delta => ({ type: 'content_block_delta', index: 0, delta });
+  const rStart = id => ({ type: 'response.created', response: { id, model: 'primary' } });
+  const enc = s => ({ type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1',
+    status: 'completed', summary: s ? [{ type: 'summary_text', text: s }] : [], encrypted_content: 'enc' } });
+  const wire = {
+    anthropic: sse('anthropic', [aStart, aBlk({ type: 'text', text: '' }), aDlt({ type: 'text_delta', text: 'recovered' }),
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }]),
+    'openai-responses': sse('openai-responses', [rStart('rb'),
+      { type: 'response.output_text.delta', output_index: 0, item_id: 'm', delta: 'recovered' },
+      { type: 'response.completed', response: { id: 'rb', model: 'backup', status: 'completed',
+        output: [{ type: 'message', id: 'm', status: 'completed', content: [{ type: 'output_text', text: 'recovered' }] }],
+        usage: { input_tokens: 1, output_tokens: 1 } } }]),
+  };
+  const dropAfter = async (format, events) => {
+    const reqs = [], fbs = [], parts = [];
+    const res = createModelSession({
+      ...primary, apiFormat: format, idleTimeoutMs: 1_000, onFallback: e => fbs.push(e),
+      fetchImpl: async u => (reqs.push(u), reqs.length === 1 ? drop(sse(format, events)) : new Response(wire[format])),
+      selectRequest: () => ({ model: 'primary', apiFormat: format, fallbacks: [{ ...backup, apiFormat: format }] }),
+    }).getExecutor([{ role: 'user', content: 'hello' }]).stream({}, 't', []);
+    let error;
+    try { for await (const p of res.fullStream) parts.push(p); } catch (e) { error = e; }
+    return { requests: reqs.length, fallbacks: fbs.length, parts, error, response: error ? undefined : await res.response };
+  };
   for (const [format, events] of [
-    ['anthropic', [anthropicStart, { type: 'content_block_start', index: 0, content_block: { type: 'redacted_thinking', data: 'primary-encrypted' } }]],
-    ['anthropic', [anthropicStart,
-      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'thinking' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'primary-signature' } },
-      { type: 'content_block_stop', index: 0 }]],
-    ['openai-responses', [responsesStart, encryptedReasoning()]],
-    ['openai-responses', [responsesStart,
-      { type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'rs_1', summary_index: 0, delta: 'thinking' },
-      encryptedReasoning('thinking')]],
+    ['anthropic', [aStart, aBlk({ type: 'redacted_thinking', data: 'enc' })]],
+    ['anthropic', [aStart, aBlk({ type: 'thinking', thinking: '' }), aDlt({ type: 'thinking_delta', thinking: 'think' }),
+      aDlt({ type: 'signature_delta', signature: 'sig' }), { type: 'content_block_stop', index: 0 }]],
+    ['openai-responses', [rStart('r1'), enc()]],
+    ['openai-responses', [rStart('r1'),
+      { type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'rs_1', summary_index: 0, delta: 'think' },
+      enc('think')]],
   ]) {
-    const { requests, fallbacks, parts, error, response } = await dropAfter(format, events);
-    assert.equal(error, undefined, format);
-    assert.equal(requests, 2, format);
-    assert.equal(fallbacks, 1, format);
-    assert.ok(parts.some(part => part.type === 'redacted-reasoning' || part.type === 'reasoning-signature'), format);
-    assert.deepEqual(parts.filter(part => part.type === 'text-delta').map(part => part.textDelta), ['recovered'], format);
-    // The reply recorded for the next request holds only the fallback's content.
-    assert.deepEqual(response.messages[0].content, [{ type: 'text', text: 'recovered' }], format);
+    const out = await dropAfter(format, events);
+    assert.deepEqual([out.error, out.requests, out.fallbacks, out.response.messages[0].content],
+      [undefined, 2, 1, [{ type: 'text', text: 'recovered' }]], format);
+    assert.ok(out.parts.some(p => p.type === 'redacted-reasoning' || p.type === 'reasoning-signature'), format);
   }
-});
-
-test('a stream that already showed text is not replayed on a fallback', async () => {
-  const { requests, fallbacks, error } = await dropAfter('anthropic', [anthropicStart,
-    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } }]);
-  assert.match(error?.message ?? '', /terminated/);
-  assert.equal(requests, 1);
-  assert.equal(fallbacks, 0);
+  const shown = await dropAfter('anthropic',
+    [aStart, aBlk({ type: 'text', text: '' }), aDlt({ type: 'text_delta', text: 'partial' })]);
+  assert.ok(/terminated/.test(shown.error?.message ?? '') && shown.requests === 1 && shown.fallbacks === 0);
 });

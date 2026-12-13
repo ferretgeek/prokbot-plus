@@ -6,15 +6,16 @@ test('concurrent requests share the last-seen write, retry I/O failure, and resp
   const auth = new Auth('.');
   auth.store.value = { devices: [{ id: 'device', lastSeenAt: new Date(0).toISOString() }] };
   let writes = 0, permit, failure = true;
-  auth.store.mutate = async f => {
+  auth.store.mutate = async fn => {
     writes++;
     await new Promise(r => { permit = r; });
     if (failure) throw new Error('I/O failure');
-    f(auth.store.value);
+    fn(auth.store.value);
   };
   const batch = Promise.allSettled(Array.from({ length: 100 }, () => auth.touch('device')));
   assert.equal(writes, 1);
-  permit(); assert.ok((await batch).every(s => s.status === 'rejected'));
+  permit();
+  assert.ok((await batch).every(s => s.status === 'rejected'));
   failure = false;
   const retry = auth.touch('device'); permit(); await retry;
   await auth.touch('device'); assert.equal(writes, 2);

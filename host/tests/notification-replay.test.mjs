@@ -1,48 +1,43 @@
-import assert from "node:assert/strict";
-import http from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
-import { Notifications } from "../server/notifications.mjs";
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Notifications } from '../server/notifications.mjs';
+import { startServer, tempDir } from './fixtures.mjs';
 
-// A device that was offline replays a backlog larger than the slow-client limit.
-test("a long backlog replays completely and the stream stays open", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "notification-replay-"));
-  const notifications = await new Notifications(dir).load();
-  const body = "x".repeat(1500);
-  for (let i = 0; i < 400; i++)
-    await notifications.publish({ id: `n${i}`, type: "completed", agentId: "agent", title: "Done", body });
-  const server = http.createServer((request, response) => notifications.subscribe(request, response));
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  try {
-    const ids = [];
-    let request;
-    const connected = await new Promise((resolve, reject) => {
-      request = http.get({ port: server.address().port, headers: { "last-event-id": "n0" } }, (response) => {
-        assert.equal(response.statusCode, 200);
-        let text = "";
-        response.setEncoding("utf8");
-        response.on("data", (chunk) => {
-          text += chunk;
-          if (text.includes(": connected\n\n")) resolve(text);
-        });
-        response.on("close", () => reject(new Error("stream closed during replay")));
-      });
-      request.on("error", reject);
-    });
-    for (const match of connected.matchAll(/^id: (\S+)$/gm)) ids.push(match[1]);
-    assert.equal(ids.length, 399);
-    assert.equal(ids[0], "n1");
-    assert.equal(ids.at(-1), "n399");
-    // A live event after the replay still reaches the same stream.
-    const live = new Promise((resolve) => request.res.on("data", (chunk) => chunk.includes("id: live") && resolve()));
-    await notifications.publish({ id: "live", type: "test", agentId: "agent", title: "Live", body: "" });
-    await live;
-    request.destroy();
-  } finally {
-    notifications.close();
-    await new Promise((resolve) => server.close(resolve));
-    await rm(dir, { recursive: true, force: true });
+async function stream(t, options) {
+  const notifications = await new Notifications(await tempDir(t), options).load();
+  t.after(() => notifications.close());
+  const { origin } = await startServer(t, (req, res) => notifications.subscribe(req, res));
+  async function replay(cursor, expected, live = false) {
+    const res = await fetch(`${origin}/notifications/events`, { headers: cursor ? { 'Last-Event-ID': cursor } : {}, signal: AbortSignal.timeout(5000) });
+    assert.equal(res.status, 200);
+    let data = '', connected = false;
+    for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+      data += chunk;
+      if (!connected && data.includes(': connected\n\n')) {
+        assert.deepEqual([...data.matchAll(/^id: (\S+)$/gm)].map(m => m[1]), expected);
+        if (!live) return;
+        connected = true;
+        await notifications.publish({ id: 'live', type: 'test', agentId: 'agent', title: 'Live', body: '' });
+      }
+      if (connected && data.includes('id: live\n')) return;
+    }
+    assert.fail('Stream ended during notification replay');
   }
+  return { notifications, replay };
+}
+
+test('long and >256KB retained notification backlogs replay completely without closing the stream', async t => {
+  const { notifications, replay } = await stream(t), ids = Array.from({ length: 400 }, (_, i) => 'n' + i);
+  for (const id of ids) await notifications.publish({ id, type: 'completed', agentId: 'agent', title: 'Done', body: 'x'.repeat(1500) });
+  await replay(ids[0], ids.slice(1), true);
+
+  const big = await stream(t, { retain: 1000 });
+  const items = Array.from({ length: 600 }, (_, i) => ({
+    id: 'n-' + i, type: 'message', agentId: 'agent-1', title: 'T ' + i, body: 'A'.repeat(900),
+    createdAt: new Date(1_700_000_000_000 + i * 1000).toISOString(), deepLink: 'grokbot-local://agent/agent-1',
+  }));
+  await big.notifications.store.mutate(s => { s.items = items; });
+  const bigIds = items.map(i => i.id);
+  await big.replay(undefined, bigIds.slice(-50));
+  await big.replay('n-200', bigIds.slice(201));
 });

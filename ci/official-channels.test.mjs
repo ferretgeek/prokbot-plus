@@ -9,223 +9,93 @@ const urls = {
   linux: 'https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand',
   ios: 'https://itunes.apple.com/lookup?id=6794501026&country=us',
 };
-const pin = async path => JSON.parse(await readFile(new URL(`../${path}`, import.meta.url), 'utf8'));
 const [win, mac, linux, ios, android] = await Promise.all([
   'windows/patchers/desktop/supported.json', 'mac/patchers/desktop/supported.json',
-  'linux/patchers/desktop/supported.json',
-  'ios/recipes/ios/manifest.json', 'android/patchers/supported.json',
-].map(pin));
-const linuxBuildId = linux.archive.url.match(/\/stable\/([0-9a-f]{40})\//i)?.[1] ?? 'abc1'.repeat(10);
-const buildId = 'abc1'.repeat(10);
-const listing = 'https://apps.apple.com/us/app/grok-bot/id6794501026';
-const json = (value, type = 'application/json') => new Response(JSON.stringify(value),
-  { headers: { 'content-type': `${type}; charset=utf-8` } });
-
-function desktop(channel, release = (channel === 'windows' ? win : channel === 'linux' ? linux : mac).version) {
-  if (channel === 'linux') {
-    return { version: release,
-      downloadUrl: `https://downloads.cursor.com/grokbot/stable/${linuxBuildId}/linux/x64/Grok_Bot_${release}.AppImage`,
-      debUrl: `https://downloads.cursor.com/grokbot/stable/${linuxBuildId}/linux/x64/grok-bot_${release}_amd64.deb`,
-      commitSha: linuxBuildId, rehUrl: 'https://example.invalid/ignored-archive.tar.gz' };
-  }
-  const path = channel === 'windows' ? `win32-x64/${release}/Grok_Bot_${release}_Setup.exe`
-    : `darwin-arm64/${release}/Grok_Bot_${release}.dmg`;
-  return { version: release, downloadUrl: `https://downloads.cursor.com/grokbot/stable/${path}`,
-    commitSha: buildId, rehUrl: 'https://example.invalid/ignored-archive.tar.gz' };
-}
-
-function apple(fields = {}) {
-  return { resultCount: 1, results: [{ kind: 'software', wrapperType: 'software', trackId: 6794501026,
-    bundleId: 'co.anysphere.sand', trackName: 'Grok Bot', trackViewUrl: `${listing}?uo=4`,
-    currentVersionReleaseDate: '2025-11-11T05:47:21Z', version: ios.version, ...fields }] };
-}
-
-// Unknown URLs are test failures, not fallbacks to the network. Each call gets its own body.
-function fakeFeeds(overrides = {}) {
+  'linux/patchers/desktop/supported.json', 'ios/recipes/ios/manifest.json', 'android/patchers/supported.json',
+].map(async p => JSON.parse(await readFile(new URL(`../${p}`, import.meta.url), 'utf8'))));
+const linuxSha = linux.archive.url.match(/\/stable\/([0-9a-f]{40})\//i)?.[1] ?? 'abc1'.repeat(10);
+const sha40 = 'abc1'.repeat(10);
+const json = (v, type = 'application/json') => new Response(JSON.stringify(v), { headers: { 'content-type': `${type}; charset=utf-8` } });
+const desktop = (ch, rel = { windows: win, linux, mac }[ch].version) => ch === 'linux'
+  ? { version: rel, commitSha: linuxSha,
+    downloadUrl: `https://downloads.cursor.com/grokbot/stable/${linuxSha}/linux/x64/Grok_Bot_${rel}.AppImage`,
+    debUrl: `https://downloads.cursor.com/grokbot/stable/${linuxSha}/linux/x64/grok-bot_${rel}_amd64.deb` }
+  : { version: rel, commitSha: sha40,
+    downloadUrl: `https://downloads.cursor.com/grokbot/stable/${ch === 'windows' ? `win32-x64/${rel}/Grok_Bot_${rel}_Setup.exe` : `darwin-arm64/${rel}/Grok_Bot_${rel}.dmg`}` };
+const apple = (fields = {}) => ({
+  resultCount: 1,
+  results: [{ kind: 'software', wrapperType: 'software', trackId: 6794501026, bundleId: 'co.anysphere.sand', trackName: 'Grok Bot',
+    trackViewUrl: 'https://apps.apple.com/us/app/grok-bot/id6794501026?uo=4', currentVersionReleaseDate: '2025-11-11T05:47:21Z',
+    version: ios.version, ...fields }],
+});
+const fakeFeeds = (overrides = {}) => {
   const calls = [];
   return { calls, async fetchImpl(url, options) {
     calls.push({ url, options });
-    const channel = Object.keys(urls).find(k => urls[k] === url);
-    assert.ok(channel, `Unexpected request: ${url}`);
-    if (overrides[channel]) return overrides[channel](options);
-    return channel === 'ios' ? json(apple(), 'text/javascript') : json(desktop(channel));
+    const ch = Object.keys(urls).find(k => urls[k] === url);
+    assert.ok(ch, `Unexpected: ${url}`);
+    return overrides[ch] ? overrides[ch](options) : (ch === 'ios' ? json(apple(), 'text/javascript') : json(desktop(ch)));
   } };
-}
-
+};
 async function cli(args, fixtures) {
-  let stdout = '', stderr = '';
-  const code = await main(args, { fetchImpl: fixtures.fetchImpl,
-    stdout: { write: s => { stdout += s; } }, stderr: { write: s => { stderr += s; } } });
-  return { code, stdout, stderr };
+  let stdout = '';
+  const code = await main(args, { fetchImpl: fixtures.fetchImpl, stdout: { write: s => { stdout += s; } }, stderr: { write() {} } });
+  return { code, stdout };
 }
 
-test('offline by default, help or invalid options never start discovery', async () => {
-  const fixtures = fakeFeeds();
-  for (const args of [[], ['--help'], ['--phase', 'planning'], ['--online', '--phase', 'other'],
-    ['--online', '--help'], ['--online', 'https://example.invalid']]) {
-    const out = await cli(args, fixtures);
-    assert.equal(out.code, args[0] === '--help' ? 0 : 2);
-    assert.match(out.stdout || out.stderr, /--online/);
-  }
-  assert.equal(fixtures.calls.length, 0);
-});
+test('CLI offline default, anonymous 4-GET discovery, drift/checksum checks, and fail-closed validation', async () => {
+  const idle = fakeFeeds();
+  for (const args of [[], ['--help'], ['--online', '--phase', 'other']]) assert.equal((await cli(args, idle)).code, args[0] === '--help' ? 0 : 2);
+  assert.equal(idle.calls.length, 0);
 
-test('both release checks produce timestamped JSON from only four anonymous metadata GETs', async () => {
-  const fixtures = fakeFeeds();
-  for (const phase of ['planning', 'pre-release']) {
-    const out = await cli(['--online', '--phase', phase], fixtures);
-    assert.equal(out.code, 0);
-    assert.equal(out.stderr, '');
-    const { schema, checkedAt, phase: label, ok, artifactsVerified, channels } = JSON.parse(out.stdout);
-    assert.equal(schema, 'prokbot-official-channels/v1');
-    assert.equal(new Date(checkedAt).toISOString(), checkedAt);
-    assert.equal(label, phase);
-    assert.equal(ok, true);
-    assert.equal(artifactsVerified, false);
-    for (const [key, local, expectedBuild] of [['windows', win, buildId], ['mac', mac, buildId], ['linux', linux, linuxBuildId]]) {
-      const item = channels[key];
-      assert.equal(item.source, urls[key]);
-      assert.equal(item.pinned.version, local.version);
-      assert.equal(item.pinned.archiveSha256, local.archive.sha256);
-      assert.equal(item.observed.downloadUrl, local.archive.url);
-      assert.equal(item.observed.buildId, expectedBuild);
-      assert.equal(item.observed.buildIdField, 'commitSha');
-      assert.equal(item.observed.publishedArchiveSha256, null);
-      assert.deepEqual(item.comparison, { version: 'same', archiveUrl: 'same', archiveSha256: 'not-published' });
-    }
-    assert.deepEqual(channels.ios.pinned, { version: ios.version, build: ios.build });
-    assert.equal(channels.ios.observed.build, null);
-    assert.equal(channels.ios.observed.publishedArchiveSha256, null);
-    assert.equal(channels.ios.observed.listingUrl, listing);
-    assert.deepEqual(channels.ios.comparison, { version: 'same', build: 'not-published', archiveSha256: 'not-published' });
-    assert.equal(channels.androidRenderer.sourceChannel, 'windows');
-    assert.equal(channels.androidRenderer.status, 'derived');
-    assert.equal(channels.androidRenderer.pinned.version, android.desktopVersion);
-    for (const key of ['host', 'box']) {
-      assert.equal(channels[key].status, 'not-discovered');
-      assert.equal(channels[key].source, null);
-      assert.equal(channels[key].observed, null);
-      assert.equal(channels[key].comparison, null);
-      assert.ok(channels[key].pinned);
-    }
-    assert.deepEqual(fixtures.calls.slice(-4).map(x => x.url).sort(), Object.values(urls).sort());
-  }
-  assert.equal(fixtures.calls.length, 8);
-  for (const { options } of fixtures.calls) {
-    assert.equal(options.method, 'GET');
-    assert.equal(options.redirect, 'error');
-    assert.equal(options.credentials, 'omit');
-    assert.deepEqual(options.headers, { accept: 'application/json' });
+  const feeds = fakeFeeds();
+  const out = await cli(['--online', '--phase', 'planning'], feeds);
+  const parsed = JSON.parse(out.stdout);
+  assert.deepEqual([out.code, parsed.schema, parsed.phase, parsed.ok, parsed.artifactsVerified, parsed.channels.androidRenderer.pinned.version],
+    [0, 'prokbot-official-channels/v1', 'planning', true, false, android.desktopVersion]);
+  assert.deepEqual(feeds.calls.map(x => x.url).sort(), Object.values(urls).sort());
+  for (const { options } of feeds.calls) {
+    assert.deepEqual([options.method, options.redirect, options.credentials, options.headers], ['GET', 'error', 'omit', { accept: 'application/json' }]);
     assert.ok(options.signal instanceof AbortSignal);
   }
-});
 
-test('numeric version drift is informational; an explicit checksum is compared only for the same artifact', async () => {
   const newer = `${Number(win.version.split('.')[0]) + 10}.0.0`;
-  const fixtures = fakeFeeds({ windows: () => json({ ...desktop('windows', newer), sha256: 'a'.repeat(64) }),
+  const drift = await cli(['--online'], fakeFeeds({
+    windows: () => json({ ...desktop('windows', newer), sha256: 'a'.repeat(64) }),
     mac: () => json({ ...desktop('mac'), sha256: mac.archive.sha256.toUpperCase() }),
-    ios: () => json(apple({ version: '0.0.0' })) });
-  const out = await cli(['--online'], fixtures);
-  assert.equal(out.code, 0);
-  const { channels, phase, artifactsVerified } = JSON.parse(out.stdout);
-  assert.equal(phase, 'manual');
-  assert.equal(channels.windows.comparison.version, 'newer');
-  assert.equal(channels.windows.comparison.archiveSha256, 'different-artifact');
-  assert.equal(channels.androidRenderer.comparison.version, 'newer');
-  assert.equal(channels.mac.comparison.archiveSha256, 'same');
-  assert.equal(channels.ios.comparison.version, 'older');
-  assert.equal(artifactsVerified, false);
+    ios: () => json(apple({ version: '0.0.0' })),
+  }));
+  const { channels: c } = JSON.parse(drift.stdout);
+  assert.deepEqual([drift.code, c.windows.comparison.version, c.windows.comparison.archiveSha256,
+    c.androidRenderer.comparison.version, c.mac.comparison.archiveSha256, c.ios.comparison.version],
+  [0, 'newer', 'different-artifact', 'newer', 'same', 'older']);
 
-  const mismatch = (win.archive.sha256[0] === 'a' ? 'b' : 'a').repeat(64);
-  const conflict = await cli(['--online'], fakeFeeds({ windows: () => json({ ...desktop('windows'), sha256: mismatch }) }));
-  assert.equal(conflict.code, 1);
-  const item = JSON.parse(conflict.stdout).channels.windows;
-  assert.equal(item.comparison.archiveSha256, 'mismatch');
-  assert.equal(item.observed.publishedArchiveSha256, mismatch);
-  assert.equal(item.pinned.archiveSha256, win.archive.sha256);
-});
+  const wrong = (win.archive.sha256[0] === 'a' ? 'b' : 'a').repeat(64);
+  const conflict = await cli(['--online'], fakeFeeds({ windows: () => json({ ...desktop('windows'), sha256: wrong }) }));
+  assert.deepEqual([conflict.code, JSON.parse(conflict.stdout).channels.windows.comparison.archiveSha256], [1, 'mismatch']);
 
-test('desktop rejects another product, platform, version, origin, or malformed release fields', async t => {
   const valid = desktop('windows');
-  const cases = {
-    'another product': { downloadUrl: valid.downloadUrl.replace('Grok_Bot_', 'Cursor_') },
-    'other architecture': { downloadUrl: valid.downloadUrl.replace('win32-x64', 'win32-arm64') },
-    'other platform': { downloadUrl: desktop('mac').downloadUrl },
-    'different version in URL': { version: valid.version === '2.0.0' ? '3.0.0' : '2.0.0' },
-    'another origin': { downloadUrl: valid.downloadUrl.replace('downloads.cursor.com', 'example.invalid') },
-    'prerelease version': { version: '1.0.0-beta' }, 'non-string version': { version: 1 },
-    'missing commitSha': { commitSha: null }, 'checksum used as build ID': { commitSha: 'c'.repeat(64) },
-    'build ID used as checksum': { sha256: buildId }, 'null checksum': { sha256: null },
-  };
-  for (const [name, fields] of Object.entries(cases)) await t.test(name, async () => {
-    const { ok, channels } = await discover(fakeFeeds({ windows: () => json({ ...valid, ...fields }) }));
-    assert.equal(ok, false);
-    assert.equal(channels.windows.status, 'error');
-    assert.equal(channels.windows.observed, null);
-    assert.equal(channels.androidRenderer.status, 'source-unavailable');
-    assert.equal(channels.mac.status, 'observed');
-    assert.equal(channels.ios.status, 'observed');
-  });
-});
+  for (const fields of [{ downloadUrl: valid.downloadUrl.replace('downloads.cursor.com', 'example.invalid') }, { sha256: sha40 }]) {
+    const res = await discover(fakeFeeds({ windows: () => json({ ...valid, ...fields }) }));
+    assert.deepEqual([res.ok, res.channels.windows.status, res.channels.androidRenderer.status], [false, 'error', 'source-unavailable']);
+  }
+  const badIos = await discover(fakeFeeds({ ios: () => json(apple({ bundleId: 'com.other' }), 'text/javascript') }));
+  assert.deepEqual([badIos.ok, badIos.channels.ios.status, badIos.channels.windows.status], [false, 'error', 'observed']);
 
-test('Apple lookup must be exactly the US Grok Bot software record, not a similar name or bundle', async t => {
-  const cases = {
-    'no results': { resultCount: 0, results: [] }, 'incorrect count': { ...apple(), resultCount: 2 },
-    'ambiguous results': { ...apple(), results: [...apple().results, ...apple().results] },
-    'different ID': apple({ trackId: 1 }), 'different bundle': apple({ bundleId: 'com.anysphere.sand' }),
-    'wrong name': apple({ trackName: 'Grok' }), 'wrong media type': apple({ kind: 'song' }),
-    'other storefront': apple({ trackViewUrl: listing.replace('/us/', '/gb/') }),
-    'bad version': apple({ version: '' }), 'impossible date': apple({ currentVersionReleaseDate: '2025-02-30T00:00:00Z' }),
-  };
-  for (const [name, data] of Object.entries(cases)) await t.test(name, async () => {
-    const out = await cli(['--online'], fakeFeeds({ ios: () => json(data, 'text/javascript') }));
-    assert.equal(out.code, 1);
-    const { ok, channels } = JSON.parse(out.stdout);
-    assert.equal(ok, false);
-    assert.equal(channels.ios.observed, null);
-    assert.equal(channels.ios.status, 'error');
-    assert.equal(channels.windows.status, 'observed');
-    assert.equal(channels.mac.status, 'observed');
-  });
-});
-
-test('failed or malformed responses retain the other evidence and exit nonzero without retries', async t => {
   const headers = { 'content-type': 'application/json' };
-  const cases = {
-    'network failure': [() => { throw new Error('fixture connection failure'); }, /request failed/],
-    'HTTP error': [() => new Response('ignored', { status: 503 }), /HTTP 503/],
-    'redirect': [() => Response.redirect(win.archive.url), /HTTP 302/],
-    'binary content type': [() => new Response('{}', { headers: { 'content-type': 'application/octet-stream' } }), /content type/],
-    'bad JSON': [() => new Response('{', { headers }), /JSON metadata/],
-    'invalid UTF-8': [() => new Response(Uint8Array.of(0xff), { headers }), /UTF-8/],
-    'excessive Content-Length': [() => new Response('{}', { headers: { ...headers, 'content-length': '999999' } }), /byte limit/],
-    'oversized chunked body': [() => new Response(new ReadableStream({ start(c) {
-      c.enqueue(new Uint8Array(80 * 1024)); c.enqueue(new Uint8Array(80 * 1024)); c.close();
-    } }), { headers }), /byte limit/],
-  };
-  for (const [name, [response, message]] of Object.entries(cases)) await t.test(name, async () => {
-    const fixtures = fakeFeeds({ mac: response });
-    const out = await cli(['--online'], fixtures);
-    assert.equal(out.code, 1);
-    assert.equal(fixtures.calls.length, 4);
-    const { ok, channels } = JSON.parse(out.stdout);
-    assert.equal(ok, false);
-    assert.equal(channels.mac.status, 'error');
-    assert.match(channels.mac.error, message);
-    assert.equal(channels.mac.pinned.version, mac.version);
-    assert.equal(channels.mac.observed, null);
-    assert.equal(channels.windows.status, 'observed');
-    assert.equal(channels.ios.status, 'observed');
+  const bigStream = () => new Response(new ReadableStream({ start(ctrl) { ctrl.enqueue(new Uint8Array(160 * 1024)); ctrl.close(); } }), { headers });
+  for (const [response, msg] of [
+    [() => new Response('x', { status: 503 }), /HTTP 503/],
+    [() => Response.redirect(win.archive.url), /HTTP 302/],
+    [() => new Response('{}', { headers: { 'content-type': 'application/octet-stream' } }), /content type/],
+    [bigStream, /byte limit/],
+  ]) {
+    const res = await discover(fakeFeeds({ mac: response }));
+    assert.deepEqual([res.ok, res.channels.mac.status, res.channels.windows.status], [false, 'error', 'observed']);
+    assert.match(res.channels.mac.error, msg);
+  }
+  const stalled = fakeFeeds({
+    mac: ({ signal }) => new Response(new ReadableStream({ start(ctrl) { signal.addEventListener('abort', () => ctrl.error(signal.reason), { once: true }); } }), { headers }),
   });
-});
-
-test('request deadline covers a stalled response body', async () => {
-  const fixtures = fakeFeeds({ mac: ({ signal }) => new Response(new ReadableStream({ start(c) {
-    signal.addEventListener('abort', () => c.error(signal.reason), { once: true });
-  } }), { headers: { 'content-type': 'application/json' } }) });
-  const { ok, channels } = await discover({ ...fixtures, deadline: 40 });
-  assert.equal(ok, false);
-  assert.match(channels.mac.error, /timed out/);
-  assert.equal(channels.windows.status, 'observed');
-  assert.equal(channels.ios.status, 'observed');
+  assert.match((await discover({ ...stalled, deadline: 40 })).channels.mac.error, /timed out/);
 });

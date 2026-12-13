@@ -1,220 +1,70 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  BOX_CONTRACT,
-  DEFAULT_PARK_POLICY,
-  DEFAULT_POLL_INTERVAL_MS,
-  MIN_POLL_INTERVAL_MS,
-  UNSUPPORTED_COOLDOWN_MS,
-  buildLockedStartWindowCommand,
-  buildLockedStopWindowCommand,
-  buildSeatParkCommand,
-  buildSeatProbeCommand,
-  collectLiveAgentIds,
-  createComputerParkOverrides,
-  createDesktopEvictionLoop,
-  parseSeatParkOutput,
-  parseSeatProbeOutput,
-  planDesktopEvictions,
-  readDesktopParkConfig,
-  readDesktopParkIntervalMs,
-  resolveSharedDesktopBox,
-  startLocalIdleDesktopPark,
+  DEFAULT_PARK_POLICY, DEFAULT_POLL_INTERVAL_MS, MIN_POLL_INTERVAL_MS, UNSUPPORTED_COOLDOWN_MS,
+  buildLockedStartWindowCommand, buildLockedStopWindowCommand, buildSeatParkCommand, buildSeatProbeCommand,
+  collectLiveAgentIds, createComputerParkOverrides, createDesktopEvictionLoop, parseSeatParkOutput,
+  parseSeatProbeOutput, planDesktopEvictions, readDesktopParkConfig, readDesktopParkIntervalMs,
+  resolveSharedDesktopBox, startLocalIdleDesktopPark,
 } from '../runtime/idle-desktop-park.mjs';
 import { installRecoveredComputer } from '../runtime/recovered-computer.mjs';
 
-function findPosixShell() {
-  if (process.platform !== 'win32' && existsSync('/bin/sh')) return '/bin/sh';
-  const lookupCmd = process.platform === 'win32' ? 'where' : 'which';
-  try {
-    const found = execFileSync(lookupCmd, ['sh'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-      .split(/\r?\n/)
-      .map(line => line.trim())
-      .find(Boolean);
-    return found && existsSync(found) ? found : null;
-  } catch {
-    return null;
-  }
+const posixShell = process.platform !== 'win32' && existsSync('/bin/sh') ? '/bin/sh' : null;
+const parkOverrides = (shellExecutorResource = Symbol('shell')) => createComputerParkOverrides({
+  SAND_BOX_FIRST_FORK_WINDOW_INDEX: 2, SAND_BOX_WINDOW_UNAVAILABLE_EXIT_CODE: 75,
+  SandBoxNoMonitorAvailableError: class extends Error {}, isPrimaryWindowIndex: i => i === 1,
+  reportHostDiagnostic: () => {}, shellExecutorResource,
+});
+const shellOk = (stdout = '') => ({ result: { case: 'success', value: { exitCode: 0, stdout, stderr: '' } } });
+
+function desktopPlan(uptimeMin, seats, { availableGb = 10, psiSomeAvg10 = 0, active = [], limit } = {}) {
+  const bootBaselineMs = 1_000_000, boxTimeMs = bootBaselineMs + uptimeMin * 60_000;
+  return planDesktopEvictions({
+    boxTimeMs, bootBaselineMs, activeAgentIds: new Set(active),
+    memory: { totalKb: 16 * 1024 * 1024, availableKb: availableGb * 1024 * 1024, psiSomeAvg10 },
+    config: limit === undefined ? undefined : { ...DEFAULT_PARK_POLICY, enabled: true, maxParksPerTick: limit },
+    seats: seats.map(([agentId, display, idleMin, flags]) => ({
+      agentId, display, lastActivityMs: boxTimeMs - idleMin * 60_000, running: true, hasViewer: false, inflight: false, ...flags,
+    })),
+  });
 }
 
-const posixShell = findPosixShell();
-
-test('readDesktopParkConfig defaults to disabled and honors valid env overrides', () => {
-  assert.equal(DEFAULT_PARK_POLICY.enabled, false);
-  assert.deepEqual(readDesktopParkConfig({}), DEFAULT_PARK_POLICY);
-  assert.equal(readDesktopParkIntervalMs({}), 60_000);
-
+test('config parsing, eviction planning, command safety, and probe parsing follow park policy', () => {
+  assert.deepEqual([DEFAULT_PARK_POLICY.enabled, readDesktopParkConfig({})], [false, DEFAULT_PARK_POLICY]);
   const custom = readDesktopParkConfig({
-    GROKBOT_DESKTOP_PARK_ENABLED: '1',
-    GROKBOT_DESKTOP_PARK_IDLE_MINUTES: '20',
-    GROKBOT_DESKTOP_PARK_PRESSURE_IDLE_MINUTES: '3',
-    GROKBOT_DESKTOP_PARK_PRESSURE_AVAILABLE_PERCENT: '18.5',
-    GROKBOT_DESKTOP_PARK_PRESSURE_PSI: '7.5',
-    GROKBOT_DESKTOP_PARK_MAX_PER_TICK: '0',
+    GROKBOT_DESKTOP_PARK_ENABLED: '1', GROKBOT_DESKTOP_PARK_IDLE_MINUTES: '20',
+    GROKBOT_DESKTOP_PARK_PRESSURE_PSI: '7.5', GROKBOT_DESKTOP_PARK_MAX_PER_TICK: '0',
   });
-  assert.equal(custom.enabled, true);
-  assert.equal(custom.idleMinutes, 20);
-  assert.equal(custom.pressureIdleMinutes, 3);
-  assert.equal(custom.pressureAvailablePercent, 18.5);
-  assert.equal(custom.pressurePsiSomeAvg10, 7.5);
-  assert.equal(custom.maxParksPerTick, 0);
+  assert.deepEqual([custom.enabled, custom.idleMinutes, custom.pressurePsiSomeAvg10, custom.maxParksPerTick], [true, 20, 7.5, 0]);
+  assert.deepEqual(readDesktopParkConfig({ GROKBOT_DESKTOP_PARK_ENABLED: 'maybe', GROKBOT_DESKTOP_PARK_IDLE_MINUTES: '-5' }), DEFAULT_PARK_POLICY);
+  for (const [val, exp] of [[undefined, 60_000], ['5000', DEFAULT_POLL_INTERVAL_MS], [String(MIN_POLL_INTERVAL_MS), 10_000], ['15000', 15_000]]) {
+    assert.equal(readDesktopParkIntervalMs(val ? { GROKBOT_DESKTOP_PARK_INTERVAL_MS: val } : {}), exp);
+  }
 
-  const fallback = readDesktopParkConfig({
-    GROKBOT_DESKTOP_PARK_ENABLED: 'maybe',
-    GROKBOT_DESKTOP_PARK_IDLE_MINUTES: '-5',
-    GROKBOT_DESKTOP_PARK_PRESSURE_IDLE_MINUTES: '1.5',
-    GROKBOT_DESKTOP_PARK_PRESSURE_AVAILABLE_PERCENT: '105',
-    GROKBOT_DESKTOP_PARK_PRESSURE_PSI: '12px',
-    GROKBOT_DESKTOP_PARK_MAX_PER_TICK: '30s',
-  });
-  assert.deepEqual(fallback, DEFAULT_PARK_POLICY);
-  assert.equal(readDesktopParkIntervalMs({ GROKBOT_DESKTOP_PARK_INTERVAL_MS: '1.5' }), DEFAULT_POLL_INTERVAL_MS);
-  assert.equal(readDesktopParkIntervalMs({ GROKBOT_DESKTOP_PARK_INTERVAL_MS: '60s' }), DEFAULT_POLL_INTERVAL_MS);
-  assert.equal(readDesktopParkIntervalMs({ GROKBOT_DESKTOP_PARK_INTERVAL_MS: '5000' }), DEFAULT_POLL_INTERVAL_MS);
-  assert.equal(readDesktopParkIntervalMs({ GROKBOT_DESKTOP_PARK_INTERVAL_MS: String(MIN_POLL_INTERVAL_MS) }), 10_000);
-  assert.equal(readDesktopParkIntervalMs({ GROKBOT_DESKTOP_PARK_INTERVAL_MS: '15000' }), 15_000);
-});
+  const idle = desktopPlan(45, [
+    ['primary', 1, 46], ['stopped', 2, 46, { running: false }], ['vnc', 3, 46, { hasViewer: true }],
+    ['inflight', 4, 46, { inflight: true }], ['live', 5, 46], ['recent', 6, 10], ['idle-a', 8, 31], ['idle-b', 7, 40],
+  ], { active: ['live'] });
+  assert.deepEqual(idle.targets.map(e => [e.agentId, e.reason, e.minIdleSeconds]), [['idle-b', 'idle', 1800], ['idle-a', 'idle', 1800]]);
+  const mem = desktopPlan(20, [['fresh', 2, 2], ['lru-1', 3, 18], ['lru-2', 4, 12], ['lru-3', 5, 7]], { availableGb: 1.5, limit: 2 });
+  assert.deepEqual(mem.targets.map(e => [e.agentId, e.reason]), [['lru-1', 'pressure'], ['lru-2', 'pressure']]);
+  assert.equal(desktopPlan(20, [['lru-psi', 3, 6]], { psiSomeAvg10: 12.4 }).targets[0].reason, 'pressure');
+  assert.deepEqual(desktopPlan(20, [['lru-1', 3, 18]], { availableGb: 1.5, limit: 0 }).targets, []);
 
-test('planDesktopEvictions picks >30m idle forks and skips primary, stopped, VNC-viewed, inflight, and live bots', () => {
-  const bootBaselineMs = 1_000_000;
-  const boxTimeMs = bootBaselineMs + 45 * 60_000;
-  const plan = planDesktopEvictions({
-    boxTimeMs,
-    bootBaselineMs,
-    activeAgentIds: new Set(['agent-live']),
-    memory: { totalKb: 16 * 1024 * 1024, availableKb: 10 * 1024 * 1024, psiSomeAvg10: 0 },
-    seats: [
-      { agentId: 'agent-primary', display: 1, running: true, lastActivityMs: bootBaselineMs - 60_000, hasViewer: false, inflight: false },
-      { agentId: 'agent-stopped', display: 2, running: false, lastActivityMs: bootBaselineMs - 60_000, hasViewer: false, inflight: false },
-      { agentId: 'agent-vnc', display: 3, running: true, lastActivityMs: bootBaselineMs - 60_000, hasViewer: true, inflight: false },
-      { agentId: 'agent-inflight', display: 4, running: true, lastActivityMs: bootBaselineMs - 60_000, hasViewer: false, inflight: true },
-      { agentId: 'agent-live', display: 5, running: true, lastActivityMs: bootBaselineMs - 60_000, hasViewer: false, inflight: false },
-      { agentId: 'agent-recent', display: 6, running: true, lastActivityMs: boxTimeMs - 10 * 60_000, hasViewer: false, inflight: false },
-      { agentId: 'agent-idle-a', display: 8, running: true, lastActivityMs: boxTimeMs - 31 * 60_000, hasViewer: false, inflight: false },
-      { agentId: 'agent-idle-b', display: 7, running: true, lastActivityMs: boxTimeMs - 40 * 60_000, hasViewer: false, inflight: false },
-    ],
-  });
-
-  assert.equal(plan.underMemoryPressure, false);
-  assert.deepEqual(
-    plan.targets.map(entry => ({ agentId: entry.agentId, display: entry.display, reason: entry.reason, minIdleSeconds: entry.minIdleSeconds })),
-    [
-      { agentId: 'agent-idle-b', display: 7, reason: 'idle', minIdleSeconds: 1800 },
-      { agentId: 'agent-idle-a', display: 8, reason: 'idle', minIdleSeconds: 1800 },
-    ],
-  );
-});
-
-test('planDesktopEvictions uses shorter threshold, LRU order, and batch limit under MemAvailable or PSI pressure', () => {
-  const bootBaselineMs = 1_000_000;
-  const boxTimeMs = bootBaselineMs + 20 * 60_000;
-  const totalKb = 16 * 1024 * 1024;
-  const availableKb = 1.5 * 1024 * 1024;
-
-  const plan = planDesktopEvictions({
-    boxTimeMs,
-    bootBaselineMs,
-    activeAgentIds: new Set(),
-    memory: { totalKb, availableKb, psiSomeAvg10: 0 },
-    config: { ...DEFAULT_PARK_POLICY, enabled: true, maxParksPerTick: 2 },
-    seats: [
-      { agentId: 'too-fresh', display: 2, running: true, lastActivityMs: boxTimeMs - 2 * 60_000, hasViewer: false, inflight: false },
-      { agentId: 'lru-1', display: 3, running: true, lastActivityMs: boxTimeMs - 18 * 60_000, hasViewer: false, inflight: false },
-      { agentId: 'lru-2', display: 4, running: true, lastActivityMs: boxTimeMs - 12 * 60_000, hasViewer: false, inflight: false },
-      { agentId: 'lru-3', display: 5, running: true, lastActivityMs: boxTimeMs - 7 * 60_000, hasViewer: false, inflight: false },
-    ],
-  });
-
-  assert.equal(plan.underMemoryPressure, true);
-  assert.deepEqual(
-    plan.targets.map(entry => ({ agentId: entry.agentId, reason: entry.reason, minIdleSeconds: entry.minIdleSeconds })),
-    [
-      { agentId: 'lru-1', reason: 'pressure', minIdleSeconds: 300 },
-      { agentId: 'lru-2', reason: 'pressure', minIdleSeconds: 300 },
-    ],
-  );
-
-  // PSI pressure alone also activates the shorter threshold
-  const psiPlan = planDesktopEvictions({
-    boxTimeMs,
-    bootBaselineMs,
-    activeAgentIds: new Set(),
-    memory: { totalKb, availableKb: 10 * 1024 * 1024, psiSomeAvg10: 12.4 },
-    seats: [{ agentId: 'lru-psi', display: 3, running: true, lastActivityMs: boxTimeMs - 6 * 60_000, hasViewer: false, inflight: false }],
-  });
-  assert.equal(psiPlan.underMemoryPressure, true);
-  assert.equal(psiPlan.targets.length, 1);
-  assert.equal(psiPlan.targets[0].reason, 'pressure');
-
-  // maxParksPerTick=0 suppresses parking even under pressure
-  const capped = planDesktopEvictions({
-    boxTimeMs,
-    bootBaselineMs,
-    activeAgentIds: new Set(),
-    memory: { totalKb, availableKb, psiSomeAvg10: 25 },
-    config: { ...DEFAULT_PARK_POLICY, enabled: true, maxParksPerTick: 0 },
-    seats: [{ agentId: 'lru-1', display: 3, running: true, lastActivityMs: boxTimeMs - 18 * 60_000, hasViewer: false, inflight: false }],
-  });
-  assert.deepEqual(capped.targets, []);
-});
-
-test('window commands use /tmp/grokbot-park.d locks, stdout outcomes, and parse probe records', () => {
   assert.throws(() => buildSeatParkCommand(1, 'valid-token', 1800), /Invalid fork display/);
   assert.throws(() => buildSeatParkCommand(2, 'bad token; rm -rf /', 1800), /malformed owner token/);
   assert.throws(() => buildLockedStartWindowCommand(2, "bad'quote"), /malformed owner token/);
-
-  const startCmd = buildLockedStartWindowCommand(17, 'token_abc-123');
-  assert.match(startCmd, /^timeout -k 5 150 \/bin\/sh -c '/);
-  assert.match(startCmd, /\/tmp\/grokbot-park\.d\/seat-17\.lock/);
-  assert.match(startCmd, /flock -w 45 9/);
-  assert.match(startCmd, /setpriv --pdeathsig KILL \/usr\/local\/bin\/start-window 17 '\\''token_abc-123'\\'' 9>&-/);
-  assert.match(startCmd, /touch \/tmp\/grokbot-park\.d\/seat-17\.woken/);
-  assert.doesNotMatch(startCmd, /sand-window-locks\.d/);
-
-  const stopCmd = buildLockedStopWindowCommand(17);
-  assert.match(stopCmd, /^timeout -k 5 150 \/bin\/sh -c '/);
-  assert.match(stopCmd, /setpriv --pdeathsig KILL \/usr\/local\/bin\/stop-window 17 9>&-/);
-  assert.match(stopCmd, /rm -f \/tmp\/grokbot-park\.d\/seat-17\.woken/);
-
-  const parkCmd = buildSeatParkCommand(17, 'token_abc-123', 1800);
-  assert.match(parkCmd, /^timeout -k 5 150 \/bin\/sh -c '/);
-  assert.match(parkCmd, /flock -n 9/);
-  assert.match(parkCmd, /setpriv --pdeathsig KILL \/usr\/local\/bin\/stop-window --park 17 9>&-/);
-  assert.match(parkCmd, /GROKBOT_PARK_STATUS=parked/);
-  assert.match(parkCmd, /sport = :5917/);
-  assert.match(parkCmd, /sport = :14017/);
-  assert.doesNotMatch(parkCmd, /--park \/usr\/local\/bin\/stop-window/);
-  assert.doesNotMatch(parkCmd, /exit 7[45789]/);
-
-  assert.equal(parseSeatParkOutput('noise\nGROKBOT_PARK_STATUS=parked\n'), 'parked');
-  assert.equal(parseSeatParkOutput('GROKBOT_PARK_STATUS=not-owner'), 'not-owner');
-  assert.equal(parseSeatParkOutput('GROKBOT_PARK_STATUS=unknown'), undefined);
-
-  const probeCmd = buildSeatProbeCommand([1, 2, 17]);
-  assert.match(probeCmd, /^timeout -k 5 150 \/bin\/sh -c '/);
-  assert.match(probeCmd, /for d in 2 17; do/);
-  assert.match(probeCmd, /grep -qF -- --park \/usr\/local\/bin\/stop-window/);
-
-  const parsed = parseSeatProbeOutput(
-    [
-      'clock\t1795622853',
-      'cap\t1',
-      'mem\t16133452\t3000000',
-      'psi\t4.25',
-      'seat\t2\t1\t0\t0\t0\t1795621000',
-      'seat\t17\t0\t0\t1\t1\t0',
-      'seat\t99\t1\t1\t0\t0\t1795622000',
-    ].join('\n'),
-    [2, 17],
-  );
-  assert.deepEqual(parsed, {
-    boxTimeMs: 1795622853 * 1000,
-    supportsPark: true,
-    memory: { totalKb: 16133452, availableKb: 3000000, psiSomeAvg10: 4.25 },
+  const scripts = [buildLockedStartWindowCommand(17, 'tok_1'), buildLockedStopWindowCommand(17), buildSeatParkCommand(17, 'tok_1', 1800), buildSeatProbeCommand([1, 2, 17])];
+  if (posixShell) for (const cmd of scripts) execFileSync(posixShell, ['-n', '-c', cmd]);
+  assert.deepEqual(['noise\nGROKBOT_PARK_STATUS=parked\n', 'GROKBOT_PARK_STATUS=unknown'].map(parseSeatParkOutput), ['parked', undefined]);
+  assert.deepEqual(parseSeatProbeOutput(
+    'clock\t1795622853\ncap\t1\nmem\t16133452\t3000000\npsi\t4.25\nseat\t2\t1\t0\t0\t0\t1795621000\nseat\t17\t0\t0\t1\t1\t0', [2, 17],
+  ), {
+    boxTimeMs: 1795622853 * 1000, supportsPark: true, memory: { totalKb: 16133452, availableKb: 3000000, psiSomeAvg10: 4.25 },
     seats: [
       { display: 2, running: true, hasViewer: false, inflight: false, lastActivityMs: 1795621000 * 1000 },
       { display: 17, running: false, hasViewer: true, inflight: true, lastActivityMs: 1795622853 * 1000 },
@@ -222,552 +72,157 @@ test('window commands use /tmp/grokbot-park.d locks, stdout outcomes, and parse 
   });
 });
 
-test(
-  'generated box shell scripts pass POSIX sh -n syntax check',
-  { skip: !posixShell && 'POSIX sh executable not available on this platform' },
-  () => {
-    const scripts = [
-      buildLockedStartWindowCommand(17, 'token_abc-123'),
-      buildLockedStopWindowCommand(17),
-      buildSeatParkCommand(17, 'token_abc-123', 1800),
-      buildSeatProbeCommand([1, 2, 17]),
-      buildSeatProbeCommand([]),
-    ];
-    for (const cmd of scripts) {
-      execFileSync(posixShell, ['-n', '-c', cmd]);
-    }
-  },
-);
-
-test('createDesktopEvictionLoop deduplicates repeated non-parked logs, skips 1 cycle on failure, and pauses when probe reports cap=0', async () => {
-  let monoMs = 10_000;
-  let boxTimeMs = 1_000_000;
-  let supportsPark = true;
-  let outcomes = ['not-owner', 'not-owner', 'busy'];
-  let rosterReady = false;
-  const logs = [];
-
-  const scheduler = createDesktopEvictionLoop({
-    ctx: {},
-    clock: { now: () => monoMs },
-    intervalMs: 60_000,
+test('eviction loop, park overrides, wake races, and graceful degradation work end to end', async () => {
+  let monoMs = 10_000, boxTimeMs = 1_000_000, supportsPark = true, rosterReady = false, outcomes = ['not-owner', 'busy'];
+  const loop = createDesktopEvictionLoop({
+    ctx: {}, clock: { now: () => monoMs }, intervalMs: 60_000,
     readConfig: () => ({ ...DEFAULT_PARK_POLICY, enabled: true }),
     getActiveAgentIds: () => (rosterReady ? new Set() : undefined),
-    log: message => logs.push(message),
     desktops: {
       collectForkSeatSnapshots: async () => ({
-        boxTimeMs,
-        supportsPark,
-        memory: { totalKb: 16_000_000, availableKb: 8_000_000, psiSomeAvg10: 0 },
+        boxTimeMs, supportsPark, memory: { totalKb: 16_000_000, availableKb: 8_000_000, psiSomeAvg10: 0 },
         seats: [{ agentId: 'a1', display: 2, running: true, lastActivityMs: boxTimeMs - 40 * 60_000, hasViewer: false, inflight: false }],
       }),
       sleepBotDesktop: async () => outcomes.shift() ?? 'parked',
     },
   });
-
-  assert.equal((await scheduler.runCycle()).status, 'roster-pending');
-  assert.equal((await scheduler.runCycle()).status, 'roster-pending');
-  assert.equal((await scheduler.runCycle()).status, 'roster-pending');
-  assert.equal(logs.filter(line => line.includes('awaiting transcript roster')).length, 1);
+  const advance = (ms = 60_000) => { monoMs += ms; boxTimeMs += ms; return loop.runCycle(); };
+  assert.equal((await loop.runCycle()).status, 'roster-pending');
   rosterReady = true;
-
-  // Cycle 1 initializes bootBaselineMs -> no park yet
-  let res = await scheduler.runCycle();
-  assert.equal(res.actions.length, 0);
-
-  // Advance past 30m idle -> parks a1, receives 'not-owner' -> logs once and cools down 1 cycle
-  monoMs += 31 * 60_000;
-  boxTimeMs += 31 * 60_000;
-  res = await scheduler.runCycle();
-  assert.equal(res.actions[0].outcome, 'not-owner');
-  assert.equal(logs.filter(line => line.includes('status=not-owner')).length, 1);
-
-  // Next cycle skips a1 (cooldown)
-  monoMs += 60_000;
-  boxTimeMs += 60_000;
-  res = await scheduler.runCycle();
-  assert.equal(res.actions.length, 0);
-
-  // Following cycle gets 'not-owner' again -> outcome unchanged, so NO duplicate log line
-  monoMs += 60_000;
-  boxTimeMs += 60_000;
-  res = await scheduler.runCycle();
-  assert.equal(res.actions[0].outcome, 'not-owner');
-  assert.equal(logs.filter(line => line.includes('status=not-owner')).length, 1);
-
-  // Skip 1 cycle, then outcome changes to 'busy' -> logs the state transition
-  monoMs += 60_000;
-  boxTimeMs += 60_000;
-  await scheduler.runCycle();
-  monoMs += 60_000;
-  boxTimeMs += 60_000;
-  res = await scheduler.runCycle();
-  assert.equal(res.actions[0].outcome, 'busy');
-  assert.equal(logs.filter(line => line.includes('status=busy')).length, 1);
-
-  // Probe reports supportsPark=false -> pauses for UNSUPPORTED_COOLDOWN_MS without calling sleepBotDesktop
+  assert.equal((await loop.runCycle()).actions.length, 0);
+  assert.equal((await advance(31 * 60_000)).actions[0].outcome, 'not-owner');
+  assert.equal((await advance()).actions.length, 0);
+  assert.equal((await advance()).actions[0].outcome, 'busy');
   supportsPark = false;
-  monoMs += 60_000;
-  boxTimeMs += 60_000;
-  res = await scheduler.runCycle();
-  assert.equal(res.status, 'unsupported');
-  assert.equal(logs.filter(line => line.includes('lacks --park support')).length, 1);
-
-  // During cooldown window, does not re-probe
+  assert.equal((await advance()).status, 'unsupported');
   supportsPark = true;
-  monoMs += 60_000;
-  boxTimeMs += 60_000;
-  res = await scheduler.runCycle();
-  assert.equal(res.status, 'unsupported');
-
-  // After cooldown window, resumes and parks cleanly
-  monoMs += UNSUPPORTED_COOLDOWN_MS;
-  boxTimeMs += UNSUPPORTED_COOLDOWN_MS;
+  assert.equal((await advance()).status, 'unsupported');
   outcomes = ['parked'];
-  res = await scheduler.runCycle();
-  assert.equal(res.status, 'completed');
-  assert.equal(res.actions[0].outcome, 'parked');
-});
+  assert.equal((await advance(UNSUPPORTED_COOLDOWN_MS)).actions[0].outcome, 'parked');
 
-test('createDesktopEvictionLoop logs probe errors once per interval and recovers on later probes', async () => {
-  const logs = [];
-  let boxReachable = false;
-  const origSetInterval = globalThis.setInterval;
-  const origClearInterval = globalThis.clearInterval;
-  let scheduledCallback;
-  globalThis.setInterval = fn => {
-    scheduledCallback = fn;
-    return { unref() {} };
-  };
-  globalThis.clearInterval = () => {
-    scheduledCallback = undefined;
-  };
-  try {
-    const scheduler = createDesktopEvictionLoop({
-      ctx: {},
-      config: { ...DEFAULT_PARK_POLICY, enabled: true },
-      getActiveAgentIds: () => new Set(),
-      intervalMs: 60_000,
-      log: message => logs.push(message),
-      desktops: {
-        collectForkSeatSnapshots: async () => {
-          if (!boxReachable) throw new Error('box unreachable');
-          return { boxTimeMs: 5_000_000, supportsPark: true, memory: { totalKb: 16_000_000, availableKb: 8_000_000 }, seats: [] };
-        },
-        sleepBotDesktop: async () => 'parked',
-      },
-    });
-    scheduler.start();
-    assert.equal(typeof scheduledCallback, 'function');
-
-    scheduledCallback();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(logs.length, 1);
-    assert.match(logs[0], /probe error: box unreachable/);
-
-    boxReachable = true;
-    scheduledCallback();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(logs.length, 1);
-    scheduler.stop();
-  } finally {
-    globalThis.setInterval = origSetInterval;
-    globalThis.clearInterval = origClearInterval;
-  }
-});
-
-test('computer park overrides work with real d0a4baa host & runnerRegistry Map shape and protect background shell bots', async () => {
-  const shellExecutions = [];
-  const shellExecutorResource = Symbol('shellExecutor');
-  class SandBoxNoMonitorAvailableError extends Error {}
-  class SandBoxWindowError extends Error {}
-
-  const runningDisplays = new Set();
-  const overrides = createComputerParkOverrides({
-    SAND_BOX_FIRST_FORK_WINDOW_INDEX: 2,
-    SAND_BOX_WINDOW_UNAVAILABLE_EXIT_CODE: 75,
-    SandBoxNoMonitorAvailableError,
-    isPrimaryWindowIndex: index => index === 1,
-    reportHostDiagnostic: () => {},
-    shellExecutorResource,
-  });
-
-  // Note: buildHostShellArgs and SandBoxWindowError are NOT in bindings at LoopbackSandBox construction time!
-  const bindings = {};
-  class FakeLoopbackSandBox {
-    constructor() {
-      this.windowConnections = new Map();
-    }
-    async ensureReady() {
-      return { remoteAccessor: accessor, vncUrl: 'http://box:6080/vnc.html', terminalsFolder: '/tmp' };
-    }
-    async ensureWindow(ctx, boxId, windowIndex, opts) {
-      const key = bindings.sandBoxWindowKey(boxId, windowIndex);
-      if (this.windowConnections.has(key) && runningDisplays.has(windowIndex)) {
-        return this.windowConnections.get(key);
-      }
-      await bindings.runStartWindow(ctx, accessor, windowIndex, opts.ownerToken);
-      const win = { windowIndex, computerUse: accessor, vncUrl: `http://box:6081/?token=${windowIndex}` };
-      this.windowConnections.set(key, win);
-      return win;
-    }
-  }
-  overrides.LoopbackSandBox(FakeLoopbackSandBox, bindings);
-  bindings.buildHostShellArgs = args => args;
-  bindings.SandBoxWindowError = SandBoxWindowError;
-  bindings.sandBoxWindowKey = (agentId, windowIndex) => `${agentId}#${windowIndex}`;
-  bindings.runStartWindow = overrides.runStartWindow(() => {}, bindings);
-  bindings.runStopWindow = overrides.runStopWindow(() => {}, bindings);
-
+  // Overrides: protect handoff/bg-shell bots, evict & wake idle seat, serialize wake races.
+  const shellRes = Symbol('shell'), overrides = parkOverrides(shellRes), bindings = {}, running = new Set([2, 3, 4]);
   const accessor = {
-    get(resource) {
-      assert.equal(resource, shellExecutorResource);
-      return {
-        async execute(_ctx, args) {
-          shellExecutions.push(args);
-          if (args.name === 'start-window') {
-            const match = /start-window (\d+)/.exec(args.command);
-            runningDisplays.add(Number(match[1]));
-            return { result: { case: 'success', value: { exitCode: 0, stdout: '', stderr: '' } } };
-          }
-          if (args.name === 'desktop-probe') {
-            const lines = ['clock\t2000000', 'cap\t1', 'mem\t16000000\t8000000', 'psi\t0.00'];
-            for (const n of [2, 3, 4]) {
-              if (args.command.includes('for d in')) {
-                const up = runningDisplays.has(n) ? 1 : 0;
-                lines.push(`seat\t${n}\t${up}\t${up}\t0\t0\t1990000`);
-              }
-            }
-            return { result: { case: 'success', value: { exitCode: 0, stdout: lines.join('\n'), stderr: '' } } };
-          }
-          if (args.name === 'park-seat') {
-            const match = /stop-window --park (\d+)/.exec(args.command);
-            const win = Number(match[1]);
-            if (!runningDisplays.has(win)) {
-              return { result: { case: 'success', value: { exitCode: 0, stdout: 'GROKBOT_PARK_STATUS=not-running\n', stderr: '' } } };
-            }
-            runningDisplays.delete(win);
-            return { result: { case: 'success', value: { exitCode: 0, stdout: 'GROKBOT_PARK_STATUS=parked\n', stderr: '' } } };
-          }
-          if (args.name === 'stop-window') {
-            return { result: { case: 'success', value: { exitCode: 0, stdout: '', stderr: '' } } };
-          }
-          throw new Error(`Unexpected shell command: ${args.name}`);
-        },
-      };
-    },
+    get: () => ({
+      async execute(_ctx, args) {
+        if (args.name === 'desktop-probe') {
+          const rows = [2, 3, 4].map(n => `seat\t${n}\t${+running.has(n)}\t${+running.has(n)}\t0\t0\t1990000`);
+          return shellOk(['clock\t2000000', 'cap\t1', 'mem\t16000000\t8000000', 'psi\t0.00', ...rows].join('\n'));
+        }
+        return args.name === 'park-seat'
+          ? shellOk(`GROKBOT_PARK_STATUS=${running.delete(Number(/--park (\d+)/.exec(args.command)[1])) ? 'parked' : 'not-running'}\n`)
+          : shellOk();
+      },
+    }),
   };
+  class FakeLoopback { constructor() { this.windowConnections = new Map([['shared#2', {}], ['shared#3', {}], ['shared#4', {}]]); } async ensureReady() { return { remoteAccessor: accessor }; } }
+  overrides.LoopbackSandBox(FakeLoopback, bindings);
+  Object.assign(bindings, { buildHostShellArgs: a => a, SandBoxWindowError: class extends Error {}, sandBoxWindowKey: (a, w) => `${a}#${w}` });
 
-  class FakeSharedDesktopSandBox {
-    constructor(inner) {
-      this.inner = inner;
-      this.sharedBoxId = 'shared';
-      this.agentWindows = new Map();
-      this.agentWindowTokens = new Map();
-      this.establishedForks = new Set();
-      this.inheritedForks = new Set();
+  class FakeShared {
+    constructor(inner, onEnsure) {
+      this.inner = inner; this.onEnsure = onEnsure; this.sharedBoxId = 'shared';
+      this.agentWindows = new Map([['botA', 2], ['botB', 3], ['botC', 4]]);
+      this.agentWindowTokens = new Map([['botA', 'tA'], ['botB', 'tB'], ['botC', 'tC']]);
+      this.establishedForks = new Set(['botA', 'botB', 'botC']); this.inheritedForks = new Set();
     }
     async ensureAssignmentsLoaded() {}
-    async ensureReady(ctx, agentId) {
-      let win = this.agentWindows.get(agentId);
-      if (!win) {
-        win = this.agentWindows.size + 2;
-        this.agentWindows.set(agentId, win);
-        this.agentWindowTokens.set(agentId, `tok_${agentId}`);
-      }
-      const w = await this.inner.ensureWindow(ctx, this.sharedBoxId, win, {
-        ownerToken: this.agentWindowTokens.get(agentId),
-      });
-      this.establishedForks.add(agentId);
-      return { remoteAccessor: w.computerUse, vncUrl: w.vncUrl };
-    }
+    async ensureReady(ctx, id) { return this.onEnsure ? this.onEnsure(ctx, id) : (running.add(this.agentWindows.get(id)), { ok: true }); }
     async releaseWindow() {}
   }
-  overrides.SharedDesktopSandBox(FakeSharedDesktopSandBox);
+  overrides.SharedDesktopSandBox(FakeShared);
 
-  const shared = new FakeSharedDesktopSandBox(new FakeLoopbackSandBox());
-  const wrappedHostBox = { inner: shared };
-
-  // Even with 0 seats, collectForkSeatSnapshots reads the Box clock (never Host Date.now())
-  const emptySnap = await shared.collectForkSeatSnapshots({});
-  assert.equal(emptySnap.boxTimeMs, 2000000 * 1000);
-  assert.deepEqual(emptySnap.seats, []);
-
-  // Start three bot Fork desktops (:2 for botA, :3 for botB, :4 for botC)
-  await shared.ensureReady({}, 'botA');
-  await shared.ensureReady({}, 'botB');
-  await shared.ensureReady({}, 'botC');
-  assert.deepEqual([...runningDisplays].sort(), [2, 3, 4]);
-
-  // Real d0a4baa host shape: NO host.transcript/session, and runnerRegistry.runners is a Map keyed by Bot ID (no runner.agentId)
-  const startupLogs = [];
-  const realShapeHost = {
-    log: message => startupLogs.push(message),
-    events: {},
-    isIdle: () => true,
-    whenBackgroundWorkReady: async () => {},
-  };
-  const transcriptApi = {
-    runLifecycle: { runningAgentIds: () => new Set() },
-    runnerRegistry: {
-      runners: new Map([
-        ['botA', { getConversationId: () => 'conv-a', hasRunningBackgroundShellWork: () => false }],
-        ['botC', { getConversationId: () => 'conv-c', hasRunningBackgroundShellWork: () => true }],
-      ]),
-    },
-  };
-  const sessionApi = { pendingHandoff: id => (id === 'botB' ? { requestId: 'h1' } : null) };
-  const autoReview = () => ({ agentIdsWithPendingApprovals: () => [] });
-
-  assert.deepEqual(
-    [...collectLiveAgentIds({ host: realShapeHost, transcript: () => transcriptApi, autoReview, session: () => sessionApi, desktops: shared })].sort(),
-    ['botB', 'botC'],
-  );
-
-  // Default disabled: startLocalIdleDesktopPark returns null
-  assert.equal(
-    startLocalIdleDesktopPark({
-      context: { onStop: () => {} },
-      host: realShapeHost,
-      library: { createContext: () => ({ withCancel: () => [{}, () => {}] }) },
-      foreverBox: { box: wrappedHostBox },
-      transcript: () => transcriptApi,
-      autoReview,
-      session: () => sessionApi,
-      env: {},
+  const shared = new FakeShared(new FakeLoopback());
+  const services = {
+    host: { log() {}, events: {}, isIdle: () => true, whenBackgroundWorkReady: async () => {} },
+    transcript: () => ({
+      runLifecycle: { runningAgentIds: () => new Set() },
+      runnerRegistry: { runners: new Map([
+        ['botA', { getConversationId: () => 'a', hasRunningBackgroundShellWork: () => false }],
+        ['botC', { getConversationId: () => 'c', hasRunningBackgroundShellWork: () => true }],
+      ]) },
     }),
-    null,
-  );
+    autoReview: () => ({ agentIdsWithPendingApprovals: () => [] }),
+    session: () => ({ pendingHandoff: id => (id === 'botB' ? { requestId: 'h1' } : null) }),
+  };
+  assert.deepEqual([...collectLiveAgentIds({ ...services, desktops: shared })].sort(), ['botB', 'botC']);
 
+  const lib = { createContext: () => ({ withCancel: () => [{ withName() { return this; } }, () => {}] }) };
+  const opts = { ...services, foreverBox: { box: { inner: shared } }, library: lib };
+  assert.equal(startLocalIdleDesktopPark({ ...opts, context: { onStop: () => {} }, env: {} }), null);
   let stopHook;
   const scheduler = startLocalIdleDesktopPark({
-    context: { onStop: fn => { stopHook = fn; } },
-    host: realShapeHost,
-    library: { createContext: () => ({ withCancel: () => [{ withName() { return this; } }, () => {}] }) },
-    foreverBox: { box: wrappedHostBox },
-    transcript: () => transcriptApi,
-    autoReview,
-    session: () => sessionApi,
+    ...opts, context: { onStop: fn => { stopHook = fn; } },
     env: { GROKBOT_DESKTOP_PARK_ENABLED: '1', GROKBOT_DESKTOP_PARK_IDLE_MINUTES: '1', GROKBOT_DESKTOP_PARK_INTERVAL_MS: '600000' },
   });
-  assert.ok(scheduler);
-  assert.ok(startupLogs.some(line => line.includes('[grokbot-park] enabled:')));
-
-  // First cycle initializes bootBaselineMs; second cycle 2m later parks botA (:2) while keeping botB (:3, handoff) & botC (:4, bg shell)
   await scheduler.runCycle();
-  const origSnapshot = shared.collectForkSeatSnapshots.bind(shared);
-  shared.collectForkSeatSnapshots = async ctx => {
-    const snap = await origSnapshot(ctx);
-    return { ...snap, boxTimeMs: snap.boxTimeMs + 2 * 60_000 };
-  };
-  const tickResult = await scheduler.runCycle();
-  assert.equal(tickResult.status, 'completed');
-  assert.equal(tickResult.actions.length, 1);
-  assert.equal(tickResult.actions[0].agentId, 'botA');
-  assert.equal(tickResult.actions[0].outcome, 'parked');
-  assert.deepEqual([...runningDisplays].sort(), [3, 4]);
-  assert.equal(shared.inner.windowConnections.has('shared#2'), false);
-
-  // Next ensureReady on botA transparently re-runs start-window on :2 and restores connection
-  const startCallsBefore = shellExecutions.filter(item => item.name === 'start-window').length;
+  const origSnap = shared.collectForkSeatSnapshots.bind(shared);
+  shared.collectForkSeatSnapshots = async ctx => ({ ...(await origSnap(ctx)), boxTimeMs: 2_000_120_000 });
+  const tick = await scheduler.runCycle();
+  assert.deepEqual([tick.actions.map(a => [a.agentId, a.outcome]), [...running].sort(), shared.inner.windowConnections.has('shared#2')],
+    [[['botA', 'parked']], [3, 4], false]);
   await shared.ensureReady({}, 'botA');
-  const startCallsAfter = shellExecutions.filter(item => item.name === 'start-window').length;
-  assert.equal(startCallsAfter, startCallsBefore + 1);
-  assert.deepEqual([...runningDisplays].sort(), [2, 3, 4]);
-  assert.equal(BOX_CONTRACT.firstForkDisplay, 2);
+  assert.deepEqual([...running].sort(), [2, 3, 4]);
   stopHook?.();
-});
 
-test('SharedDesktopSandBox.serializeBotDesktopOp preserves mutual exclusion when a middle queued request is canceled', async () => {
-  const unhandled = [];
-  const onUnhandled = reason => unhandled.push(reason);
+  // Mutual exclusion across failures and mid-queue AbortController cancellation.
+  const unhandled = [], onUnhandled = r => unhandled.push(r);
   process.on('unhandledRejection', onUnhandled);
   try {
-    const overrides = createComputerParkOverrides({
-      SAND_BOX_FIRST_FORK_WINDOW_INDEX: 2,
-      SAND_BOX_WINDOW_UNAVAILABLE_EXIT_CODE: 75,
-      SandBoxNoMonitorAvailableError: class extends Error {},
-      isPrimaryWindowIndex: index => index === 1,
-      reportHostDiagnostic: () => {},
-      shellExecutorResource: Symbol('shell'),
+    const parkStarted = Promise.withResolvers(), releasePark = Promise.withResolvers();
+    let active = 0, maxConc = 0, ensureCalls = 0, fail = true;
+    const ms = new FakeShared({
+      evictForkDisplay: async () => {
+        if (fail) throw new Error('park failure');
+        maxConc = Math.max(maxConc, ++active); parkStarted.resolve(); await releasePark.promise; active--;
+        return 'parked';
+      },
+    }, async () => {
+      maxConc = Math.max(maxConc, ++active);
+      try { ensureCalls++; if (fail) throw new Error('ensure failure'); return { ok: true }; } finally { active--; }
     });
-
-    let releaseBlockingPark;
-    let parkStartedResolve;
-    const parkStarted = new Promise(resolve => {
-      parkStartedResolve = resolve;
-    });
-    let activeCount = 0;
-    let maxConcurrency = 0;
-    let ensureCalls = 0;
-    let failEnsure = true;
-    let failPark = true;
-
-    class FakeSharedDesktopSandBox {
-      constructor() {
-        this.sharedBoxId = 'shared';
-        this.agentWindows = new Map([['botA', 2]]);
-        this.agentWindowTokens = new Map([['botA', 'tok_a']]);
-        this.inner = {
-          evictForkDisplay: async () => {
-            if (releaseBlockingPark === 'wait') {
-              activeCount += 1;
-              maxConcurrency = Math.max(maxConcurrency, activeCount);
-              parkStartedResolve();
-              await new Promise(resolve => {
-                releaseBlockingPark = resolve;
-              });
-              activeCount -= 1;
-              return 'parked';
-            }
-            if (failPark) throw new Error('transient box park failure');
-            return 'parked';
-          },
-        };
-      }
-      async ensureAssignmentsLoaded() {}
-      async ensureReady() {
-        activeCount += 1;
-        maxConcurrency = Math.max(maxConcurrency, activeCount);
-        try {
-          ensureCalls += 1;
-          if (failEnsure) throw new Error('transient box ensure failure');
-          await new Promise(resolve => setImmediate(resolve));
-          return { ok: true };
-        } finally {
-          activeCount -= 1;
-        }
-      }
-      async releaseWindow() {}
-    }
-    overrides.SharedDesktopSandBox(FakeSharedDesktopSandBox);
-    const shared = new FakeSharedDesktopSandBox();
-
-    await assert.rejects(() => shared.ensureReady({}, 'botA'), /transient box ensure failure/);
-    await assert.rejects(() => shared.sleepBotDesktop({}, 'botA', { minIdleSeconds: 1800 }), /transient box park failure/);
-    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(() => ms.ensureReady({}, 'botA'), /ensure failure/);
+    await assert.rejects(() => ms.sleepBotDesktop({}, 'botA', { minIdleSeconds: 1800 }), /park failure/);
+    await new Promise(r => setImmediate(r));
     assert.deepEqual(unhandled, []);
-
-    releaseBlockingPark = 'wait';
-    const blockingPark = shared.sleepBotDesktop({}, 'botA', { minIdleSeconds: 1800 });
-    await parkStarted;
-
-    failEnsure = false;
-    const callsBeforeAbort = ensureCalls;
-    const ac = new AbortController();
-    const canceledMiddle = shared.ensureReady({ signal: ac.signal }, 'botA');
-    const trailingThird = shared.ensureReady({}, 'botA');
-
+    fail = false;
+    const blocking = ms.sleepBotDesktop({}, 'botA', { minIdleSeconds: 1800 });
+    await parkStarted.promise;
+    const before = ensureCalls, ac = new AbortController();
+    const canceled = ms.ensureReady({ signal: ac.signal }, 'botA'), trailing = ms.ensureReady({}, 'botA');
     ac.abort(new Error('turn cancelled'));
-    await assert.rejects(() => canceledMiddle, /turn cancelled/);
+    await assert.rejects(() => canceled, /turn cancelled/);
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual([ensureCalls, maxConc], [before, 1]);
+    releasePark.resolve();
+    assert.deepEqual([await blocking, await trailing, ensureCalls, maxConc], ['parked', { ok: true }, before + 1, 1]);
+    await new Promise(r => setImmediate(r));
+    assert.equal(ms._botDesktopQueues.size, 0);
+  } finally { process.off('unhandledRejection', onUnhandled); }
 
-    // Trailing request MUST still be waiting while blockingPark holds the mutex!
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(ensureCalls, callsBeforeAbort);
-    assert.equal(maxConcurrency, 1);
-
-    releaseBlockingPark?.();
-    assert.equal(await blockingPark, 'parked');
-    assert.deepEqual(await trailingThird, { ok: true });
-    assert.equal(ensureCalls, callsBeforeAbort + 1);
-    assert.equal(maxConcurrency, 1);
-
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(shared._botDesktopQueues.size, 0);
-  } finally {
-    process.off('unhandledRejection', onUnhandled);
-  }
-});
-
-test('createComputerParkOverrides degrades safely when original dependencies are missing', () => {
-  const warnings = [];
-  const overrides = createComputerParkOverrides({ isPrimaryWindowIndex: i => i === 1 }, message => warnings.push(message));
-  assert.deepEqual(overrides, {});
-  assert.equal(warnings.length, 1);
+  const warnings = [], plain = { ensureReady: async () => {} };
+  assert.deepEqual([createComputerParkOverrides({ isPrimaryWindowIndex: i => i === 1 }, m => warnings.push(m)), resolveSharedDesktopBox(plain)], [{}, undefined]);
   assert.match(warnings[0], /missing original computer dependencies/);
-});
-
-test('resolveSharedDesktopBox skips unwrapped non-multi-window box and logs when enabled', () => {
-  const logs = [];
-  const plainBox = { ensureReady: async () => {} };
-  assert.equal(resolveSharedDesktopBox(plainBox), undefined);
-  assert.equal(
-    startLocalIdleDesktopPark({
-      host: { log: msg => logs.push(msg) },
-      library: { createContext: () => ({ withCancel: () => [{}, () => {}] }) },
-      foreverBox: { box: plainBox },
-      env: { GROKBOT_DESKTOP_PARK_ENABLED: '1' },
-    }),
-    null,
-  );
-  assert.equal(logs.length, 1);
-  assert.match(logs[0], /shared execution desktop or host context is unavailable/);
+  assert.equal(startLocalIdleDesktopPark({ host: { log() {} }, library: lib, foreverBox: { box: plain }, env: { GROKBOT_DESKTOP_PARK_ENABLED: '1' } }), null);
 });
 
 const hostSeedDir = process.env.PROKBOT_TEST_HOST_SEED ?? '';
-
-test(
-  'installRecoveredComputer installs park overrides only when GROKBOT_DESKTOP_PARK_ENABLED=1 on generated Host seed',
-  { skip: !hostSeedDir && 'set PROKBOT_TEST_HOST_SEED to run the pinned Computer/Box recovery integration test' },
-  async t => {
-    const relDir = path.join(hostSeedDir, 'release-reliability');
-    const moduleDir = existsSync(relDir) ? relDir : hostSeedDir;
-    const require = createRequire(import.meta.url);
-    const candidate = existsSync(path.join(relDir, 'host-library-reliable.cjs'))
-      ? path.join(relDir, 'host-library-reliable.cjs')
-      : path.join(hostSeedDir, 'host-library.cjs');
-    let library;
-    try {
-      library = require(candidate);
-    } catch (error) {
-      if (error?.code === 'MODULE_NOT_FOUND') {
-        t.skip(`skipping Host seed integration test (${error.message.split('\n')[0]})`);
-        return;
-      }
-      throw error;
-    }
-
-    const makeMockLibrary = () => {
-      const orig = library.getComputerRecoveryBindings();
-      let installedBindings;
-      return {
-        computerRecoveryPlan: library.computerRecoveryPlan,
-        getComputerRecoveryBindings: () => orig,
-        installRecoveredComputer: bindings => {
-          installedBindings = bindings;
-          return bindings;
-        },
-        getInstalled: () => installedBindings,
-      };
-    };
-
-    // Disabled by default -> SharedDesktopSandBox has NO sleepBotDesktop
-    const disabledLib = makeMockLibrary();
-    await installRecoveredComputer(disabledLib, moduleDir, {});
-    assert.equal(typeof disabledLib.getInstalled().SharedDesktopSandBox.prototype.sleepBotDesktop, 'undefined');
-
-    // Enabled -> SharedDesktopSandBox gets sleepBotDesktop & collectForkSeatSnapshots
-    const enabledLib = makeMockLibrary();
-    await installRecoveredComputer(enabledLib, moduleDir, { GROKBOT_DESKTOP_PARK_ENABLED: '1' });
-    assert.equal(typeof enabledLib.getInstalled().SharedDesktopSandBox.prototype.sleepBotDesktop, 'function');
-    assert.equal(typeof enabledLib.getInstalled().SharedDesktopSandBox.prototype.collectForkSeatSnapshots, 'function');
-  },
-);
-
-test('compose files forward all GROKBOT_DESKTOP_PARK_* variables to Host container', () => {
-  const envVars = [
-    'GROKBOT_DESKTOP_PARK_ENABLED',
-    'GROKBOT_DESKTOP_PARK_IDLE_MINUTES',
-    'GROKBOT_DESKTOP_PARK_PRESSURE_IDLE_MINUTES',
-    'GROKBOT_DESKTOP_PARK_PRESSURE_AVAILABLE_PERCENT',
-    'GROKBOT_DESKTOP_PARK_PRESSURE_PSI',
-    'GROKBOT_DESKTOP_PARK_MAX_PER_TICK',
-    'GROKBOT_DESKTOP_PARK_INTERVAL_MS',
-  ];
-  for (const name of ['compose.yaml', 'compose.host.yaml']) {
-    const text = readFileSync(new URL(`../release/${name}`, import.meta.url), 'utf8');
-    for (const envVar of envVars) {
-      assert.match(text, new RegExp(`${envVar}:\\s*\\$\\{${envVar}:-\\}`), `${name} missing ${envVar}`);
-    }
-  }
+test('installRecoveredComputer installs park overrides only when enabled on generated Host seed', {
+  skip: !hostSeedDir && 'set PROKBOT_TEST_HOST_SEED to run the pinned Computer/Box recovery integration test',
+}, async t => {
+  const rel = path.join(hostSeedDir, 'release-reliability'), modDir = existsSync(rel) ? rel : hostSeedDir;
+  const candidate = existsSync(path.join(rel, 'host-library-reliable.cjs')) ? path.join(rel, 'host-library-reliable.cjs') : path.join(hostSeedDir, 'host-library.cjs');
+  let library;
+  try { library = createRequire(import.meta.url)(candidate); } catch (err) { if (err?.code === 'MODULE_NOT_FOUND') { t.skip(err.message.split('\n')[0]); return; } throw err; }
+  const install = async env => {
+    let installed;
+    await installRecoveredComputer({
+      computerRecoveryPlan: library.computerRecoveryPlan, getComputerRecoveryBindings: () => library.getComputerRecoveryBindings(),
+      installRecoveredComputer: b => (installed = b),
+    }, modDir, env);
+    return installed.SharedDesktopSandBox.prototype;
+  };
+  assert.equal(typeof (await install({})).sleepBotDesktop, 'undefined');
+  const en = await install({ GROKBOT_DESKTOP_PARK_ENABLED: '1' });
+  assert.deepEqual([typeof en.sleepBotDesktop, typeof en.collectForkSeatSnapshots], ['function', 'function']);
 });

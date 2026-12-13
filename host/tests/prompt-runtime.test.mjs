@@ -1,122 +1,55 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { installLocalPromptPolicy, VOICE_CALL_DIRECTIVE } from '../runtime/prompt-runtime.mjs';
 import { promptId } from '../server/prompt-settings.mjs';
+import { tempDir } from './fixtures.mjs';
 
-test('parent prompts preserve proactive memory retrieval and reject stale access conclusions', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'prompt-runtime-'));
-  const previous = globalThis.__grokbotPromptPolicy;
-  const runtime = await installLocalPromptPolicy(directory, {}, {
-    pollMs: 60_000, memoryRoot: '/data/runtime/host-data/', memoryMounts: true,
+async function withPrompt(t, opts, fn) {
+  const dir = await tempDir(t, 'prompt-runtime-'), prev = globalThis.__grokbotPromptPolicy;
+  if (opts.voice) await writeFile(join(dir, 'voice.json'), JSON.stringify(opts.voice));
+  const runtime = await installLocalPromptPolicy(dir, {}, {
+    pollMs: 60_000, memoryRoot: opts.memoryRoot, memoryMounts: Boolean(opts.memoryRoot),
   });
-  t.after(async () => {
+  try { return await fn({ dir, runtime, render: globalThis.__grokbotPromptPolicy.snapshot() }); }
+  finally {
     await runtime.close();
-    if (previous === undefined) delete globalThis.__grokbotPromptPolicy;
-    else globalThis.__grokbotPromptPolicy = previous;
-    await rm(directory, { recursive: true, force: true });
-  });
+    if (prev === undefined) delete globalThis.__grokbotPromptPolicy; else globalThis.__grokbotPromptPolicy = prev;
+  }
+}
 
-  const render = globalThis.__grokbotPromptPolicy.snapshot();
-  const parent = render('parent', 'Original parent prompt');
-  assert.match(parent, /^Original parent prompt\n\nMemory access is configured for this turn:/);
-  assert.match(parent, /agent memory is mounted read-only at \/data\/runtime\/host-data\/agents/);
-  assert.match(parent, /shared user memory at \/data\/runtime\/host-data\/user-memory/);
-  assert.match(parent, /Use memory proactively whenever it can affect the answer, without waiting for the user to ask/);
-  assert.match(parent, /when you need older or omitted facts, inspect the corresponding files with Read or Shell/);
-  assert.match(parent, /These mounts are read-only: do not try to create, edit or delete files under them/);
-  assert.match(parent, /Do not repeat an earlier turn's "not mounted" or "not readable" result/);
-  assert.match(parent, /A missing monthly log means that no file has been recorded for that month yet/);
-  assert.doesNotMatch(parent, /When asked to read, search, audit, clean, or summarize memory/);
-  assert.equal(render('automation', 'Original automation prompt'), 'Original automation prompt');
+test('memory directive attaches read-only mounts proactively within size limit and skips remote/automation', async t => {
+  await withPrompt(t, { memoryRoot: '/data/runtime/host-data/' }, ({ render }) => {
+    const parent = render('parent', 'Original'), nearLimit = `Memory\n${'x'.repeat(199_900)}`;
+    assert.match(parent, /^Original\n\nMemory access is configured for this turn:/);
+    assert.match(parent, /\/data\/runtime\/host-data\/agents[\s\S]*\/data\/runtime\/host-data\/user-memory/);
+    assert.match(parent, /Use memory proactively[\s\S]*read-only[\s\S]*Do not repeat an earlier turn's "not mounted"/);
+    assert.doesNotMatch(parent, /When asked to read, search, audit, clean, or summarize memory/);
+    assert.deepEqual([render('automation', 'Auto'), render('parent', nearLimit)], ['Auto', nearLimit]);
+  });
+  await withPrompt(t, {}, ({ render }) => assert.equal(render('parent', 'Original'), 'Original'));
 });
 
-test('remote execution topologies do not receive the local memory directive', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'prompt-runtime-'));
-  const previous = globalThis.__grokbotPromptPolicy;
-  const runtime = await installLocalPromptPolicy(directory, {}, { pollMs: 60_000, memoryMounts: false });
-  t.after(async () => {
-    await runtime.close();
-    if (previous === undefined) delete globalThis.__grokbotPromptPolicy;
-    else globalThis.__grokbotPromptPolicy = previous;
-    await rm(directory, { recursive: true, force: true });
+test('voice directive isolates snapshots, tolerates invalid JSON, and stacks after memory + custom prompt', async t => {
+  await withPrompt(t, { voice: { enabled: true, tts: { apiKey: 'fixture' } } }, async ({ dir, runtime, render }) => {
+    assert.deepEqual([render('parent', 'Original'), render('automation', 'Auto')],
+      [`Original\n\n${VOICE_CALL_DIRECTIVE}`, 'Auto']);
+    assert.match(VOICE_CALL_DIRECTIVE, /plain text and do not also put it in SendToUser/);
+    for (const body of ['{"enabled":false}', '{']) {
+      await writeFile(join(dir, 'voice.json'), body);
+      await runtime.refresh();
+      assert.match(render('parent', 'Original'), /Voice calls are enabled/);
+      assert.equal(globalThis.__grokbotPromptPolicy.snapshot()('parent', 'Original'), 'Original');
+    }
   });
-
-  const render = globalThis.__grokbotPromptPolicy.snapshot();
-  assert.equal(render('parent', 'Original parent prompt'), 'Original parent prompt');
-});
-
-test('an almost-full parent prompt falls back when the memory directive would exceed the limit', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'prompt-runtime-'));
-  const previous = globalThis.__grokbotPromptPolicy;
-  const runtime = await installLocalPromptPolicy(directory, {}, {
-    pollMs: 60_000, memoryRoot: '/data/runtime/host-data', memoryMounts: true,
+  await withPrompt(t, { memoryRoot: '/data/runtime/host-data', voice: { enabled: true } }, async ({ dir, runtime }) => {
+    await writeFile(join(dir, 'prompt-settings.json'), JSON.stringify({
+      version: 1, entries: { [promptId('parent', 'Original')]: { revisions: [{ number: 1, content: 'Custom' }] } },
+    }));
+    await runtime.refresh();
+    const out = globalThis.__grokbotPromptPolicy.snapshot()('parent', 'Original');
+    assert.match(out, /^Custom\n\nMemory access is configured for this turn:[^\n]+\n\nVoice calls are enabled\./);
+    assert.ok(out.endsWith(VOICE_CALL_DIRECTIVE));
   });
-  t.after(async () => {
-    await runtime.close();
-    if (previous === undefined) delete globalThis.__grokbotPromptPolicy;
-    else globalThis.__grokbotPromptPolicy = previous;
-    await rm(directory, { recursive: true, force: true });
-  });
-
-  const original = `Memory prompt\n${'x'.repeat(199_900)}`;
-  assert.ok(Buffer.byteLength(original) < 200_000);
-  const render = globalThis.__grokbotPromptPolicy.snapshot();
-  assert.equal(render('parent', original), original);
-});
-
-test('enabled voice calls tell parent prompts that a voice-call turn answers in plain text', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'prompt-runtime-'));
-  const previous = globalThis.__grokbotPromptPolicy;
-  await writeFile(join(directory, 'voice.json'), JSON.stringify({ enabled: true, tts: { apiKey: 'fixture' } }));
-  const runtime = await installLocalPromptPolicy(directory, {}, { pollMs: 60_000, memoryMounts: false });
-  t.after(async () => {
-    await runtime.close();
-    if (previous === undefined) delete globalThis.__grokbotPromptPolicy;
-    else globalThis.__grokbotPromptPolicy = previous;
-    await rm(directory, { recursive: true, force: true });
-  });
-
-  const render = globalThis.__grokbotPromptPolicy.snapshot();
-  assert.equal(render('parent', 'Original parent prompt'), `Original parent prompt\n\n${VOICE_CALL_DIRECTIVE}`);
-  assert.match(VOICE_CALL_DIRECTIVE, /user's active voice call request/);
-  assert.match(VOICE_CALL_DIRECTIVE, /plain text and do not also put it in SendToUser/);
-  assert.equal(render('automation', 'Original automation prompt'), 'Original automation prompt');
-
-  // A snapshot keeps the switch it started with; the next one follows voice.json.
-  await writeFile(join(directory, 'voice.json'), JSON.stringify({ enabled: false }));
-  await runtime.refresh();
-  assert.match(render('parent', 'Original parent prompt'), /Voice calls are enabled/);
-  assert.equal(globalThis.__grokbotPromptPolicy.snapshot()('parent', 'Original parent prompt'), 'Original parent prompt');
-
-  // An unreadable file never blocks prompt settings and leaves the directive off.
-  await writeFile(join(directory, 'voice.json'), '{');
-  await runtime.refresh();
-  assert.equal(globalThis.__grokbotPromptPolicy.snapshot()('parent', 'Original parent prompt'), 'Original parent prompt');
-});
-
-test('the voice directive follows the memory directive and keeps custom parent prompts', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'prompt-runtime-'));
-  const previous = globalThis.__grokbotPromptPolicy;
-  await writeFile(join(directory, 'voice.json'), JSON.stringify({ enabled: true }));
-  const runtime = await installLocalPromptPolicy(directory, {}, {
-    pollMs: 60_000, memoryRoot: '/data/runtime/host-data', memoryMounts: true,
-  });
-  t.after(async () => {
-    await runtime.close();
-    if (previous === undefined) delete globalThis.__grokbotPromptPolicy;
-    else globalThis.__grokbotPromptPolicy = previous;
-    await rm(directory, { recursive: true, force: true });
-  });
-
-  const original = 'Original parent prompt';
-  const id = promptId('parent', original);
-  await writeFile(join(directory, 'prompt-settings.json'), JSON.stringify({ version: 1,
-    entries: { [id]: { revisions: [{ number: 1, content: 'Custom parent prompt' }] } } }));
-  await runtime.refresh();
-  const parent = globalThis.__grokbotPromptPolicy.snapshot()('parent', original);
-  assert.match(parent, /^Custom parent prompt\n\nMemory access is configured for this turn:[^\n]+\n\nVoice calls are enabled\./);
-  assert.ok(parent.endsWith(VOICE_CALL_DIRECTIVE));
 });

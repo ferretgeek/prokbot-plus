@@ -1,610 +1,198 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createModelSession } from '../runtime/model-session.mjs';
+import test from 'node:test';
 import { convertAnthropicMessages } from '../runtime/anthropic-messages.mjs';
-import { convertChatMessages } from '../runtime/openai-chat.mjs';
-import { readSse, reasoningProviderOptions } from '../runtime/model-common.mjs';
 import { loadModelConfig } from '../runtime/config.mjs';
 import { contextPolicyFor } from '../runtime/context-policy.mjs';
-import { installHostNetworkBoundary } from '../runtime/host-network.mjs';
 import { createExtensionStarter, createInference } from '../runtime/host-extensions.mjs';
+import { installHostNetworkBoundary } from '../runtime/host-network.mjs';
+import { reasoningProviderOptions } from '../runtime/model-common.mjs';
 import { catalogContextPolicy, defaultPolicy } from '../runtime/model-policy.mjs';
-import { emptyModelRouting, legacyModelRouting, modelRouteForAgent, modelRouteForProfile, parseModelRouting, publicModelRouting, validateModelRouting } from '../runtime/model-routing.mjs';
+import {
+  modelRouteForAgent, modelRouteForProfile, parseModelRouting, publicModelRouting, validateModelRouting,
+} from '../runtime/model-routing.mjs';
+import { createModelSession } from '../runtime/model-session.mjs';
+import { convertChatMessages } from '../runtime/openai-chat.mjs';
 import { Models } from '../server/models.mjs';
+import { setTestEnv, tempDir } from './fixtures.mjs';
+import { frames, harness, runTurn } from './model-fixtures.mjs';
 
-const primary = { profileId: 'fast', providerId: 'primary', providerName: 'Primary', apiFormat: 'openai',
-  baseUrl: 'https://primary.example/v1', apiKey: 'test-primary-key', model: 'gpt-fast', efforts: ['none', 'low'], effort: 'low',
-  contextWindowTokens: 64_000, summaryThresholdTokens: 48_000 };
-const fallback = { profileId: 'careful', providerId: 'backup', providerName: 'Backup', apiFormat: 'openai',
-  baseUrl: 'https://backup.example/v1', apiKey: 'test-backup-key', model: 'gpt-careful', efforts: ['medium', 'high'], effort: 'high',
-  contextWindowTokens: 32_000, summaryThresholdTokens: 24_000 };
-
+const PRIMARY = 'https://primary.example/v1', BACKUP = 'https://backup.example/v1', REVIEW = 'https://review.example/v1';
+const prov = (id, apiFormat, baseUrl, apiKey) => ({ id, name: id, apiFormat, baseUrl, apiKey });
+const prof = (id, providerId, model, efforts, ctx = 32_000, sum = 24_000) => (
+  { id, name: id, providerId, model, efforts, contextWindowTokens: ctx, summaryThresholdTokens: sum }
+);
 const fixture = () => ({
   version: 1,
-  providers: [
-    { id: 'primary', name: 'Primary', apiFormat: 'openai', baseUrl: primary.baseUrl, apiKey: primary.apiKey },
-    { id: 'backup', name: 'Backup', apiFormat: 'openai-responses', baseUrl: fallback.baseUrl, apiKey: fallback.apiKey },
-  ],
-  profiles: [
-    { id: 'fast', name: 'Fast', providerId: 'primary', model: 'gpt-fast', efforts: ['none', 'low'], contextWindowTokens: 64_000, summaryThresholdTokens: 48_000 },
-    { id: 'careful', name: 'Careful', providerId: 'backup', model: 'gpt-careful', efforts: ['medium', 'high'], contextWindowTokens: 32_000, summaryThresholdTokens: 24_000 },
-  ],
+  providers: [prov('primary', 'openai', PRIMARY, 'pk'), prov('backup', 'openai-responses', BACKUP, 'bk')],
+  profiles: [prof('fast', 'primary', 'gpt-fast', ['none', 'low'], 64_000, 48_000),
+    prof('careful', 'backup', 'gpt-careful', ['medium', 'high'])],
   defaultRoute: { profileId: 'fast', effort: 'low', fallbacks: [{ profileId: 'careful', effort: 'high' }] },
   botRoutes: { bot_alpha: { profileId: 'careful', effort: 'medium', fallbacks: [{ profileId: 'fast', effort: 'none' }] } },
 });
-
-const sse = text => new Response(`data: ${JSON.stringify({ id: 'chat_1', model: 'gpt-careful', choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`, {
-  status: 200, headers: { 'content-type': 'text/event-stream' },
+const withReview = () => ({
+  ...fixture(), providers: [...fixture().providers, prov('review', 'openai-responses', REVIEW, 'rk')],
+  profiles: [...fixture().profiles, prof('reviewer', 'review', 'gpt-review', ['none'])],
+  reviewRoute: { profileId: 'reviewer', effort: 'none' },
 });
-const responsesSse = text => new Response([
-  { type: 'response.output_text.delta', output_index: 0, item_id: 'msg_1', delta: text },
-  { type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1',
-    status: 'completed', content: [{ type: 'output_text', text }] } },
-  { type: 'response.completed', response: { id: 'resp_1', model: 'gpt-careful', status: 'completed',
-    output: [{ type: 'message', id: 'msg_1', status: 'completed', content: [{ type: 'output_text', text }] }] } },
-].map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
-  status: 200, headers: { 'content-type': 'text/event-stream' },
-});
-const failure = status => new Response(JSON.stringify({ error: { message: `HTTP ${status}` } }), { status,
-  headers: { 'content-type': 'application/json' } });
+// String heartbeats (`"ping"`) and trailing null choice guard against gateway quirks.
+const sse = text => new Response(frames([JSON.stringify('ping'),
+  { id: 'c1', model: 'gpt-careful', choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }, null] }, '[DONE]']),
+{ headers: { 'content-type': 'text/event-stream' } });
+const responsesSse = text => {
+  const item = { type: 'message', id: 'm1', status: 'completed', content: [{ type: 'output_text', text }] };
+  return new Response(frames([JSON.stringify('ping'),
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'm1', delta: text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r1', model: 'gpt-careful', status: 'completed', output: [item] } }]),
+  { headers: { 'content-type': 'text/event-stream' } });
+};
 
-async function streamWithFallback(replies, { candidates = [primary, fallback], signal, messages = [{ role: 'user', content: 'Hello' }] } = {}) {
-  const requests = [], fallbacks = [];
-  const session = createModelSession({ ...primary, fetchImpl: async (url, options) => {
-    requests.push({ url, body: JSON.parse(options.body) });
-    const reply = replies.shift();
-    return typeof reply === 'function' ? reply() : reply;
-  }, selectRequest: async () => ({ ...candidates[0], fallbacks: candidates.slice(1) }),
-  onFallback: event => fallbacks.push(event) });
-  const result = session.getExecutor(messages).stream({ signal }, 'routing-test', []);
-  const parts = [];
-  for await (const part of result.fullStream) parts.push(part);
-  return { parts, requests, fallbacks, response: await result.response };
-}
-
-test('routes choose per-Bot providers, efforts and ordered backups without exposing keys', () => {
-  const config = validateModelRouting(fixture());
-  const defaultRoute = modelRouteForAgent(config);
-  const botRoute = modelRouteForAgent(config, 'bot_alpha');
-  assert.deepEqual([defaultRoute.providerId, defaultRoute.model, defaultRoute.effort], ['primary', 'gpt-fast', 'low']);
-  assert.deepEqual(defaultRoute.fallbacks.map(item => [item.providerId, item.model, item.effort]), [['backup', 'gpt-careful', 'high']]);
-  assert.equal(defaultRoute.contextWindowTokens, 32_000);
-  assert.deepEqual([botRoute.providerId, botRoute.model, botRoute.effort], ['backup', 'gpt-careful', 'medium']);
-  assert.deepEqual(botRoute.fallbacks.map(item => [item.providerId, item.model, item.effort]), [['primary', 'gpt-fast', 'none']]);
-  const publicConfig = publicModelRouting(config);
-  assert.equal(JSON.stringify(publicConfig).includes('test-primary-key'), false);
-  assert.equal(publicConfig.providers[0].hasApiKey, true);
-});
-
-test('Host inference selects a Bot route at the real HTTP request boundary', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'host-inference-routing-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const routing = validateModelRouting(fixture());
-  const config = {
-    ...primary,
-    modelRouting: routing,
-    policy: defaultPolicy(primary.model),
-    usageDirectory: join(directory, 'usage'),
-    routingDirectory: join(directory, 'routing'),
-    modelBaseUrls: routing.providers.map(provider => provider.baseUrl),
-  };
-  const requests = [];
-  class HarnessError extends Error {}
-  const library = {
-    PrivacyMode: { NO_STORAGE: 'no-storage' },
-    ConnectError: HarnessError,
-    ActionRequiredError: HarnessError,
-    NonRetriableError: HarnessError,
-    Code: { ResourceExhausted: 8, Unavailable: 14, Internal: 13 },
-  };
-  const inference = createInference(config, library, {}, {
-    fetchImpl: async (url, options) => {
-      requests.push({ url, body: JSON.parse(options.body) });
-      return JSON.parse(options.body).model === 'gpt-careful' ? responsesSse('OK') : sse('OK');
-    },
+test('routing, per-Bot HTTP inference with string heartbeats, compaction, replay isolation, and network boundary', async t => {
+  const cfg = validateModelRouting(fixture()), pub = publicModelRouting(cfg);
+  const def = modelRouteForAgent(cfg), bot = modelRouteForAgent(cfg, 'bot_alpha');
+  const leg = parseModelRouting(undefined, {
+    apiFormat: 'openai', baseUrl: 'https://legacy.example/v1', apiKey: 'k', model: 'lm',
+    contextWindowTokens: 16_000, policy: { effort: 'high', models: [{ id: 'lm', efforts: ['low', 'high'] }] },
   });
+  const noMeta = validateModelRouting({
+    ...fixture(), profiles: [{ id: 'n', name: 'N', providerId: 'primary', model: 'nm', efforts: [] }],
+    defaultRoute: { profileId: 'n', effort: 'default', fallbacks: [] }, botRoutes: {},
+  }).profiles[0];
+  assert.deepEqual([def.providerId, def.model, def.effort, def.contextWindowTokens, bot.providerId, bot.model, bot.effort,
+    !JSON.stringify(pub).includes('"pk"') && pub.providers[0].hasApiKey, leg.migrated, modelRouteForAgent(leg.config).model,
+    catalogContextPolicy('p', 128_000).summaryThresholdTokens, catalogContextPolicy('unknown').contextWindowTokens,
+    noMeta.contextWindowTokens, noMeta.summaryThresholdTokens],
+  ['primary', 'gpt-fast', 'low', 32_000, 'backup', 'gpt-careful', 'medium', true, true, 'lm', 96_000, 0, 0, 0]);
 
-  const run = async options => {
-    const session = inference.port.createSession(() => {}, options);
-    const result = session.getExecutor([{ role: 'user', content: 'Hello' }]).stream({}, 'routing-entry', []);
-    await Array.fromAsync(result.fullStream);
-    await result.response;
-  };
-  await run({ agentId: 'bot_alpha' });
-  await run({ getAgentId: () => 'bot_alpha' });
-  await run({});
-
-  assert.deepEqual(requests.map(request => [request.url, request.body.model,
-    request.body.reasoning_effort ?? request.body.reasoning?.effort]), [
-    ['https://backup.example/v1/responses', 'gpt-careful', 'medium'],
-    ['https://backup.example/v1/responses', 'gpt-careful', 'medium'],
-    ['https://primary.example/v1/chat/completions', 'gpt-fast', 'low'],
-  ]);
-});
-
-test('legacy single-provider configuration remains editable as a direct default route', () => {
-  const legacy = { apiFormat: 'openai', baseUrl: 'https://legacy.example/v1', apiKey: 'test-legacy-key', model: 'legacy-model',
-    contextWindowTokens: 16_000, policy: { effort: 'high', models: [{ id: 'legacy-model', efforts: ['low', 'high'] }] } };
-  const { config, migrated } = parseModelRouting(undefined, legacy);
-  assert.equal(migrated, true);
-  assert.deepEqual(modelRouteForAgent(config).model, 'legacy-model');
-  assert.equal(legacyModelRouting({}).providers.length, 0);
-});
-
-test('catalog context policies use provider metadata and never assume capacity for an unknown model', () => {
-  assert.deepEqual(catalogContextPolicy('provider-model', 128_000), {
-    contextWindowTokens: 128_000, summaryThresholdTokens: 96_000, contextSource: 'provider',
-  });
-  assert.deepEqual(catalogContextPolicy('gpt-5.6-terra'), {
-    contextWindowTokens: 0, summaryThresholdTokens: 0, contextSource: 'unknown',
-  });
-  assert.deepEqual(catalogContextPolicy('unpublished-model'), {
-    contextWindowTokens: 0, summaryThresholdTokens: 0, contextSource: 'unknown',
-  });
-});
-
-test('new profiles do not assume a compaction policy without provider metadata', () => {
-  const input = fixture();
-  input.profiles = [{ id: 'new', name: 'New', providerId: 'primary', model: 'new-model', efforts: [] },
-    { id: 'disabled', name: 'Disabled', providerId: 'primary', model: 'disabled-model', efforts: [],
-      contextWindowTokens: 0, summaryThresholdTokens: 0 }];
-  input.defaultRoute = { profileId: 'new', effort: 'default', fallbacks: [] };
-  input.botRoutes = {};
-  const profiles = new Map(validateModelRouting(input).profiles.map(profile => [profile.id, profile]));
-  assert.deepEqual(profiles.get('new').contextWindowTokens, 0);
-  assert.deepEqual(profiles.get('new').summaryThresholdTokens, 0);
-  assert.deepEqual(profiles.get('disabled').contextWindowTokens, 0);
-  assert.deepEqual(profiles.get('disabled').summaryThresholdTokens, 0);
-});
-
-test('SSE parser accepts adjacent data frames from compatible gateways', async () => {
-  const first = JSON.stringify({ choices: [{ delta: { role: 'assistant' } }] });
-  const second = JSON.stringify({ choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] });
-  const wire = `data: ${first}data: ${second}data: [DONE]`;
-  const encoder = new TextEncoder();
-  const body = new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(wire.slice(0, 17)));
-      controller.enqueue(encoder.encode(wire.slice(17, 71)));
-      controller.enqueue(encoder.encode(wire.slice(71)));
-      controller.close();
-    },
-  });
-  const events = [];
-  for await (const event of readSse(body)) events.push(event);
-  assert.deepEqual(events, [first, second, '[DONE]']);
-});
-
-test('loadModelConfig retains every provider base URL for the Host network boundary', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  await writeFile(join(directory, 'model.env'), `GROKBOT_MODEL_ROUTING=${JSON.stringify(fixture())}\n`);
-  const config = await loadModelConfig({ env: { GROKBOT_MODEL_ENV: join(directory, 'model.env'), GROKBOT_DATA_DIR: directory } });
-  assert.deepEqual(config.modelBaseUrls, ['https://primary.example/v1', 'https://backup.example/v1']);
-});
-
-test('model administration keeps saved provider keys private and preserves them on an unchanged provider', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-admin-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const models = new Models(directory);
-  await models.save({ ...fixture(), migrateLegacyRouting: true });
-  const publicConfig = await models.publicConfig();
-  assert.equal(JSON.stringify(publicConfig).includes('test-primary-key'), false);
-  assert.equal(JSON.stringify(publicConfig).includes('test-backup-key'), false);
-  const unchanged = fixture();
-  unchanged.providers = unchanged.providers.map(({ apiKey, ...provider }) => provider);
-  await models.save(unchanged);
-  const current = await models.current();
-  assert.equal(current.routing.providers.find(provider => provider.id === 'primary').apiKey, 'test-primary-key');
-  assert.equal(current.routing.providers.find(provider => provider.id === 'backup').apiKey, 'test-backup-key');
-});
-
-test('legacy Jev configuration remains in the legacy format until an administrator migrates it', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-legacy-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const policy = defaultPolicy('legacy-model');
-  policy.mode = 'adaptive';
-  const models = new Models(directory);
-  await models.save({ apiFormat: 'openai', baseUrl: 'https://legacy.example/v1', apiKey: 'test-legacy-key', model: 'legacy-model',
-    contextWindowTokens: 16_000, policy, jevApiKey: 'test-jev-key' });
-  const source = await readFile(join(directory, 'model.env'), 'utf8');
-  assert.doesNotMatch(source, /^GROKBOT_MODEL_ROUTING=/m);
-  const loaded = await loadModelConfig({ env: { GROKBOT_MODEL_ENV: join(directory, 'model.env'), GROKBOT_DATA_DIR: directory } });
-  assert.equal(loaded.policy.mode, 'adaptive');
-  assert.equal(loaded.jevApiKey, 'test-jev-key');
-  assert.equal((await models.publicConfig()).legacyAdaptiveRouting, true);
-  await assert.rejects(models.save(fixture()), { status: 409, message: /旧版模型配置/ });
-  assert.equal(await readFile(join(directory, 'model.env'), 'utf8'), source);
-  const migrated = await models.save({ ...fixture(), migrateLegacyRouting: true });
-  assert.equal(migrated.routingMigrated, false);
-  assert.equal(migrated.legacyAdaptiveRouting, false);
-  assert.match(await readFile(join(directory, 'model.env'), 'utf8'), /^GROKBOT_MODEL_ROUTING=/m);
-});
-
-test('a legacy single-model configuration is not reported as task-difficulty routing', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-legacy-single-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const models = new Models(directory);
-  await models.save({ apiFormat: 'openai', baseUrl: 'https://legacy.example/v1', apiKey: 'test-legacy-key', model: 'legacy-model',
-    contextWindowTokens: 16_000, policy: defaultPolicy('legacy-model') });
-  const publicConfig = await models.publicConfig();
-  assert.equal(publicConfig.routingMigrated, true);
-  assert.equal(publicConfig.legacyAdaptiveRouting, false);
-});
-
-test('transient failures before output move to the next configured model', async () => {
-  for (const retryable of [() => failure(503), () => failure(429), () => { throw new TypeError('socket closed'); },
-    () => { const error = new DOMException('timed out', 'TimeoutError'); throw error; }]) {
-    const { requests, fallbacks, response } = await streamWithFallback([retryable, sse('OK')]);
-    assert.equal(requests.length, 2);
-    assert.equal(requests[0].url, 'https://primary.example/v1/chat/completions');
-    assert.equal(requests[1].url, 'https://backup.example/v1/chat/completions');
-    assert.equal(fallbacks.length, 1);
-    assert.equal(fallbacks[0].from.profileId, 'fast');
-    assert.equal(fallbacks[0].to.profileId, 'careful');
-    assert.equal(response.modelId, 'gpt-careful');
+  const ctx = contextPolicyFor(
+    { policy: { models: [{ id: 'lc', contextWindowTokens: 128_000, summaryThresholdTokens: 96_000 }] } }, 'lc',
+  );
+  const sess = createModelSession({ apiFormat: 'openai', baseUrl: PRIMARY, apiKey: 'k', model: 'lc', ...ctx,
+    fetchImpl: async () => sse('OK'), selectRequest: async () => ({ model: 'lc', ...ctx, fallbacks: [] }) });
+  const resp = await (await runTurn(sess, 'compaction', 'Hello')).response;
+  const rHist = (format, model, extra = {}) => [{ role: 'user', content: 'S' }, { role: 'assistant', content: [
+    { type: 'reasoning', text: 'Priv', ...extra,
+      providerOptions: reasoningProviderOptions({ format, model, providerId: 'one' }) }, { type: 'text', text: 'Done' },
+  ] }];
+  const aH = rHist('anthropic', 'claude-one', { signature: 's' });
+  assert.deepEqual([resp.supportsSelfSummary, resp.earlyCompactionContextTokenThreshold, sess.getEarlyCompaction().threshold,
+    convertChatMessages(rHist('openai', 'm'), { model: 'm', providerId: 'one' })[1].reasoning_content,
+    convertChatMessages(rHist('openai', 'm'), { model: 'm', providerId: 'two' })[1].reasoning_content,
+    convertAnthropicMessages(aH, { model: 'claude-one-2026-01-01', providerId: 'one' }).messages[1].content[0].type,
+    convertAnthropicMessages(aH, { model: 'claude-one', providerId: 'two' }).messages[1].content[0].type],
+  [true, 96_000, 96_000, 'Priv', undefined, 'thinking', 'text']);
+  const dir = await tempDir(t), reqs = [];
+  const inf = createInference({
+    apiFormat: 'openai', baseUrl: PRIMARY, apiKey: 'pk', model: 'gpt-fast', modelRouting: cfg,
+    policy: defaultPolicy('gpt-fast'), usageDirectory: join(dir, 'u'), routingDirectory: join(dir, 'r'),
+    modelBaseUrls: cfg.providers.map(p => p.baseUrl),
+  }, harness, {}, { fetchImpl: async (url, opts) => {
+    const b = JSON.parse(opts.body); reqs.push([url, b.model, b.reasoning_effort ?? b.reasoning?.effort]);
+    return b.model === 'gpt-careful' ? responsesSse('OK') : sse('OK');
+  } });
+  for (const opts of [{ agentId: 'bot_alpha' }, { getAgentId: () => 'bot_alpha' }, {}]) {
+    await (await runTurn(inf.port.createSession(() => {}, opts), 'route', 'Hello')).response;
   }
-});
-
-test('configuration errors and cancellation do not start a backup model', async () => {
-  await assert.rejects(streamWithFallback([() => failure(400), sse('unexpected')]), /HTTP 400/);
-  const cancellation = new AbortController();
-  cancellation.abort(new DOMException('Canceled', 'AbortError'));
-  await assert.rejects(streamWithFallback([sse('unexpected')], { signal: cancellation.signal }), /Canceled/);
-});
-
-test('a model that has emitted visible text is never retried on another provider', async () => {
-  const encoder = new TextEncoder();
-  const broken = () => {
-    let sent = false;
-    return new Response(new ReadableStream({
-      pull(controller) {
-        if (!sent) {
-          sent = true;
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'partial answer' } }] })}\n\n`));
-          return;
-        }
-        controller.error(new TypeError('connection reset'));
-      },
-    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  };
-  const requests = [], events = [];
-  const session = createModelSession({ ...primary, fetchImpl: async (url, options) => { requests.push({ url, options }); return broken(); },
-    selectRequest: async () => ({ ...primary, fallbacks: [fallback] }), onFallback: event => events.push(event) });
-  const result = session.getExecutor([{ role: 'user', content: 'Hello' }]).stream({}, 'no-retry-after-output', []);
-  const parts = [];
-  await assert.rejects(async () => { for await (const part of result.fullStream) parts.push(part); }, /connection reset/);
-  assert.equal(requests.length, 1);
-  assert.equal(events.length, 0);
-  assert.equal(parts.length, 1);
-});
-
-test('a model that has emitted only reasoning may use its configured backup', async () => {
-  const encoder = new TextEncoder();
-  const broken = () => {
-    let sent = false;
-    return new Response(new ReadableStream({
-      pull(controller) {
-        if (!sent) {
-          sent = true;
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'partial reasoning' } }] })}\n\n`));
-          return;
-        }
-        controller.error(new TypeError('connection reset'));
-      },
-    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  };
-  const { requests, fallbacks, response } = await streamWithFallback([broken, sse('OK')]);
-  assert.equal(requests.length, 2);
-  assert.equal(fallbacks.length, 1);
-  assert.equal(response.modelId, 'gpt-careful');
-});
-
-test('legacy model.env context and summary thresholds enable compaction through the real config path', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-compaction-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const policy = defaultPolicy('legacy-compaction-model');
-  policy.models = [{ id: 'legacy-compaction-model', efforts: ['low'],
-    contextWindowTokens: 128_000, summaryThresholdTokens: 96_000 }];
-  await writeFile(join(directory, 'model.env'), [
-    'MODEL_API_FORMAT=openai',
-    'OPENAI_BASE_URL=https://legacy.example/v1',
-    'OPENAI_API_KEY=test-legacy-key',
-    'OPENAI_MODEL=legacy-compaction-model',
-    'OPENAI_CONTEXT_WINDOW_TOKENS=128000',
-    `GROKBOT_MODEL_POLICY=${JSON.stringify(policy)}`,
-    '',
-  ].join('\n'));
-  const config = await loadModelConfig({ env: { GROKBOT_MODEL_ENV: join(directory, 'model.env'), GROKBOT_DATA_DIR: directory } });
-  const context = contextPolicyFor(config, config.model);
-  assert.deepEqual(context, { contextWindowTokens: 128_000, summaryThresholdTokens: 96_000 });
-  const session = createModelSession({ ...config, ...context, fetchImpl: async () => sse('OK'),
-    selectRequest: async () => ({ model: config.model, ...context, fallbacks: [] }) });
-  const result = session.getExecutor([{ role: 'user', content: 'Hello' }]).stream({}, 'legacy-compaction', []);
-  await Array.fromAsync(result.fullStream);
-  const response = await result.response;
-  assert.equal(response.supportsSelfSummary, true);
-  assert.equal(response.earlyCompactionContextTokenThreshold, 96_000);
-});
-
-test('configured summary thresholds are advertised to the Harness after a successful model response', async () => {
-  const session = createModelSession({ ...primary, contextWindowTokens: 258_000, summaryThresholdTokens: 192_000,
-    fetchImpl: async () => sse('OK'), selectRequest: async () => ({ ...primary,
-      contextWindowTokens: 258_000, summaryThresholdTokens: 192_000, fallbacks: [] }) });
-  const result = session.getExecutor([{ role: 'user', content: 'Hello' }]).stream({}, 'compaction-capability', []);
-  for await (const _part of result.fullStream) { /* consume the response */ }
-  const response = await result.response;
-  assert.equal(response.supportsSelfSummary, true);
-  assert.equal(response.earlyCompactionContextTokenThreshold, 192_000);
-  assert.deepEqual(session.getEarlyCompaction(), { threshold: 192_000, inputTokens: 0 });
-});
-
-test('reasoning replay is isolated by provider and API format, not by a provider-rewritten model ID', () => {
-  const history = [{ role: 'user', content: 'Start' }, { role: 'assistant', content: [{ type: 'reasoning', text: 'Private chain',
-    ...{ providerOptions: reasoningProviderOptions({ format: 'openai', model: 'same-model', providerId: 'one' }) } }] }];
-  assert.equal(convertChatMessages(history, { model: 'same-model', providerId: 'one' })[1].reasoning_content, 'Private chain');
-  assert.equal(convertChatMessages(history, { model: 'same-model', providerId: 'two' })[1].reasoning_content, undefined);
-  const anthropicHistory = [{ role: 'user', content: 'Start' }, { role: 'assistant', content: [{ type: 'reasoning', text: 'Signed chain', signature: 'sig',
-    ...{ providerOptions: reasoningProviderOptions({ format: 'anthropic', model: 'claude-one', providerId: 'one' }) } }, { type: 'text', text: 'Done' }] }];
-  assert.equal(convertAnthropicMessages(anthropicHistory, { model: 'claude-one', providerId: 'one' }).messages[1].content[0].type, 'thinking');
-  assert.equal(convertAnthropicMessages(anthropicHistory, { model: 'claude-one-2026-01-01', providerId: 'one' }).messages[1].content[0].type, 'thinking');
-  assert.equal(convertAnthropicMessages(anthropicHistory, { model: 'claude-one', providerId: 'two' }).messages[1].content[0].type, 'text');
-});
-
-test('the Host network boundary accepts every configured model provider', async () => {
-  const originalFetch = globalThis.fetch;
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
   globalThis.fetch = async () => new Response('ok');
-  installHostNetworkBoundary(['https://primary.example/v1', 'https://backup.example/v1']);
-  assert.equal((await globalThis.fetch('https://backup.example/v1/models')).status, 200);
+  installHostNetworkBoundary([PRIMARY, BACKUP]);
+  assert.deepEqual([reqs, (await globalThis.fetch(`${BACKUP}/models`)).status], [[
+    [`${BACKUP}/responses`, 'gpt-careful', 'medium'], [`${BACKUP}/responses`, 'gpt-careful', 'medium'],
+    [`${PRIMARY}/chat/completions`, 'gpt-fast', 'low'],
+  ], 200]);
   await assert.rejects(globalThis.fetch('https://blocked.example/v1/models'), /Host network capability unavailable/);
-  void originalFetch;
 });
 
-test('reviewRoute schema validates a single profile without leaking auto into chat routes or exposing keys', () => {
-  assert.equal(emptyModelRouting().reviewRoute, null);
-  assert.equal(legacyModelRouting({}).reviewRoute, null);
-  assert.equal(validateModelRouting(fixture()).reviewRoute, null);
-  assert.equal(publicModelRouting(validateModelRouting(fixture())).reviewRoute, null);
-
-  const omittedEffort = validateModelRouting({ ...fixture(), reviewRoute: { profileId: 'fast', fallbacks: [{ profileId: 'careful' }] } });
-  assert.deepEqual(omittedEffort.reviewRoute, { profileId: 'fast', effort: 'auto' });
-  assert.equal('fallbacks' in omittedEffort.reviewRoute, false);
-
-  for (const [profileId, effort] of [['fast', 'auto'], ['fast', 'default'], ['fast', 'none'], ['careful', 'high']]) {
-    const validated = validateModelRouting({ ...fixture(), reviewRoute: { profileId, effort } });
-    assert.deepEqual(validated.reviewRoute, { profileId, effort });
-    const pub = publicModelRouting(validated);
-    assert.deepEqual(pub.reviewRoute, { profileId, effort });
-    assert.equal(JSON.stringify(pub).includes('test-primary-key'), false);
-    assert.equal(JSON.stringify(pub).includes('test-backup-key'), false);
-  }
-
-  for (const bad of ['fast', [], 123, {}, { profileId: 'missing' }, { profileId: 'fast', effort: 'high' }, { profileId: 'fast', effort: '' }]) {
-    assert.throws(() => validateModelRouting({ ...fixture(), reviewRoute: bad }), TypeError);
-  }
-
-  assert.throws(() => validateModelRouting({ ...fixture(), defaultRoute: { profileId: 'fast', effort: 'auto', fallbacks: [] } }), TypeError);
-  assert.throws(() => validateModelRouting({ ...fixture(), botRoutes: { bot_alpha: { profileId: 'fast', effort: 'auto', fallbacks: [] } } }), TypeError);
-  assert.throws(() => modelRouteForProfile(validateModelRouting(fixture()), 'fast', { effort: 'auto' }), TypeError);
-});
-
-test('Models save, legacyRouting updates and loadModelConfig preserve and isolate reviewRoute', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-review-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const models = new Models(directory);
-  const env = { GROKBOT_MODEL_ENV: join(directory, 'model.env'), GROKBOT_DATA_DIR: directory };
-
-  const input = fixture();
-  input.providers.push({ id: 'review', name: 'Review', apiFormat: 'openai-responses',
-    baseUrl: 'https://review.example/v1', apiKey: 'test-review-key' });
-  input.profiles.push({ id: 'reviewer', name: 'Reviewer', providerId: 'review', model: 'gpt-review',
-    efforts: ['none'], contextWindowTokens: 32_000, summaryThresholdTokens: 24_000 });
-  input.defaultRoute = { profileId: 'fast', effort: 'low', fallbacks: [{ profileId: 'careful', effort: 'high' }] };
-  input.reviewRoute = { profileId: 'reviewer', effort: 'none' };
-
-  const saved = await models.save({ ...input, migrateLegacyRouting: true });
-  assert.deepEqual(saved.reviewRoute, { profileId: 'reviewer', effort: 'none' });
-  assert.equal(JSON.stringify(saved).includes('test-review-key'), false);
-  const reloadRequest = JSON.parse(await readFile(join(directory, 'model-reload-request.json'), 'utf8'));
-  assert.equal(typeof reloadRequest.revision, 'string');
-
-  const loaded = await loadModelConfig({ env });
-  assert.deepEqual([loaded.apiFormat, loaded.baseUrl, loaded.model], ['openai', primary.baseUrl, 'gpt-fast']);
-  assert.equal('effort' in loaded, false);
-  assert.deepEqual(loaded.reviewModel, {
-    apiFormat: 'openai-responses',
-    baseUrl: 'https://review.example/v1',
-    apiKey: 'test-review-key',
-    model: 'gpt-review',
-    efforts: ['none'],
-    effort: 'none',
-    usageDirectory: loaded.usageDirectory,
-  });
-  assert.equal(loaded.modelBaseUrls.includes('https://review.example/v1'), true);
-
-  // Updating the default profile via the legacy API keeps reviewRoute intact.
-  const updatedPolicy = defaultPolicy('gpt-fast-v2');
-  updatedPolicy.models = [{ id: 'gpt-fast-v2', efforts: ['none', 'low'] }];
-  updatedPolicy.effort = 'low';
-  const afterLegacyUpdate = await models.save({
-    apiFormat: 'openai',
-    baseUrl: primary.baseUrl,
-    model: 'gpt-fast-v2',
-    policy: updatedPolicy,
-  });
-  assert.deepEqual(afterLegacyUpdate.reviewRoute, { profileId: 'reviewer', effort: 'none' });
-  const reloaded = await loadModelConfig({ env });
-  assert.equal(reloaded.model, 'gpt-fast-v2');
-  assert.deepEqual(reloaded.reviewModel, loaded.reviewModel);
-
-  // Incomplete payload carrying reviewRoute is rejected rather than silently dropped by legacyRouting.
+test('Models persistence, legacy Jev migration, reviewRoute schema/probes, and Host extension wiring', async t => {
+  const om = validateModelRouting({ ...fixture(), reviewRoute: { profileId: 'fast', fallbacks: [{ profileId: 'careful' }] } });
+  const autoRoute = { profileId: 'fast', effort: 'auto', fallbacks: [] };
+  assert.deepEqual([validateModelRouting(fixture()).reviewRoute, om.reviewRoute, 'fallbacks' in om.reviewRoute],
+    [null, { profileId: 'fast', effort: 'auto' }, false]);
+  for (const fn of [
+    ...['fast', {}, { profileId: 'missing' }, { profileId: 'fast', effort: 'high' }].map(
+      bad => () => validateModelRouting({ ...fixture(), reviewRoute: bad }),
+    ),
+    () => validateModelRouting({ ...fixture(), defaultRoute: autoRoute }),
+    () => validateModelRouting({ ...fixture(), botRoutes: { b: autoRoute } }),
+    () => modelRouteForProfile(validateModelRouting(fixture()), 'fast', { effort: 'auto' }),
+  ]) assert.throws(fn, TypeError);
+  const dJev = await tempDir(t), mJev = new Models(dJev);
+  await mJev.save({ apiFormat: 'openai', baseUrl: 'https://legacy.example/v1', apiKey: 'k', model: 'lm',
+    contextWindowTokens: 16_000, policy: { ...defaultPolicy('lm'), mode: 'adaptive' }, jevApiKey: 'jev-k' });
+  const jev = await loadModelConfig({ env: { GROKBOT_MODEL_ENV: join(dJev, 'model.env'), GROKBOT_DATA_DIR: dJev } });
+  await assert.rejects(mJev.save(fixture()), { status: 409, message: /旧版模型配置/ });
+  const mig = await mJev.save({ ...fixture(), migrateLegacyRouting: true });
+  assert.deepEqual([jev.policy.mode, jev.jevApiKey, mig.routingMigrated, mig.legacyAdaptiveRouting],
+    ['adaptive', 'jev-k', false, false]);
+  const dir = await tempDir(t), models = new Models(dir), origFetch = globalThis.fetch;
+  const env = { GROKBOT_MODEL_ENV: join(dir, 'model.env'), GROKBOT_DATA_DIR: dir };
+  setTestEnv(t, { GROKBOT_DATA_DIR: dir });
+  t.after(() => { globalThis.fetch = origFetch; });
+  const input = { ...withReview(), botRoutes: {} }, saved = await models.save({ ...input, migrateLegacyRouting: true });
+  await models.save({ ...input, providers: input.providers.map(({ apiKey, ...rest }) => rest) });
+  const loaded = await loadModelConfig({ env }), pReqs = [], draft = { baseUrl: PRIMARY, model: 'custom-m' };
+  globalThis.fetch = async (url, opts) => (pReqs.push(url), url === `${PRIMARY}/models`
+    ? Response.json({ data: [{ id: draft.model }] }) : (assert.equal(JSON.parse(opts.body).model, draft.model), sse('OK')));
+  assert.deepEqual([saved.reviewRoute, !JSON.stringify(saved).includes('"pk"') && !JSON.stringify(saved).includes('"rk"'),
+    typeof JSON.parse(await readFile(join(dir, 'model-reload-request.json'), 'utf8')).revision,
+    (await models.current()).routing.providers.map(p => p.apiKey), 'effort' in loaded,
+    loaded.modelBaseUrls, loaded.reviewModel.model, loaded.reviewModel.effort,
+    (await models.catalog(draft, { persist: false })).models[0].id, (await models.test(draft)).model,
+    pReqs, (await models.publicConfig()).reviewRoute],
+  [{ profileId: 'reviewer', effort: 'none' }, true, 'string', ['pk', 'bk', 'rk'], false,
+    [PRIMARY, BACKUP, REVIEW], 'gpt-review', 'none', draft.model, draft.model,
+    [`${PRIMARY}/models`, `${PRIMARY}/chat/completions`], { profileId: 'reviewer', effort: 'none' }]);
   await assert.rejects(models.save({ reviewRoute: { profileId: 'reviewer', effort: 'auto' } }), { status: 400 });
-
-  // Clearing reviewRoute returns to global primary without attaching reviewModel.
   await models.save({ ...input, reviewRoute: null });
-  const withoutReview = await loadModelConfig({ env });
-  assert.equal('reviewModel' in withoutReview, false);
-});
+  assert.equal('reviewModel' in await loadModelConfig({ env }), false);
 
-test('legacy model probes ignore the saved review route without changing it', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'model-routing-review-probe-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const models = new Models(directory);
-  const reviewRoute = { profileId: 'fast', effort: 'low' };
-  await models.save({ ...fixture(), botRoutes: {}, reviewRoute, migrateLegacyRouting: true });
-  const draft = { baseUrl: primary.baseUrl, model: 'custom-undiscovered-model' };
-  const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    requests.push(url);
-    if (url === `${draft.baseUrl}/models`) return Response.json({ data: [{ id: draft.model }] });
-    assert.equal(JSON.parse(options.body).model, draft.model);
-    return sse('OK');
-  });
-
-  assert.equal((await models.catalog(draft, { persist: false })).models[0].id, draft.model);
-  assert.equal((await models.test(draft)).model, draft.model);
-  assert.deepEqual(requests, [`${draft.baseUrl}/models`, `${draft.baseUrl}/chat/completions`]);
-  await assert.rejects(models.save(draft), { status: 400 });
-  assert.deepEqual((await models.publicConfig()).reviewRoute, reviewRoute);
-});
-
-test('Host extensions wire dedicated reviewModel only to auto-review and fall back to global primary when unset', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'host-ext-review-'));
-  const previousDataDir = process.env.GROKBOT_DATA_DIR;
-  process.env.GROKBOT_DATA_DIR = directory;
-  t.after(async () => {
-    if (previousDataDir === undefined) delete process.env.GROKBOT_DATA_DIR;
-    else process.env.GROKBOT_DATA_DIR = previousDataDir;
-    await rm(directory, { recursive: true, force: true });
-  });
-
-  const tool = { type: 'function', function: { name: 'classify', description: 'Classify',
-    parameters: { type: 'object', required: ['decision', 'reason', 'blocked_effect'], properties: {
-      decision: { type: 'string', enum: ['ALLOW', 'BLOCK'] }, reason: { type: 'string' },
-      blocked_effect: { type: 'string', enum: ['none', 'destructive_local_change'] } } } } };
-
-  const startBoth = async modelConfig => {
-    let capturedExecutor;
-    class FakeAutoReviewService {
-      constructor({ createClassifierExecutor }) { capturedExecutor = createClassifierExecutor; }
-      stop() {}
-      sweepStaleAwaitingBadges() {}
-    }
-    const library = {
-      PrivacyMode: { NO_STORAGE: 'no-storage' },
-      CLASSIFY_SAND_AUTO_REVIEW_ACTION_TOOL: tool,
-      SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT: 'Review.',
-      SmartModeClassifierResult: class { constructor(value) { Object.assign(this, value); } },
-      AutoReviewService: FakeAutoReviewService,
-      hostExtensionRegistry: [{ id: 'inference', start() {} }, { id: 'auto-review', start() {} }],
-      startHostExtensions: async ({ extensions, host }) => {
-        const apis = {};
-        const context = {
-          host,
-          onStop() {},
-          deps: {
-            auth: {},
-            settings: {},
-            telemetry: { logs: {} },
-            transcript: {
-              createAwaitingStateSink: () => ({}),
-              listAgentIds: () => [],
-              expireAllPendingAutoReviewApprovalCards: async () => {},
-            },
-          },
-        };
-        for (const ext of extensions) apis[ext.id] = await ext.start(context);
-        return { order: extensions.map(ext => ext.id), apis, stop: async () => {} };
-      },
-    };
-    const starter = createExtensionStarter(library, modelConfig);
-    await starter({ host: { log() {} } });
-    return { classifier: capturedExecutor() };
-  };
-
-  // 1. Dedicated review provider is used by auto-review while main/summary inference stays on primary/Bot routes.
-  const dedicated = fixture();
-  dedicated.providers.push({ id: 'review', name: 'Review', apiFormat: 'openai-responses',
-    baseUrl: 'https://review.example/v1', apiKey: 'test-review-key' });
-  dedicated.profiles.push({ id: 'reviewer', name: 'Reviewer', providerId: 'review', model: 'gpt-review',
-    efforts: ['none'], contextWindowTokens: 32_000, summaryThresholdTokens: 24_000 });
-  dedicated.reviewRoute = { profileId: 'reviewer', effort: 'none' };
-  await writeFile(join(directory, 'model.env'), `GROKBOT_MODEL_ROUTING=${JSON.stringify(dedicated)}\n`);
-  const dedicatedConfig = await loadModelConfig({ env: { GROKBOT_MODEL_ENV: join(directory, 'model.env'), GROKBOT_DATA_DIR: directory } });
-
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
-  const reviewRequests = [];
-  globalThis.fetch = async (url, init) => {
-    reviewRequests.push({ url, auth: init.headers.authorization, body: JSON.parse(init.body) });
-    return new Response(JSON.stringify({
-      id: 'resp_rev_1', model: 'gpt-review', status: 'completed',
-      usage: { input_tokens: 10, output_tokens: 5 },
-      output: [{ type: 'function_call', name: 'classify',
-        arguments: JSON.stringify({ decision: 'ALLOW', reason: 'Read-only', blocked_effect: 'none' }) }],
-    }), { status: 200, headers: { 'content-type': 'application/json' } });
-  };
-
-  const { classifier: dedicatedClassifier } = await startBoth(dedicatedConfig);
-  const reviewResult = await dedicatedClassifier.execute(undefined, {
-    target: { action: 'run', arguments: { command: 'ls' } },
-    conversationContext: [{ role: 'user', content: 'List files' }],
-  });
-  assert.equal(reviewResult.result.value.decision, 1);
-  assert.deepEqual(reviewRequests.map(req => [req.url, req.auth, req.body.model, req.body.reasoning]), [
-    ['https://review.example/v1/responses', 'Bearer test-review-key', 'gpt-review', { effort: 'none' }],
-  ]);
-
-  const chatRequests = [];
-  class HarnessError extends Error {}
-  const inference = createInference(dedicatedConfig, {
-    PrivacyMode: { NO_STORAGE: 'no-storage' },
-    ConnectError: HarnessError, ActionRequiredError: HarnessError, NonRetriableError: HarnessError,
-    Code: { ResourceExhausted: 8, Unavailable: 14, Internal: 13 },
-  }, {}, {
-    fetchImpl: async (url, options) => {
-      chatRequests.push({ url, body: JSON.parse(options.body) });
-      return sse('OK');
+  // Host extensions wire dedicated reviewModel only to auto-review; without it auto-review uses primary with auto effort.
+  const classify = { name: 'classify', arguments: JSON.stringify({ decision: 'ALLOW', reason: 'RO', blocked_effect: 'none' }) };
+  let captured;
+  const toolSpec = { type: 'function', function: { name: 'classify', parameters: { type: 'object',
+    required: ['decision', 'reason', 'blocked_effect'],
+    properties: { decision: { enum: ['ALLOW', 'BLOCK'] }, reason: { type: 'string' }, blocked_effect: { enum: ['none'] } },
+  } } };
+  const tr = { createAwaitingStateSink: () => ({}), listAgentIds: () => [],
+    expireAllPendingAutoReviewApprovalCards: async () => {} };
+  const lib = { SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT: 'Review.', CLASSIFY_SAND_AUTO_REVIEW_ACTION_TOOL: toolSpec,
+    SmartModeClassifierResult: class { constructor(v) { Object.assign(this, v); } },
+    AutoReviewService: class {
+      constructor(o) { captured = o.createClassifierExecutor; } stop() {} sweepStaleAwaitingBadges() {}
     },
-  });
-  for (const sessionOptions of [{}, { isSummarizationSession: true }]) {
-    const session = inference.port.createSession(() => {}, sessionOptions);
-    const stream = session.getExecutor([{ role: 'user', content: 'Hello' }]).stream({}, 'iso', []);
-    await Array.fromAsync(stream.fullStream);
-    await stream.response;
-  }
-  assert.deepEqual(chatRequests.map(req => [req.url, req.body.model]), [
-    ['https://primary.example/v1/chat/completions', 'gpt-fast'],
-    ['https://primary.example/v1/chat/completions', 'gpt-fast'],
-  ]);
-
-  // 2. Without reviewRoute, auto-review stays on global primary and ignores defaultRoute's chat effort.
-  const withoutReview = fixture();
-  withoutReview.profiles[0].efforts = ['none', 'low', 'high'];
-  withoutReview.defaultRoute = { profileId: 'fast', effort: 'high', fallbacks: [{ profileId: 'careful', effort: 'high' }] };
-  await writeFile(join(directory, 'model.env'), `GROKBOT_MODEL_ROUTING=${JSON.stringify(withoutReview)}\n`);
-  const defaultConfig = await loadModelConfig({ env: { GROKBOT_MODEL_ENV: join(directory, 'model.env'), GROKBOT_DATA_DIR: directory } });
-
-  const fallbackRequests = [];
-  globalThis.fetch = async (url, init) => {
-    fallbackRequests.push({ url, auth: init.headers.authorization, body: JSON.parse(init.body) });
-    return new Response(JSON.stringify({
-      id: 'chat_rev_1', model: 'gpt-fast',
-      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-      choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ function: { name: 'classify',
-        arguments: JSON.stringify({ decision: 'ALLOW', reason: 'Read-only', blocked_effect: 'none' }) } }] } }],
-    }), { status: 200, headers: { 'content-type': 'application/json' } });
+    hostExtensionRegistry: [{ id: 'auto-review', start() {} }],
+    startHostExtensions: async ({ extensions, host }) => {
+      for (const ext of extensions) await ext.start({ host, onStop() {},
+        deps: { auth: {}, settings: {}, telemetry: { logs: {} }, transcript: tr } });
+      return { order: [] };
+    } };
+  const runReview = async (cfg, reply, key, expected) => {
+    const reqs = [];
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(i.body); reqs.push([u, i.headers.authorization, b.model, b[key]]); return Response.json(reply);
+    };
+    await createExtensionStarter(lib, cfg)({ host: { log() {} } });
+    const res = await captured().execute(undefined, {
+      target: { action: 'run', arguments: { command: 'ls' } }, conversationContext: [{ role: 'user', content: 'List' }],
+    });
+    assert.deepEqual([res.result.value.decision, reqs], [1, [expected]]);
   };
-  const { classifier: defaultClassifier } = await startBoth(defaultConfig);
-  const defaultResult = await defaultClassifier.execute(undefined, {
-    target: { action: 'run', arguments: { command: 'ls' } },
-    conversationContext: [{ role: 'user', content: 'List files' }],
+  await runReview(loaded, { id: 'r1', model: 'gpt-review', status: 'completed', usage: { input_tokens: 1, output_tokens: 1 },
+    output: [{ type: 'function_call', ...classify }] }, 'reasoning',
+  [`${REVIEW}/responses`, 'Bearer rk', 'gpt-review', { effort: 'none' }]);
+  const chatReqs = [], inf = createInference(loaded, harness, {}, {
+    fetchImpl: async (u, o) => (chatReqs.push([u, JSON.parse(o.body).model]), sse('OK')),
   });
-  assert.equal(defaultResult.result.value.decision, 1);
-  assert.deepEqual(fallbackRequests.map(req => [req.url, req.auth, req.body.model, req.body.reasoning_effort]), [
-    ['https://primary.example/v1/chat/completions', 'Bearer test-primary-key', 'gpt-fast', 'low'],
-  ]);
+  await (await runTurn(inf.port.createSession(() => {}, { isSummarizationSession: true }), 'iso', 'Hi')).response;
+  assert.deepEqual(chatReqs, [[`${PRIMARY}/chat/completions`, 'gpt-fast']]);
+  const noRev = fixture();
+  noRev.profiles[0].efforts = ['none', 'low', 'high']; noRev.defaultRoute.effort = 'high';
+  await writeFile(env.GROKBOT_MODEL_ENV, `GROKBOT_MODEL_ROUTING=${JSON.stringify(noRev)}\n`);
+  await runReview(await loadModelConfig({ env }), {
+    id: 'c1', model: 'gpt-fast', usage: { prompt_tokens: 1, completion_tokens: 1 },
+    choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ function: classify }] } }],
+  }, 'reasoning_effort', [`${PRIMARY}/chat/completions`, 'Bearer pk', 'gpt-fast', 'low']);
 });

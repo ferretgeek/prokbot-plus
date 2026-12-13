@@ -1,2067 +1,517 @@
-import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import http from "node:http";
-import net from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import test from 'node:test';
+import { fullServerDeps, hasMcp as dependencies, startAdminHost, startServer, tempDir } from './fixtures.mjs';
 import {
-  assertUrlAllowed,
-  createSafeFetch,
-  isAllowedIp,
-  isLanOrLoopbackIp,
-  isPublicIp,
-  resolvePolicyForMcpUrl,
-} from "../server/connectors-net.mjs";
-import {
-  ConnectorStore,
-  rawConnectorUrl,
-  validateConnector,
-} from "../server/connectors-store.mjs";
-import { validatePlugin } from "../server/plugin-package.mjs";
-import { HttpError } from "../server/security.mjs";
+  assertUrlAllowed, createSafeFetch, isAllowedIp, isLanOrLoopbackIp, isPublicIp, resolvePolicyForMcpUrl,
+} from '../server/connectors-net.mjs';
+import { ConnectorStore, rawConnectorUrl, validateConnector } from '../server/connectors-store.mjs';
+import { validatePlugin } from '../server/plugin-package.mjs';
+import { HttpError } from '../server/security.mjs';
 
-const dependencies = existsSync(
-  new URL(
-    "../server/node_modules/@modelcontextprotocol/sdk/package.json",
-    import.meta.url,
-  ),
-);
-const fullServerDeps =
-  dependencies &&
-  existsSync(new URL("../server/node_modules/ws/package.json", import.meta.url));
+const imp = p => (dependencies ? import(p) : {});
+const { discoverRemoteMcpOAuth, probeRemoteMcp, registerDynamicClient } = await imp('../server/connectors-discovery.mjs');
+const { ConnectorOAuth } = await imp('../server/connectors-oauth.mjs');
+const { Connectors } = await imp('../server/connectors.mjs');
+const { Plugins } = await imp('../server/plugins.mjs');
+const { Skills } = await imp('../server/skills.mjs');
+const { Applications, BUILDER_ID } = await imp('../server/applications.mjs');
 
-const {
-  discoverRemoteMcpOAuth,
-  probeRemoteMcp,
-  registerDynamicClient,
-} = dependencies ? await import("../server/connectors-discovery.mjs") : {};
-const { ConnectorOAuth } = dependencies
-  ? await import("../server/connectors-oauth.mjs")
-  : {};
-const { Connectors } = dependencies
-  ? await import("../server/connectors.mjs")
-  : {};
-const { Plugins } = dependencies ? await import("../server/plugins.mjs") : {};
-const { Skills } = dependencies ? await import("../server/skills.mjs") : {};
-const { Applications, BUILDER_ID } = dependencies
-  ? await import("../server/applications.mjs")
-  : {};
+const readBody = async req => { let s = ''; for await (const c of req) s += c; return s; };
+const sendJson = (res, status, payload, headers = {}) =>
+  res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(payload));
+const toAddr = ip => ({ address: ip, family: ip.includes(':') ? 6 : 4 });
+const makeRemotePkg = (id, url, auth) => ({
+  schemaVersion: 1, kind: 'grokbot-app', id, version: '1.0.0', name: id, description: 'd',
+  runtime: { kind: 'remote-mcp', url, transport: 'streamable-http', auth }, files: [],
+});
 
-async function tempDir(t) {
-  const dir = await mkdtemp(join(tmpdir(), "prokbot-oauth-discovery-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-async function startServer(t, handler) {
-  const server = http.createServer(handler);
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const { port } = server.address();
-  return { server, port, origin: `http://127.0.0.1:${port}` };
-}
-
-async function readBody(req) {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-/**
- * Pure offline 127.0.0.1 mock MCP + RFC 9728 + RFC 8414 + RFC 7591 + Token server.
- */
-async function startMockOAuthMcpServer(t, options = {}) {
-  const state = {
-    registerCalls: 0,
-    tokenCalls: [],
-    registeredClients: new Map(),
-    mcpCalls: 0,
-  };
-  let clientSeq = 0;
-
-  const { server, port, origin } = await startServer(t, async (req, res) => {
-    const url = new URL(req.url, origin);
-    const path = url.pathname;
-    const body = await readBody(req);
-    const mcpPath = options.mcpPath ?? "/mcp";
-    const issuerBase = options.issuerOverride ?? origin;
-    const prmPath =
-      options.prmPath ??
-      (mcpPath === "/"
-        ? "/.well-known/oauth-protected-resource"
-        : `/.well-known/oauth-protected-resource${mcpPath}`);
-    const asPath = options.asPath ?? "/.well-known/oauth-authorization-server";
-
-    if (options.redirectPath && path === options.redirectPath) {
-      res.writeHead(302, { location: `${origin}/redirected` });
-      res.end();
-      return;
+/** Offline 127.0.0.1 mock MCP + RFC 9728 + RFC 8414/OIDC + RFC 7591 + Token server. */
+async function startMockOAuthMcpServer(t, initialOpts = {}) {
+  const opts = { ...initialOpts };
+  const state = { registerCalls: 0, regMethods: [], tokenCalls: [], clients: new Map() };
+  const { origin } = await startServer(t, async (req, res) => {
+    const mcpPath = opts.mcpPath ?? '/mcp';
+    const prmPath = opts.prmPath ?? `/.well-known/oauth-protected-resource${mcpPath === '/' ? '' : mcpPath}`;
+    const [path, body] = [new URL(req.url, origin).pathname, await readBody(req)];
+    if (opts.redirectPath === path || (opts.oidcFallback
+      && (path === '/.well-known/oauth-protected-resource/mcp' || path === '/.well-known/oauth-authorization-server'))) {
+      return res.writeHead(302, { location: `${origin}/redir` }).end();
     }
-
     if (path === mcpPath) {
-      state.mcpCalls++;
-      if (options.mcpStatus === 200) {
-        if (options.sseKeepOpen) {
-          res.writeHead(200, { "content-type": "text/event-stream" });
-          res.write(": connected\n\n");
-          return;
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
-        return;
+      if (opts.mcpStatus === 200) {
+        return opts.sseKeepOpen
+          ? res.writeHead(200, { 'content-type': 'text/event-stream' }).write(': ok\n\n')
+          : sendJson(res, 200, { jsonrpc: '2.0', id: 1, result: {} });
       }
-      if (options.mcpStatus === 404 || options.mcpStatus === 410) {
-        res.writeHead(options.mcpStatus, { "content-type": "text/plain" });
-        res.end("Not found");
-        return;
-      }
-      const wwwAuthParts = [];
-      if (options.includeResourceMetadataHeader !== false) {
-        const rmUrl =
-          options.wwwAuthResourceMetadataUrl ?? `${origin}${prmPath}`;
-        wwwAuthParts.push(`resource_metadata="${rmUrl}"`);
-      }
-      if (options.wwwAuthScope) {
-        wwwAuthParts.push(`scope="${options.wwwAuthScope}"`);
-      }
-      const header =
-        wwwAuthParts.length > 0 ? `Bearer ${wwwAuthParts.join(", ")}` : "Bearer";
-      res.writeHead(401, {
-        "www-authenticate": header,
-        "content-type": "application/json",
+      if (opts.mcpStatus >= 400) return res.writeHead(opts.mcpStatus).end('Not found');
+      const hdr = [
+        opts.rmHeader !== false && `resource_metadata="${origin}${prmPath}"`, opts.wwwAuthScope && `scope="${opts.wwwAuthScope}"`,
+      ].filter(Boolean).join(', ');
+      return sendJson(res, 401, { error: 'unauthorized' }, { 'www-authenticate': hdr ? `Bearer ${hdr}` : 'Bearer' });
+    }
+    if ((path === prmPath || (opts.oidcFallback && path === '/.well-known/oauth-protected-resource')) && opts.prm !== false) {
+      const extra = typeof opts.prm === 'function' ? opts.prm(origin) : opts.prm;
+      return sendJson(res, 200, { resource: origin + mcpPath, authorization_servers: [origin], ...extra });
+    }
+    const isOidc = opts.oidcFallback && path === '/.well-known/openid-configuration';
+    if ((isOidc || path === '/.well-known/oauth-authorization-server') && opts.as !== false) {
+      const extra = typeof opts.as === 'function' ? opts.as(origin) : opts.as;
+      const meta = isOidc
+        ? { jwks_uri: `${origin}/jwks`, subject_types_supported: ['public'],
+          id_token_signing_alg_values_supported: ['RS256'], authorization_response_iss_parameter_supported: true }
+        : { token_endpoint_auth_methods_supported: ['none'], registration_endpoint: `${origin}/register` };
+      return sendJson(res, 200, {
+        issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`,
+        response_types_supported: ['code'], code_challenge_methods_supported: ['S256'], ...meta, ...extra,
       });
-      res.end(JSON.stringify({ error: "unauthorized" }));
-      return;
     }
-
-    if (path === prmPath && options.servePrm !== false) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          resource: options.prmResourceFromOrigin?.(origin) ?? options.prmResource ?? `${origin}${mcpPath}`,
-          authorization_servers: options.prmAuthServers ?? [issuerBase],
-          ...(options.prmScopes ? { scopes_supported: options.prmScopes } : {}),
-        }),
-      );
-      return;
-    }
-
-    if (path === asPath && options.serveAs !== false) {
-      const authMethods = options.tokenEndpointAuthMethods ?? ["none"];
-      const payload = {
-        issuer: options.asIssuerFromBase?.(issuerBase) ?? options.asIssuer ?? issuerBase,
-        authorization_endpoint: options.authorizationEndpoint ?? `${origin}/authorize`,
-        token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
-        response_types_supported: options.responseTypesSupported ?? ["code"],
-        token_endpoint_auth_methods_supported: authMethods,
-        ...(options.omitPkce
-          ? {}
-          : {
-              code_challenge_methods_supported:
-                options.codeChallengeMethods ?? ["S256"],
-            }),
-        ...(options.supportsDcr !== false
-          ? {
-              registration_endpoint:
-                options.registrationEndpoint ?? `${origin}/register`,
-            }
-          : {}),
-        ...(options.issParamSupported !== undefined
-          ? {
-              authorization_response_iss_parameter_supported:
-                options.issParamSupported,
-            }
-          : {}),
-      };
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(payload));
-      return;
-    }
-
-    if (path === "/register" && req.method === "POST") {
+    if (path === '/register' && req.method === 'POST') {
       state.registerCalls++;
-      const reqJson = JSON.parse(body || "{}");
-      if (options.rejectNonHttpsNonLoopbackRedirect) {
-        const bad = (reqJson.redirect_uris ?? []).some((u) => {
-          const parsed = new URL(u);
-          return (
-            parsed.protocol === "http:" &&
-            !["127.0.0.1", "localhost", "::1"].includes(
-              parsed.hostname.replace(/^\[|\]$/g, ""),
-            )
-          );
-        });
-        if (bad) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              error: "invalid_redirect_uri",
-              error_description: "HTTPS or loopback redirect_uri required",
-            }),
-          );
-          return;
-        }
+      const reqJson = JSON.parse(body || '{}');
+      state.regMethods.push(reqJson.token_endpoint_auth_method);
+      if (opts.fallbackBasic && reqJson.token_endpoint_auth_method === 'none') {
+        return sendJson(res, 400, { error: 'invalid_client_metadata' });
       }
-      const id = options.clientIdPrefix
-        ? `${options.clientIdPrefix}-${++clientSeq}`
-        : `dcr-client-${++clientSeq}`;
-      const method =
-        options.registeredAuthMethod ??
-        reqJson.token_endpoint_auth_method ??
-        "none";
-      const secret =
-        method === "none"
-          ? undefined
-          : options.clientSecretValue ?? `sec:ret/+${clientSeq}`;
-      const record = {
-        client_id: id,
-        ...(secret ? { client_secret: secret } : {}),
-        redirect_uris: reqJson.redirect_uris,
-        token_endpoint_auth_method: method,
-        ...(options.clientSecretExpiresAt !== undefined
-          ? { client_secret_expires_at: options.clientSecretExpiresAt }
-          : {}),
+      const bad = u => {
+        const p = new URL(u);
+        return p.protocol === 'http:' && !['127.0.0.1', 'localhost', '::1'].includes(p.hostname.replace(/^\[|\]$/g, ''));
       };
-      state.registeredClients.set(id, record);
-      res.writeHead(201, { "content-type": "application/json" });
-      res.end(JSON.stringify(record));
-      return;
+      if (opts.strictRedirect && (reqJson.redirect_uris ?? []).some(bad)) {
+        return sendJson(res, 400, { error: 'invalid_redirect_uri' });
+      }
+      const id = `client+id-${state.registerCalls}`;
+      const method = opts.regAuthMethod ?? reqJson.token_endpoint_auth_method ?? 'none';
+      const rec = {
+        client_id: id, ...(method !== 'none' ? { client_secret: 'sec/ret+val=1' } : {}),
+        redirect_uris: reqJson.redirect_uris, token_endpoint_auth_method: method,
+      };
+      state.clients.set(id, rec);
+      return sendJson(res, 201, rec);
     }
-
-    if (path === "/token" && req.method === "POST") {
-      const form = new URLSearchParams(body);
-      const authHeader = req.headers.authorization ?? null;
-      state.tokenCalls.push({
-        grantType: form.get("grant_type"),
-        authorization: authHeader,
-        form: Object.fromEntries(form.entries()),
+    if (path === '/token' && req.method === 'POST') {
+      if (opts.tokenReply) {
+        const b = typeof opts.tokenReply.body === 'string' ? opts.tokenReply.body : JSON.stringify(opts.tokenReply.body);
+        return res.writeHead(opts.tokenReply.status, { 'content-type': 'application/json' }).end(b);
+      }
+      const [form, auth] = [new URLSearchParams(body), req.headers.authorization ?? null];
+      state.tokenCalls.push({ grantType: form.get('grant_type'), authorization: auth, form: Object.fromEntries(form) });
+      const id = auth?.startsWith('Basic ')
+        ? decodeURIComponent(Buffer.from(auth.slice(6), 'base64').toString('utf8').split(':')[0]) : form.get('client_id');
+      if (opts.rejectUnknown && !state.clients.has(id)) return sendJson(res, 401, { error: 'invalid_client' });
+      const n = state.tokenCalls.length;
+      return sendJson(res, 200, {
+        access_token: `access-tok-${n}`, refresh_token: `refresh-tok-${n}`, token_type: 'Bearer', expires_in: 3600,
       });
-
-      const requiredAuthMethod = options.requireTokenAuthMethod;
-      if (requiredAuthMethod === "client_secret_basic") {
-        if (
-          !authHeader?.startsWith("Basic ") ||
-          form.has("client_id") ||
-          form.has("client_secret")
-        ) {
-          res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_client" }));
-          return;
-        }
-        const decoded = Buffer.from(authHeader.slice(6), "base64").toString("utf8");
-        const colon = decoded.indexOf(":");
-        const cid = decodeURIComponent(decoded.slice(0, colon));
-        const csec = decodeURIComponent(decoded.slice(colon + 1));
-        const registered = state.registeredClients.get(cid);
-        if (!registered || registered.client_secret !== csec) {
-          res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_client" }));
-          return;
-        }
-      } else if (requiredAuthMethod === "client_secret_post") {
-        if (authHeader || !form.get("client_id") || !form.get("client_secret")) {
-          res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_client" }));
-          return;
-        }
-        const registered = state.registeredClients.get(form.get("client_id"));
-        if (!registered || registered.client_secret !== form.get("client_secret")) {
-          res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_client" }));
-          return;
-        }
-      } else if (requiredAuthMethod === "none") {
-        if (authHeader || !form.get("client_id") || form.has("client_secret")) {
-          res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_client" }));
-          return;
-        }
-      }
-
-      if (options.rejectUnknownClients && !state.registeredClients.has(form.get("client_id"))) {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_client" }));
-        return;
-      }
-
-      const seq = state.tokenCalls.length;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          access_token: `access-tok-${seq}`,
-          refresh_token: `refresh-tok-${seq}`,
-          token_type: "Bearer",
-          expires_in: 3600,
-        }),
-      );
-      return;
     }
-
-    res.writeHead(404, { "content-type": "text/plain" });
-    res.end("not found");
+    res.writeHead(404).end('not found');
   });
-
-  return {
-    server,
-    port,
-    origin,
-    mcpUrl: `${origin}${options.mcpPath ?? "/mcp"}`,
-    state,
-  };
+  const set = (next = {}) => { for (const k of Object.keys(opts)) delete opts[k]; Object.assign(opts, next); };
+  return { origin, get mcpUrl() { return origin + (opts.mcpPath ?? '/mcp'); }, state, opts, set };
 }
 
-// ============================================================================
-// 1. Pure IP classification, store validation, and package validation (no SDK)
-// ============================================================================
-
-test("IP classification handles all IPv4, IPv6, IPv4-mapped, NAT64, link-local, and cloud metadata ranges", () => {
-  const publicIps = [
-    "1.1.1.1",
-    "8.8.8.8",
-    "93.184.216.34",
-    "100.63.255.254",
-    "100.128.0.1",
-    "172.15.255.255",
-    "172.32.0.1",
-    "2606:4700:4700::1111",
-    "2001:4860:4860::8888",
-    // fake-ip proxies (Clash / mihomo) answer DNS from 198.18.0.0/15 and forward by name.
-    "198.18.0.1",
-    "198.19.255.254",
-    // DNS64 on IPv6-only networks wraps public IPv4 addresses.
-    "64:ff9b::93.184.216.34",
-  ];
-  for (const ip of publicIps) {
-    assert.equal(isPublicIp(ip), true, `expected public: ${ip}`);
-    assert.equal(isLanOrLoopbackIp(ip), false, `expected not lan: ${ip}`);
-    assert.equal(isAllowedIp(ip, "public-only"), true, `public-only: ${ip}`);
-    assert.equal(isAllowedIp(ip, "allow-lan"), true, `allow-lan: ${ip}`);
-  }
-
-  const lanOrLoopbackIps = [
-    "10.0.0.1",
-    "100.64.0.1",
-    "100.127.255.254",
-    "127.0.0.1",
-    "127.1.2.3",
-    "172.16.0.1",
-    "172.31.255.254",
-    "192.168.1.1",
-    "::1",
-    "fc00::1",
-    "fd12:3456:789a::1",
-    "::ffff:127.0.0.1",
-    "0:0:0:0:0:ffff:7f00:1",
-    "0000:0000:0000:0000:0000:ffff:10.0.0.1",
-    "::ffff:192.168.1.20",
-  ];
-  for (const ip of lanOrLoopbackIps) {
-    assert.equal(isPublicIp(ip), false, `expected not public: ${ip}`);
-    assert.equal(isLanOrLoopbackIp(ip), true, `expected lan: ${ip}`);
-    assert.equal(isAllowedIp(ip, "public-only"), false, `public-only: ${ip}`);
-    assert.equal(isAllowedIp(ip, "allow-lan"), true, `allow-lan: ${ip}`);
-  }
-
-  const alwaysBlockedIps = [
-    "0.0.0.0",
-    "0.1.2.3",
-    "169.254.169.254",
-    "169.254.1.5",
-    "100.100.100.200",
-    "192.0.0.1",
-    "192.0.2.1",
-    "198.51.100.1",
-    "203.0.113.1",
-    "224.0.0.1",
-    "239.255.255.250",
-    "240.0.0.1",
-    "255.255.255.255",
-    "::",
-    "fe80::1",
-    "febf::1",
-    "ff02::1",
-    "2001:db8::1",
-    "fd00:ec2::254",
-    "::ffff:169.254.169.254",
-    "0:0:0:0:0:ffff:a9fe:a9fe",
-    "::ffff:100.100.100.200",
-    "::ffff:93.184.216.34",
-    "64:ff9b::127.0.0.1",
-    "64:ff9b:1::1",
-    "64:ff9b::10.0.0.1",
-    "168.63.129.16",
-    "2002:c0a8:101::1",
-    "2001:0:4136:e378::1",
-  ];
-  for (const ip of alwaysBlockedIps) {
-    assert.equal(isPublicIp(ip), false, `expected blocked public: ${ip}`);
-    assert.equal(isLanOrLoopbackIp(ip), false, `expected blocked lan: ${ip}`);
-    assert.equal(isAllowedIp(ip, "public-only"), false, `public-only: ${ip}`);
-    assert.equal(isAllowedIp(ip, "allow-lan"), false, `allow-lan: ${ip}`);
-  }
-});
-
-test("connectors-store preserves exact issuer/resource strings, supports DCR oauth2 mode, and persists registrations without bumping revision", async (t) => {
-  assert.equal(
-    rawConnectorUrl("https://auth.example.test", "Issuer"),
-    "https://auth.example.test",
-  );
-  assert.equal(
-    rawConnectorUrl("https://auth.example.test/", "Issuer"),
-    "https://auth.example.test/",
-  );
-
-  // DCR mode: no clientId, authorizationUrl/tokenUrl optional.
-  const dcrMinimal = validateConnector({
-    id: "dcr-minimal",
-    name: "DCR Minimal",
-    url: "https://mcp.example.test/mcp",
-    auth: { type: "oauth2" },
-  });
-  assert.deepEqual(dcrMinimal.auth, { type: "oauth2", scopes: [] });
-
-  const dcrWithHints = validateConnector({
-    id: "dcr-hints",
-    name: "DCR Hints",
-    url: "https://mcp.example.test/mcp",
-    auth: {
-      type: "oauth2",
-      authorizationUrl: "https://auth.example.test/authorize",
-      tokenUrl: "https://auth.example.test/token",
-      issuer: "https://auth.example.test",
-      resource: "https://mcp.example.test",
-      scopes: ["read"],
-    },
-  });
-  assert.equal(dcrWithHints.auth.clientId, undefined);
-  assert.equal(dcrWithHints.auth.issuer, "https://auth.example.test");
-  assert.equal(dcrWithHints.auth.resource, "https://mcp.example.test");
-
-  // Manual mode: non-empty clientId still requires authorizationUrl and tokenUrl.
-  assert.throws(
-    () =>
-      validateConnector({
-        id: "manual-bad",
-        name: "Manual Bad",
-        url: "https://mcp.example.test/mcp",
-        auth: { type: "oauth2", clientId: "cid-1" },
-      }),
-    { status: 400 },
-  );
-
-  // Store registrations use configuration: false and skip expired entries (60s margin).
-  const dir = await tempDir(t);
+async function localDcr(t, opts = {}) {
+  const [dir, srv] = [await tempDir(t), await startMockOAuthMcpServer(t, opts)];
   const store = await new ConnectorStore(dir).load();
-  await store.save({
-    id: "dcr-app",
-    name: "DCR App",
-    url: "https://mcp.example.test/mcp",
-    auth: { type: "oauth2" },
-  });
-  const row = store.find("dcr-app");
-  const revBefore = store.data.revision;
-  const updatedBefore = row.updatedAt;
+  await store.save({ id: 'dcr-local', name: 'DCR', url: srv.mcpUrl, auth: { type: 'oauth2' } });
+  return { dir, srv, store, row: store.find('dcr-local'), oauth: new ConnectorOAuth(store) };
+}
 
-  await store.saveRegistration({
-    authorizationServer: "https://auth.example.test",
-    redirectUri: "https://host.example.test/connectors/oauth/callback",
-    registrationEndpoint: "https://auth.example.test/register",
-    clientId: "cid-1",
-    tokenEndpointAuthMethod: "none",
-    createdAt: Date.now(),
-    expiresAt: Date.now() + 300_000,
-  });
-  assert.equal(store.data.revision, revBefore);
-  assert.equal(row.updatedAt, updatedBefore);
-  assert.equal(
-    store.findRegistration(
-      "https://auth.example.test",
-      "https://host.example.test/connectors/oauth/callback",
-      "https://auth.example.test/register",
-    )?.clientId,
-    "cid-1",
-  );
+async function completeAuth(oauth, id, code, params = {}, expectedError) {
+  const { stateId } = await oauth.begin(id, 'http://127.0.0.1:18080', { kind: 'admin', hash: 'adm' });
+  const run = () => oauth.complete(new URLSearchParams({ state: stateId, code, ...params }));
+  return expectedError ? assert.rejects(run, expectedError) : run();
+}
 
-  // Registration expiring within 60s margin is skipped.
-  await store.saveRegistration({
-    authorizationServer: "https://expiring.example.test",
-    redirectUri: "https://host.example.test/connectors/oauth/callback",
-    registrationEndpoint: "https://expiring.example.test/register",
-    clientId: "cid-exp",
-    tokenEndpointAuthMethod: "none",
-    createdAt: Date.now(),
-    expiresAt: Date.now() + 30_000,
-  });
-  assert.equal(
-    store.findRegistration(
-      "https://expiring.example.test",
-      "https://host.example.test/connectors/oauth/callback",
-      "https://expiring.example.test/register",
-    ),
-    null,
-  );
-});
-
-test("plugin-package validates remote-mcp DCR packages and enforces public HTTPS literals", () => {
-  const basePkg = {
-    schemaVersion: 1,
-    kind: "grokbot-app",
-    id: "remote-dcr",
-    version: "1.0.0",
-    name: "Remote DCR",
-    description: "Public remote MCP with DCR",
-    runtime: {
-      kind: "remote-mcp",
-      url: "https://mcp.example.test/mcp",
-      transport: "streamable-http",
-      auth: { type: "oauth2" },
-    },
-    files: [],
-  };
-  const valid = validatePlugin(basePkg);
-  assert.equal(valid.runtime.auth.type, "oauth2");
-  assert.equal(valid.runtime.auth.clientId, undefined);
-
-  for (const badUrl of [
-    "http://mcp.example.test/mcp",
-    "https://localhost/mcp",
-    "https://127.0.0.1/mcp",
-    "https://10.0.0.5/mcp",
-    "https://169.254.169.254/latest",
-    "https://[::1]/mcp",
+test('IP classification and rawConnectorUrl handle IPv4, IPv6, mapped, NAT64, link-local, metadata', () => {
+  for (const [pub, lan, ips] of [
+    [true, false, [
+      '1.1.1.1', '8.8.8.8', '93.184.216.34', '100.63.255.254', '100.128.0.1', '172.15.255.255', '172.32.0.1',
+      '2606:4700:4700::1111', '2001:4860:4860::8888', '198.18.0.1', '198.19.255.254', '64:ff9b::93.184.216.34',
+    ]],
+    [false, true, [
+      '10.0.0.1', '100.64.0.1', '100.127.255.254', '127.0.0.1', '127.1.2.3', '172.16.0.1', '172.31.255.254',
+      '192.168.1.1', '::1', 'fc00::1', 'fd12:3456:789a::1', '::ffff:127.0.0.1',
+      '0:0:0:0:0:ffff:7f00:1', '0000:0000:0000:0000:0000:ffff:10.0.0.1', '::ffff:192.168.1.20',
+    ]],
+    [false, false, [
+      '0.0.0.0', '0.1.2.3', '169.254.169.254', '169.254.1.5', '100.100.100.200', '192.0.0.1', '192.0.2.1',
+      '198.51.100.1', '203.0.113.1', '224.0.0.1', '239.255.255.250', '240.0.0.1', '255.255.255.255',
+      '::', 'fe80::1', 'febf::1', 'ff02::1', '2001:db8::1', 'fd00:ec2::254', '::ffff:169.254.169.254',
+      '0:0:0:0:0:ffff:a9fe:a9fe', '::ffff:100.100.100.200', '::ffff:93.184.216.34', '64:ff9b::127.0.0.1',
+      '64:ff9b:1::1', '64:ff9b::10.0.0.1', '168.63.129.16', '2002:c0a8:101::1', '2001:0:4136:e378::1',
+    ]],
   ]) {
-    assert.throws(
-      () =>
-        validatePlugin({
-          ...basePkg,
-          runtime: { ...basePkg.runtime, url: badUrl },
-        }),
-      { status: 400 },
-      `expected rejection for ${badUrl}`,
-    );
-  }
-});
-
-// ============================================================================
-// 2. Real 127.0.0.1 socket tests for createSafeFetch (DNS rebinding, SSRF, redirects, maxBytes)
-// ============================================================================
-
-test("createSafeFetch enforces connection-time DNS rebinding protection, redirect rejection, byte cap, and null-body 204", async (t) => {
-  let serverHits = 0;
-  const { port, origin } = await startServer(t, (req, res) => {
-    serverHits++;
-    if (req.url === "/ok") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-    if (req.url === "/redirect") {
-      res.writeHead(302, { location: `${origin}/ok` });
-      res.end();
-      return;
-    }
-    if (req.url === "/big-declared") {
-      const payload = Buffer.alloc(4096, 0x61);
-      res.writeHead(200, { "content-length": String(payload.length) });
-      res.end(payload);
-      return;
-    }
-    if (req.url === "/big-chunked") {
-      res.writeHead(200, { "transfer-encoding": "chunked" });
-      res.write("a".repeat(2000));
-      res.write("b".repeat(2000));
-      res.end();
-      return;
-    }
-    if (req.url === "/empty") {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-
-  // Under public-only, DNS resolving to loopback/private/link-local/IPv4-mapped must reject at connect time without ever hitting the socket.
-  for (const addr of [
-    { address: "127.0.0.1", family: 4 },
-    { address: "10.0.0.1", family: 4 },
-    { address: "169.254.169.254", family: 4 },
-    { address: "::ffff:127.0.0.1", family: 6 },
-    { address: "0:0:0:0:0:ffff:7f00:1", family: 6 },
-  ]) {
-    const safeFetch = createSafeFetch({
-      policy: "public-only",
-      resolveDns: async () => [addr],
-    });
-    await assert.rejects(
-      () => safeFetch(`https://rebind.example.test:${port}/ok`),
-      (err) =>
-        err instanceof HttpError &&
-        err.status === 502 &&
-        /不允许访问的网络地址/.test(err.message),
-      `expected policy reject for ${addr.address}`,
-    );
-  }
-  assert.equal(serverHits, 0);
-
-  // Classic DNS rebinding: first lookup (pre-check) returns public IP, second lookup (connect time) rebinds to 127.0.0.1.
-  let dnsCount = 0;
-  const rebindingDns = async () => {
-    dnsCount++;
-    return dnsCount === 1
-      ? [{ address: "93.184.216.34", family: 4 }]
-      : [{ address: "127.0.0.1", family: 4 }];
-  };
-  await assertUrlAllowed(`https://rebind.example.test:${port}/ok`, {
-    policy: "public-only",
-    resolveDns: rebindingDns,
-  });
-  const rebindFetch = createSafeFetch({
-    policy: "public-only",
-    resolveDns: rebindingDns,
-  });
-  await assert.rejects(
-    () => rebindFetch(`https://rebind.example.test:${port}/ok`),
-    (err) =>
-      err instanceof HttpError &&
-      err.status === 502 &&
-      /不允许访问的网络地址/.test(err.message),
-  );
-  assert.equal(serverHits, 0);
-
-  // allow-lan permits 127.0.0.1 while STILL blocking cloud metadata & link-local.
-  for (const badAddr of [
-    { address: "169.254.169.254", family: 4 },
-    { address: "169.254.1.5", family: 4 },
-    { address: "100.100.100.200", family: 4 },
-    { address: "fe80::1", family: 6 },
-  ]) {
-    const lanFetchBlocked = createSafeFetch({
-      policy: "allow-lan",
-      resolveDns: async () => [badAddr],
-    });
-    await assert.rejects(
-      () => lanFetchBlocked(`http://lan-bad.example.test:${port}/ok`),
-      { status: 502 },
-    );
-  }
-  const lanFetch = createSafeFetch({
-    policy: "allow-lan",
-    resolveDns: async () => [{ address: "127.0.0.1", family: 4 }],
-    maxBytes: 1024,
-  });
-  await assert.rejects(
-    () => lanFetch("http://metadata.google.internal/computeMetadata/v1/"),
-    { status: 502 },
-  );
-
-  // Valid request works over allow-lan.
-  const okRes = await lanFetch(`http://local-mcp.lan:${port}/ok`);
-  assert.equal(okRes.status, 200);
-  assert.deepEqual(await okRes.json(), { ok: true });
-
-  // Null-body 204 works cleanly.
-  const emptyRes = await lanFetch(`http://local-mcp.lan:${port}/empty`);
-  assert.equal(emptyRes.status, 204);
-  assert.equal(await emptyRes.text(), "");
-
-  // 3xx redirect rejected immediately (even same-origin).
-  await assert.rejects(
-    () => lanFetch(`http://local-mcp.lan:${port}/redirect`),
-    { status: 502 },
-  );
-
-  // Oversized Content-Length rejected immediately.
-  await assert.rejects(
-    () => lanFetch(`http://local-mcp.lan:${port}/big-declared`),
-    { status: 502 },
-  );
-
-  // Oversized chunked response aborted mid-stream.
-  const chunkedRes = await lanFetch(`http://local-mcp.lan:${port}/big-chunked`);
-  await assert.rejects(() => chunkedRes.text(), { status: 502 });
-});
-
-test("resolvePolicyForMcpUrl selects public-only vs allow-lan and honors forcePublicOnly", async () => {
-  assert.equal(
-    await resolvePolicyForMcpUrl("http://127.0.0.1:8080/mcp", {
-      forcePublicOnly: true,
-    }),
-    "public-only",
-  );
-  assert.equal(
-    await resolvePolicyForMcpUrl("http://127.0.0.1:8080/mcp"),
-    "allow-lan",
-  );
-  assert.equal(
-    await resolvePolicyForMcpUrl("https://mcp.example.test/mcp", {
-      resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
-    }),
-    "public-only",
-  );
-  assert.equal(
-    await resolvePolicyForMcpUrl("http://nas.local/mcp", {
-      resolveDns: async () => [{ address: "192.168.1.50", family: 4 }],
-    }),
-    "allow-lan",
-  );
-  await assert.rejects(
-    () =>
-      resolvePolicyForMcpUrl("http://meta.local/mcp", {
-        resolveDns: async () => [{ address: "169.254.169.254", family: 4 }],
-      }),
-    { status: 502 },
-  );
-});
-
-// ============================================================================
-// 3. Probe tests (none, sse keep-open, bearer, oauth2+DCR, root fallback, 404/410)
-// ============================================================================
-
-test("probeRemoteMcp handles auth-free 200, SSE keep-open 200, bearer 401, OAuth2+DCR 401, root fallback, and 404/410 without DCR or store mutation", { skip: !dependencies }, async (t) => {
-  // 200 streamable-http -> none
-  const openSrv = await startMockOAuthMcpServer(t, { mcpStatus: 200 });
-  const openRes = await probeRemoteMcp({ url: openSrv.mcpUrl });
-  assert.deepEqual(openRes, {
-    url: openSrv.mcpUrl,
-    transport: "streamable-http",
-    auth: { type: "none" },
-    supportsDcr: false,
-  });
-
-  // 200 SSE stream that never closes -> resolves immediately as none
-  const sseSrv = await startMockOAuthMcpServer(t, {
-    mcpStatus: 200,
-    sseKeepOpen: true,
-  });
-  const sseRes = await probeRemoteMcp({ url: sseSrv.mcpUrl, transport: "sse" });
-  assert.deepEqual(sseRes, {
-    url: sseSrv.mcpUrl,
-    transport: "sse",
-    auth: { type: "none" },
-    supportsDcr: false,
-  });
-
-  // 401 without OAuth well-known metadata -> bearer
-  const bearerSrv = await startMockOAuthMcpServer(t, {
-    servePrm: false,
-    serveAs: false,
-    includeResourceMetadataHeader: false,
-  });
-  const bearerRes = await probeRemoteMcp({ url: bearerSrv.mcpUrl });
-  assert.deepEqual(bearerRes, {
-    url: bearerSrv.mcpUrl,
-    transport: "streamable-http",
-    auth: { type: "bearer" },
-    supportsDcr: false,
-  });
-
-  // 401 with RFC 9728 path-inserted PRM + RFC 8414 + DCR + issParamSupported
-  const oauthDcrSrv = await startMockOAuthMcpServer(t, {
-    mcpPath: "/v1/mcp",
-    prmScopes: ["mcp:read", "mcp:write"],
-    issParamSupported: true,
-  });
-  const oauthDcrRes = await probeRemoteMcp({ url: oauthDcrSrv.mcpUrl });
-  assert.equal(oauthDcrRes.auth.type, "oauth2");
-  assert.equal(oauthDcrRes.supportsDcr, true);
-  assert.equal(oauthDcrRes.auth.authorizationUrl, `${oauthDcrSrv.origin}/authorize`);
-  assert.equal(oauthDcrRes.auth.tokenUrl, `${oauthDcrSrv.origin}/token`);
-  assert.deepEqual(oauthDcrRes.auth.scopes, ["mcp:read", "mcp:write"]);
-  assert.equal(oauthDcrRes.auth.resource, oauthDcrSrv.mcpUrl);
-  assert.equal(oauthDcrRes.auth.issuer, oauthDcrSrv.origin);
-  assert.equal(oauthDcrSrv.state.registerCalls, 0);
-
-  // 401 with root PRM fallback (no WWW-Authenticate resource_metadata header) and no DCR
-  const rootFallbackSrv = await startMockOAuthMcpServer(t, {
-    mcpPath: "/deep/mcp",
-    prmPath: "/.well-known/oauth-protected-resource",
-    includeResourceMetadataHeader: false,
-    supportsDcr: false,
-    wwwAuthScope: "tools:run",
-  });
-  const fallbackRes = await probeRemoteMcp({ url: rootFallbackSrv.mcpUrl });
-  assert.equal(fallbackRes.auth.type, "oauth2");
-  assert.equal(fallbackRes.supportsDcr, false);
-  assert.deepEqual(fallbackRes.auth.scopes, ["tools:run"]);
-  assert.equal(fallbackRes.auth.issuer, undefined);
-
-  // 404 and 410 -> clear 400 guidance
-  for (const status of [404, 410]) {
-    const goneSrv = await startMockOAuthMcpServer(t, { mcpStatus: status });
-    await assert.rejects(
-      () => probeRemoteMcp({ url: goneSrv.mcpUrl }),
-      (err) =>
-        err instanceof HttpError &&
-        err.status === 400 &&
-        err.message.includes(`HTTP ${status}`) &&
-        err.message.includes("可能已经换了"),
-    );
-  }
-});
-
-// ============================================================================
-// 4. Metadata validation (resource mismatch, issuer mismatch, PKCE S256, redirect, SSRF)
-// ============================================================================
-
-test("discoverRemoteMcpOAuth rejects mismatched resource, mismatched issuer, missing S256, redirects, and SSRF", { skip: !dependencies }, async (t) => {
-  // RFC 9728 §3.3 resource mismatch (/mcp vs root /)
-  const wrongResSrv = await startMockOAuthMcpServer(t, {
-    mcpPath: "/mcp",
-    prmResource: "http://127.0.0.1:1/",
-  });
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth(wrongResSrv.mcpUrl, {
-        policy: "allow-lan",
-      }),
-    { status: 502 },
-  );
-
-  // Same-origin path prefix is accepted like the MCP SDK (Slack publishes the bare origin for /mcp)...
-  const prefixSrv = await startMockOAuthMcpServer(t, {
-    mcpPath: "/mcp",
-    prmResourceFromOrigin: (origin) => origin,
-  });
-  const prefixDiscovery = await discoverRemoteMcpOAuth(prefixSrv.mcpUrl, { policy: "allow-lan" });
-  assert.equal(prefixDiscovery.resource, new URL(prefixSrv.mcpUrl).origin);
-  // ...but a same-origin sibling path is not.
-  const siblingSrv = await startMockOAuthMcpServer(t, {
-    mcpPath: "/mcp",
-    prmResourceFromOrigin: (origin) => `${origin}/other`,
-  });
-  await assert.rejects(
-    () => discoverRemoteMcpOAuth(siblingSrv.mcpUrl, { policy: "allow-lan" }),
-    { status: 502 },
-  );
-
-  // RFC 8414 §3.3 issuer mismatch
-  const badIssuerSrv = await startMockOAuthMcpServer(t, {
-    asIssuer: "https://evil-issuer.example.test",
-  });
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth(badIssuerSrv.mcpUrl, {
-        policy: "allow-lan",
-      }),
-    { status: 502 },
-  );
-
-  // A root issuer may differ only by its trailing slash; any path difference is still rejected.
-  const slashIssuerSrv = await startMockOAuthMcpServer(t, { asIssuerFromBase: (base) => `${base}/` });
-  const slashDiscovery = await discoverRemoteMcpOAuth(slashIssuerSrv.mcpUrl, { policy: "allow-lan" });
-  assert.match(slashDiscovery.authorizationServer, /\/$/);
-  const pathIssuerSrv = await startMockOAuthMcpServer(t, { asIssuerFromBase: (base) => `${base}/tenant` });
-  await assert.rejects(
-    () => discoverRemoteMcpOAuth(pathIssuerSrv.mcpUrl, { policy: "allow-lan" }),
-    { status: 502 },
-  );
-
-  // Missing PKCE code_challenge_methods_supported or missing S256
-  const noPkceSrv = await startMockOAuthMcpServer(t, { omitPkce: true });
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth(noPkceSrv.mcpUrl, {
-        policy: "allow-lan",
-      }),
-    { status: 502 },
-  );
-  const plainPkceSrv = await startMockOAuthMcpServer(t, {
-    codeChallengeMethods: ["plain"],
-  });
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth(plainPkceSrv.mcpUrl, {
-        policy: "allow-lan",
-      }),
-    { status: 502 },
-  );
-
-  // 3xx on the resource_metadata URL the server named is rejected; a redirected AS metadata
-  // guess is never followed, and with no other candidate left discovery fails closed.
-  const redirectPrmSrv = await startMockOAuthMcpServer(t, {
-    redirectPath: "/.well-known/oauth-protected-resource/mcp",
-  });
-  await assert.rejects(
-    () => probeRemoteMcp({ url: redirectPrmSrv.mcpUrl }),
-    { status: 502 },
-  );
-
-  const redirectAsSrv = await startMockOAuthMcpServer(t, {
-    redirectPath: "/.well-known/oauth-authorization-server",
-  });
-  await assert.rejects(
-    () => probeRemoteMcp({ url: redirectAsSrv.mcpUrl }),
-    { status: 502 },
-  );
-
-  // 3xx redirect on DCR /register and /token endpoints must also be rejected!
-  const redirectRegSrv = await startMockOAuthMcpServer(t, {
-    redirectPath: "/register",
-  });
-  const regDisc = await discoverRemoteMcpOAuth(redirectRegSrv.mcpUrl, {
-    policy: "allow-lan",
-  });
-  await assert.rejects(
-    () =>
-      registerDynamicClient({
-        discovery: regDisc,
-        redirectUri: "http://127.0.0.1:18080/connectors/oauth/callback",
-        policy: "allow-lan",
-      }),
-    { status: 502 },
-  );
-
-  const redirectTokDir = await tempDir(t);
-  const redirectTokSrv = await startMockOAuthMcpServer(t, {
-    redirectPath: "/token",
-  });
-  const redirectTokStore = await new ConnectorStore(redirectTokDir).load();
-  await redirectTokStore.save({
-    id: "redir-tok",
-    name: "Redir Tok",
-    url: redirectTokSrv.mcpUrl,
-    auth: { type: "oauth2" },
-  });
-  const redirectTokOAuth = new ConnectorOAuth(redirectTokStore);
-  const redirBegun = await redirectTokOAuth.begin(
-    "redir-tok",
-    "http://127.0.0.1:18080",
-    { kind: "admin", hash: "adm" },
-  );
-  await assert.rejects(
-    () =>
-      redirectTokOAuth.complete(
-        new URLSearchParams({ state: redirBegun.stateId, code: "c-redir" }),
-      ),
-    { status: 502 },
-  );
-
-  // WWW-Authenticate resource_metadata pointing to cloud metadata or non-HTTPS under public-only must reject!
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth("https://mcp.example.test/mcp", {
-        policy: "public-only",
-        resourceMetadataUrl: new URL("http://169.254.169.254/latest/meta-data"),
-        resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
-      }),
-    { status: 502 },
-  );
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth("https://mcp.example.test/mcp", {
-        policy: "public-only",
-        resourceMetadataUrl: new URL("http://mcp.example.test/.well-known/oauth-protected-resource"),
-        resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
-      }),
-    { status: 502 },
-  );
-});
-
-// ============================================================================
-// 5. On-demand DCR in begin(), reuse per AS + redirectUri, no revision/updatedAt bump, complete()
-// ============================================================================
-
-test("ConnectorOAuth.begin runs on-demand DCR, reuses per redirectUri, preserves updatedAt/revision, and completes without 409", { skip: !dependencies }, async (t) => {
-  const dir = await tempDir(t);
-  const srvOptions = {
-    tokenEndpointAuthMethods: ["none"],
-    requireTokenAuthMethod: "none",
-  };
-  const srv = await startMockOAuthMcpServer(t, srvOptions);
-  const store = await new ConnectorStore(dir).load();
-  await store.save({
-    id: "dcr-local",
-    name: "DCR Local",
-    url: srv.mcpUrl,
-    auth: { type: "oauth2" },
-  });
-  const row = store.find("dcr-local");
-  const revBefore = store.data.revision;
-  const updatedBefore = row.updatedAt;
-
-  const oauth = new ConnectorOAuth(store);
-  const actor = { kind: "admin", hash: "admin-session-1" };
-
-  // First begin() registers a client for origin A.
-  const first = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
-  assert.equal(srv.state.registerCalls, 1);
-  assert.equal(store.data.revision, revBefore);
-  assert.equal(row.updatedAt, updatedBefore);
-  assert.equal(row.auth.clientId, undefined); // Never written into connector definition.
-  const authUrl1 = new URL(first.authorizationUrl);
-  const clientId1 = authUrl1.searchParams.get("client_id");
-  assert.equal(clientId1, "dcr-client-1");
-  assert.equal(authUrl1.searchParams.get("code_challenge_method"), "S256");
-
-  // Second begin() with same origin reuses the registration.
-  const second = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
-  assert.equal(srv.state.registerCalls, 1);
-  assert.equal(new URL(second.authorizationUrl).searchParams.get("client_id"), clientId1);
-
-  // begin() with a DIFFERENT origin registers a separate client.
-  const third = await oauth.begin("dcr-local", "http://localhost:18080", actor, "admin");
-  assert.equal(srv.state.registerCalls, 2);
-  const clientId2 = new URL(third.authorizationUrl).searchParams.get("client_id");
-  assert.equal(clientId2, "dcr-client-2");
-
-  // Calling origin A again still reuses client 1.
-  const fourth = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
-  assert.equal(srv.state.registerCalls, 2);
-  assert.equal(new URL(fourth.authorizationUrl).searchParams.get("client_id"), clientId1);
-
-  // complete() succeeds without 409 even though begin() wrote registrations.
-  const completed = await oauth.complete(
-    new URLSearchParams({ state: first.stateId, code: "auth-code-1" }),
-  );
-  assert.deepEqual(completed, { ok: true, returnTo: "admin" });
-  assert.equal(row.installed, true);
-  assert.deepEqual(await oauth.headers(row), {
-    authorization: "Bearer access-tok-1",
-  });
-
-  // An authorization server that forgot client 1 answers invalid_client: the token exchange
-  // fails, the dead registration is dropped, and the next begin() registers a new client.
-  srv.state.registeredClients.delete(clientId1);
-  const revBeforeRenew = store.data.revision;
-  const forgotten = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
-  srvOptions.rejectUnknownClients = true;
-  await assert.rejects(
-    () => oauth.complete(new URLSearchParams({ state: forgotten.stateId, code: "auth-code-x" })),
-    { status: 502 },
-  );
-  assert.equal(store.findRegistration(new URL(srv.mcpUrl).origin, "http://127.0.0.1:18080/connectors/oauth/callback"), null);
-  const renewed = await oauth.begin("dcr-local", "http://127.0.0.1:18080", actor, "admin");
-  assert.equal(srv.state.registerCalls, 3);
-  const clientId3 = new URL(renewed.authorizationUrl).searchParams.get("client_id");
-  assert.equal(clientId3, "dcr-client-3");
-  assert.equal(store.data.revision, revBeforeRenew);
-  assert.equal(row.updatedAt, updatedBefore);
-
-  // Reloading store from disk keeps registrations and reuses client 1.
-  const reloadedStore = await new ConnectorStore(dir).load();
-  const reloadedOAuth = new ConnectorOAuth(reloadedStore);
-  const afterReload = await reloadedOAuth.begin(
-    "dcr-local",
-    "http://127.0.0.1:18080",
-    actor,
-    "admin",
-  );
-  assert.equal(srv.state.registerCalls, 3);
-  assert.equal(new URL(afterReload.authorizationUrl).searchParams.get("client_id"), clientId3);
-});
-
-// ============================================================================
-// 6. client_secret_basic & client_secret_post on both code grant and refresh grant
-// ============================================================================
-
-test("DCR token exchange and refresh honor client_secret_basic, client_secret_post, and none", { skip: !dependencies }, async (t) => {
-  for (const method of ["client_secret_basic", "client_secret_post", "none"]) {
-    const dir = await tempDir(t);
-    const srv = await startMockOAuthMcpServer(t, {
-      tokenEndpointAuthMethods: [method],
-      registeredAuthMethod: method,
-      requireTokenAuthMethod: method,
-      clientIdPrefix: "client+id",
-      clientSecretValue: "sec/ret+val=1",
-    });
-    const store = await new ConnectorStore(dir).load();
-    await store.save({
-      id: "auth-method-test",
-      name: "Auth Method Test",
-      url: srv.mcpUrl,
-      auth: { type: "oauth2" },
-    });
-    const oauth = new ConnectorOAuth(store);
-    const actor = { kind: "admin", hash: "adm" };
-
-    const begun = await oauth.begin("auth-method-test", "http://127.0.0.1:18080", actor);
-    await oauth.complete(
-      new URLSearchParams({ state: begun.stateId, code: "code-1" }),
-    );
-    assert.equal(srv.state.tokenCalls.length, 1);
-    assert.equal(srv.state.tokenCalls[0].grantType, "authorization_code");
-
-    if (method === "client_secret_basic") {
-      const expected = Buffer.from(
-        `${encodeURIComponent("client+id-1")}:${encodeURIComponent("sec/ret+val=1")}`,
-        "utf8",
-      ).toString("base64");
-      assert.equal(srv.state.tokenCalls[0].authorization, `Basic ${expected}`);
-      assert.equal(srv.state.tokenCalls[0].form.client_id, undefined);
-      assert.equal(srv.state.tokenCalls[0].form.client_secret, undefined);
-    } else if (method === "client_secret_post") {
-      assert.equal(srv.state.tokenCalls[0].authorization, null);
-      assert.equal(srv.state.tokenCalls[0].form.client_id, "client+id-1");
-      assert.equal(srv.state.tokenCalls[0].form.client_secret, "sec/ret+val=1");
-    } else {
-      assert.equal(srv.state.tokenCalls[0].authorization, null);
-      assert.equal(srv.state.tokenCalls[0].form.client_id, "client+id-1");
-      assert.equal(srv.state.tokenCalls[0].form.client_secret, undefined);
-    }
-
-    // Force token expiry and verify refresh uses the exact same auth method and preserves DCR metadata.
-    const row = store.find("auth-method-test");
-    const cred = store.unseal(row.credential);
-    cred.expiresAt = Date.now() - 10_000;
-    row.credential = store.seal(cred);
-
-    const hdrs1 = await oauth.headers(row);
-    assert.deepEqual(hdrs1, { authorization: "Bearer access-tok-2" });
-    assert.equal(srv.state.tokenCalls.length, 2);
-    assert.equal(srv.state.tokenCalls[1].grantType, "refresh_token");
-
-    // Second refresh still has preserved DCR runtime metadata.
-    const cred2 = store.unseal(row.credential);
-    assert.equal(cred2.dcr, true);
-    assert.equal(cred2.tokenEndpointAuthMethod, method);
-    cred2.expiresAt = Date.now() - 10_000;
-    row.credential = store.seal(cred2);
-
-    const hdrs2 = await oauth.headers(row);
-    assert.deepEqual(hdrs2, { authorization: "Bearer access-tok-3" });
-    assert.equal(srv.state.tokenCalls.length, 3);
-    assert.equal(srv.state.tokenCalls[2].grantType, "refresh_token");
-  }
-});
-
-// ============================================================================
-// 7. RFC 9207 iss exact match (manual + discovery conditional)
-// ============================================================================
-
-test("RFC 9207 iss preserves exact string and is checked only when advertised or manually configured", { skip: !dependencies }, async (t) => {
-  // Manual mode: exact raw issuer without trailing slash.
-  const dirManual = await tempDir(t);
-  const manualStore = await new ConnectorStore(dirManual).load();
-  await manualStore.save({
-    id: "manual-iss",
-    name: "Manual Iss",
-    url: "https://mcp.example.test/mcp",
-    auth: {
-      type: "oauth2",
-      authorizationUrl: "https://auth.example.test/authorize",
-      tokenUrl: "https://auth.example.test/token",
-      clientId: "manual-cid",
-      issuer: "https://auth.example.test",
-    },
-  });
-  const manualOAuth = new ConnectorOAuth(manualStore, {
-    fetcher: async () =>
-      new Response(
-        JSON.stringify({
-          access_token: "manual-tok",
-          token_type: "Bearer",
-          expires_in: 3600,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-  });
-  const actor = { kind: "admin", hash: "adm" };
-
-  // Trailing slash mismatch must fail 400.
-  const b1 = await manualOAuth.begin("manual-iss", "http://127.0.0.1:18080", actor);
-  await assert.rejects(
-    () =>
-      manualOAuth.complete(
-        new URLSearchParams({
-          state: b1.stateId,
-          code: "c1",
-          iss: "https://auth.example.test/",
-        }),
-      ),
-    { status: 400 },
-  );
-  // Exact match succeeds.
-  const b2 = await manualOAuth.begin("manual-iss", "http://127.0.0.1:18080", actor);
-  assert.deepEqual(
-    await manualOAuth.complete(
-      new URLSearchParams({
-        state: b2.stateId,
-        code: "c2",
-        iss: "https://auth.example.test",
-      }),
-    ),
-    { ok: true, returnTo: "client" },
-  );
-
-  // Discovery when authorization_response_iss_parameter_supported is omitted -> callback without iss succeeds.
-  const dirNoIss = await tempDir(t);
-  const srvNoIss = await startMockOAuthMcpServer(t, {});
-  const storeNoIss = await new ConnectorStore(dirNoIss).load();
-  await storeNoIss.save({
-    id: "dcr-no-iss",
-    name: "No Iss",
-    url: srvNoIss.mcpUrl,
-    auth: { type: "oauth2" },
-  });
-  const oauthNoIss = new ConnectorOAuth(storeNoIss);
-  const bNoIss = await oauthNoIss.begin("dcr-no-iss", "http://127.0.0.1:18080", actor);
-  assert.deepEqual(
-    await oauthNoIss.complete(new URLSearchParams({ state: bNoIss.stateId, code: "c3" })),
-    { ok: true, returnTo: "client" },
-  );
-
-  // Discovery when authorization_response_iss_parameter_supported: true -> exact iss required.
-  const dirWithIss = await tempDir(t);
-  const srvWithIss = await startMockOAuthMcpServer(t, { issParamSupported: true });
-  const storeWithIss = await new ConnectorStore(dirWithIss).load();
-  await storeWithIss.save({
-    id: "dcr-with-iss",
-    name: "With Iss",
-    url: srvWithIss.mcpUrl,
-    auth: { type: "oauth2" },
-  });
-  const oauthWithIss = new ConnectorOAuth(storeWithIss);
-
-  const bMissing = await oauthWithIss.begin("dcr-with-iss", "http://127.0.0.1:18080", actor);
-  await assert.rejects(
-    () => oauthWithIss.complete(new URLSearchParams({ state: bMissing.stateId, code: "c4" })),
-    { status: 400 },
-  );
-
-  const bWrong = await oauthWithIss.begin("dcr-with-iss", "http://127.0.0.1:18080", actor);
-  await assert.rejects(
-    () =>
-      oauthWithIss.complete(
-        new URLSearchParams({
-          state: bWrong.stateId,
-          code: "c5",
-          iss: `${srvWithIss.origin}/`,
-        }),
-      ),
-    { status: 400 },
-  );
-
-  const bExact = await oauthWithIss.begin("dcr-with-iss", "http://127.0.0.1:18080", actor);
-  assert.deepEqual(
-    await oauthWithIss.complete(
-      new URLSearchParams({
-        state: bExact.stateId,
-        code: "c6",
-        iss: srvWithIss.origin,
-      }),
-    ),
-    { ok: true, returnTo: "client" },
-  );
-});
-
-// ============================================================================
-// 8. Non-HTTPS non-loopback redirect_uri rejection guidance (Spec 7)
-// ============================================================================
-
-test("registerDynamicClient gives clear HTTPS/loopback guidance when DCR rejects non-loopback HTTP redirect_uri", { skip: !dependencies }, async (t) => {
-  const srv = await startMockOAuthMcpServer(t, {
-    rejectNonHttpsNonLoopbackRedirect: true,
-  });
-  const discovery = await discoverRemoteMcpOAuth(srv.mcpUrl, {
-    policy: "allow-lan",
-  });
-  await assert.rejects(
-    () =>
-      registerDynamicClient({
-        discovery,
-        redirectUri: "http://192.168.1.50:18080/connectors/oauth/callback",
-        policy: "allow-lan",
-      }),
-    (err) =>
-      err instanceof HttpError &&
-      err.status === 502 &&
-      err.message.includes("GROKBOT_PUBLIC_URL") &&
-      err.message.includes("HTTPS"),
-  );
-});
-
-// ============================================================================
-// 9. Suggestion A: grokbot-app + Build an app + pinned URL mismatch + public-only + export hygiene
-// ============================================================================
-
-test("grokbot-app remote-mcp DCR works with Build an app, checks pinned URLs, enforces public-only, and exports without secrets", { skip: !dependencies }, async (t) => {
-  const dir = await tempDir(t);
-  const publicOrigin = "https://mcp.example.test";
-  const authOrigin = "https://auth.example.test";
-
-  // In-memory mock fetch for https://mcp.example.test and https://auth.example.test (purely offline!)
-  let mockAuthEndpoint = `${authOrigin}/authorize`;
-  let mockTokenEndpoint = `${authOrigin}/token`;
-  let mockPrmAuthServer = authOrigin;
-
-  const mockHttpsFetch = async (input, init = {}) => {
-    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
-    if (url.origin === publicOrigin && url.pathname === "/mcp") {
-      return new Response(JSON.stringify({ error: "unauthorized" }), {
-        status: 401,
-        headers: {
-          "www-authenticate": `Bearer resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource/mcp"`,
-          "content-type": "application/json",
-        },
-      });
-    }
-    if (url.origin === publicOrigin && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
-      return new Response(
-        JSON.stringify({
-          resource: `${publicOrigin}/mcp`,
-          authorization_servers: [mockPrmAuthServer],
-          scopes_supported: ["mcp:tools"],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
+    for (const ip of ips) {
+      assert.deepEqual(
+        [isPublicIp(ip), isLanOrLoopbackIp(ip), isAllowedIp(ip, 'public-only'), isAllowedIp(ip, 'allow-lan')],
+        [pub, lan, pub, pub || lan], ip,
       );
     }
-    if (url.origin === authOrigin && url.pathname === "/.well-known/oauth-authorization-server") {
-      return new Response(
-        JSON.stringify({
-          issuer: authOrigin,
-          authorization_endpoint: mockAuthEndpoint,
-          token_endpoint: mockTokenEndpoint,
-          registration_endpoint: `${authOrigin}/register`,
-          response_types_supported: ["code"],
-          code_challenge_methods_supported: ["S256"],
-          token_endpoint_auth_methods_supported: ["client_secret_basic"],
-          authorization_response_iss_parameter_supported: true,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }
-    if (url.origin === authOrigin && url.pathname === "/register") {
-      const reqBody = JSON.parse(String(init.body ?? "{}"));
-      return new Response(
-        JSON.stringify({
-          client_id: "pub-dcr-cid",
-          client_secret: "pub-dcr-secret",
-          redirect_uris: reqBody.redirect_uris,
-          token_endpoint_auth_method: "client_secret_basic",
-        }),
-        { status: 201, headers: { "content-type": "application/json" } },
-      );
-    }
-    if (url.origin === authOrigin && url.pathname === "/token") {
-      return new Response(
-        JSON.stringify({
-          access_token: "pub-access-token",
-          refresh_token: "pub-refresh-token",
-          token_type: "Bearer",
-          expires_in: 3600,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }
-    return new Response("not found", { status: 404 });
-  };
-
-  let resolvedIp = "93.184.216.34";
-  const resolveDns = async () => [{ address: resolvedIp, family: 4 }];
-
-  const connectors = await new Connectors(dir, {
-    resolveDns,
-    discoveryFetch: mockHttpsFetch,
-  }).load();
-  t.after(() => connectors.close());
-  const skills = await new Skills(dir).load();
-  const hostCall = async () => assert.fail("unexpected hostCall");
-  const plugins = await new Plugins(dir, { connectors, skills, hostCall }).load();
-  const applications = await new Applications({ connectors, plugins, hostCall }).load();
-
-  const dcrPkg = {
-    schemaVersion: 1,
-    kind: "grokbot-app",
-    id: "cloud-dcr-app",
-    version: "1.0.0",
-    name: "Cloud DCR App",
-    description: "Remote MCP using DCR",
-    runtime: {
-      kind: "remote-mcp",
-      url: `${publicOrigin}/mcp`,
-      transport: "streamable-http",
-      auth: { type: "oauth2" },
-    },
-    files: [],
-  };
-
-  // Validate and submit via built-in Build an app MCP tool!
-  const valRes = await connectors.mcp.call(BUILDER_ID, "validate_application", {
-    package: dcrPkg,
-  });
-  assert.equal(valRes.isError, undefined);
-  assert.equal(JSON.parse(valRes.content[0].text).valid, true);
-
-  const subRes = await connectors.mcp.call(BUILDER_ID, "submit_application", {
-    package: dcrPkg,
-  });
-  assert.equal(subRes.isError, undefined);
-  assert.equal(JSON.parse(subRes.content[0].text).id, "cloud-dcr-app");
-
-  const actor = { kind: "admin", hash: "adm" };
-
-  // pluginId enforces public-only: DNS returning loopback/private/link-local MUST fail (no LAN relaxation!).
-  for (const badIp of ["127.0.0.1", "10.0.0.5", "169.254.169.254"]) {
-    resolvedIp = badIp;
-    await assert.rejects(
-      () =>
-        connectors.oauth.begin(
-          "cloud-dcr-app",
-          "https://host.example.test",
-          actor,
-          "admin",
-        ),
-      { status: 502 },
-      `expected pluginId public-only rejection for ${badIp}`,
-    );
   }
-
-  // pluginId rejects http:// metadata even when DNS returns a public IP.
-  resolvedIp = "93.184.216.34";
-  mockPrmAuthServer = "http://auth.example.test";
-  await assert.rejects(
-    () =>
-      connectors.oauth.begin(
-        "cloud-dcr-app",
-        "https://host.example.test",
-        actor,
-        "admin",
-      ),
-    { status: 502 },
-  );
-  mockPrmAuthServer = authOrigin;
-
-  // Authorize submitted grokbot-app successfully.
-  const pkgBegun = await connectors.oauth.begin(
-    "cloud-dcr-app",
-    "https://host.example.test",
-    actor,
-    "admin",
-  );
-  await connectors.oauth.complete(
-    new URLSearchParams({
-      state: pkgBegun.stateId,
-      code: "pkg-code",
-      iss: authOrigin,
-    }),
-  );
-
-  // Package with pinned authorizationUrl / tokenUrl that mismatches discovery MUST fail in begin().
-  const pinnedPkg = {
-    ...dcrPkg,
-    id: "pinned-dcr-app",
-    runtime: {
-      ...dcrPkg.runtime,
-      auth: {
-        type: "oauth2",
-        authorizationUrl: `${authOrigin}/authorize`,
-        tokenUrl: `${authOrigin}/token`,
-      },
-    },
-  };
-  await connectors.mcp.call(BUILDER_ID, "submit_application", {
-    package: pinnedPkg,
-  });
-
-  mockAuthEndpoint = `${authOrigin}/hijacked-authorize`;
-  await assert.rejects(
-    () =>
-      connectors.oauth.begin(
-        "pinned-dcr-app",
-        "https://host.example.test",
-        actor,
-        "admin",
-      ),
-    { status: 502 },
-  );
-  mockAuthEndpoint = `${authOrigin}/authorize`;
-
-  mockTokenEndpoint = `${authOrigin}/hijacked-token`;
-  await assert.rejects(
-    () =>
-      connectors.oauth.begin(
-        "pinned-dcr-app",
-        "https://host.example.test",
-        actor,
-        "admin",
-      ),
-    { status: 502 },
-  );
-  mockTokenEndpoint = `${authOrigin}/token`;
-
-  // Also create an admin-entered DCR connector and authorize it.
-  await connectors.store.save({
-    id: "admin-dcr-app",
-    name: "Admin DCR App",
-    description: "Admin-created remote MCP using DCR",
-    url: `${publicOrigin}/mcp`,
-    auth: { type: "oauth2" },
-  });
-  const admBegun = await connectors.oauth.begin(
-    "admin-dcr-app",
-    "https://host.example.test",
-    actor,
-    "admin",
-  );
-  await connectors.oauth.complete(
-    new URLSearchParams({
-      state: admBegun.stateId,
-      code: "adm-code",
-      iss: authOrigin,
-    }),
-  );
-
-  // applications.export(id) for BOTH packaged and admin-created DCR connectors MUST NOT leak DCR clientId, clientSecret, or tokens!
-  for (const id of ["cloud-dcr-app", "admin-dcr-app"]) {
-    const exported = applications.export(id);
-    const serialized = JSON.stringify(exported);
-    assert.equal(exported.runtime.auth.clientId, undefined);
-    assert.equal(serialized.includes("pub-dcr-cid"), false, `${id} leaked clientId`);
-    assert.equal(serialized.includes("pub-dcr-secret"), false, `${id} leaked clientSecret`);
-    assert.equal(serialized.includes("pub-access-token"), false, `${id} leaked accessToken`);
-    assert.equal(serialized.includes("pub-refresh-token"), false, `${id} leaked refreshToken`);
-  }
-});
-
-// ============================================================================
-// 10. Real createSelfHostServer() HTTP test for POST /admin/api/apps/probe
-// ============================================================================
-
-test("POST /admin/api/apps/probe enforces admin auth + CSRF, returns discovery form-fill data, and never mutates catalog", { skip: !fullServerDeps }, async (t) => {
-  const { createSelfHostServer } = await import("../server/index.mjs");
-  const dir = await tempDir(t);
-  const core = await startServer(t, (_req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end("null");
-  });
-  const mockMcp = await startMockOAuthMcpServer(t, {
-    mcpPath: "/mcp",
-    prmScopes: ["read", "write"],
-    issParamSupported: true,
-  });
-  const goneMcp = await startMockOAuthMcpServer(t, { mcpStatus: 404 });
-
-  const host = await createSelfHostServer({
-    dataDir: dir,
-    hostUrl: core.origin,
-    vncUrl: core.origin,
-    forkVncUrl: core.origin,
-    internalToken: "c".repeat(40),
-    connectorOptions: {
-      resolveDns: async () => [{ address: "127.0.0.1", family: 4 }],
-    },
-  });
-  await host.start(0, "127.0.0.1", 0);
-  t.after(() => host.close());
-
-  const origin = `http://127.0.0.1:${host.server.address().port}`;
-  const adminToken = await host.auth.setup(host.auth.setupKey, "probe-admin-password");
-
-  // Missing CSRF header -> 403
-  const noCsrf = await fetch(`${origin}/admin/api/apps/probe`, {
-    method: "POST",
-    headers: {
-      cookie: `grokbot_admin=${adminToken}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ url: mockMcp.mcpUrl }),
-  });
-  assert.equal(noCsrf.status, 403);
-
-  // Missing admin cookie -> 401
-  const noAuth = await fetch(`${origin}/admin/api/apps/probe`, {
-    method: "POST",
-    headers: {
-      "x-grokbot-csrf": "1",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ url: mockMcp.mcpUrl }),
-  });
-  assert.equal(noAuth.status, 401);
-
-  const countBefore = host.connectors.store.data.connectors.length;
-  const regBefore = host.connectors.store.data.registrations.length;
-  const revBefore = host.connectors.store.data.revision;
-
-  // Authenticated admin with CSRF -> 200 form-fill discovery result
-  const ok = await fetch(`${origin}/admin/api/apps/probe`, {
-    method: "POST",
-    headers: {
-      cookie: `grokbot_admin=${adminToken}`,
-      "x-grokbot-csrf": "1",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ url: mockMcp.mcpUrl, transport: "streamable-http" }),
-  });
-  assert.equal(ok.status, 200);
-  const data = await ok.json();
-  assert.equal(data.url, mockMcp.mcpUrl);
-  assert.equal(data.transport, "streamable-http");
-  assert.equal(data.supportsDcr, true);
-  assert.equal(data.auth.type, "oauth2");
-  assert.equal(data.auth.authorizationUrl, `${mockMcp.origin}/authorize`);
-  assert.equal(data.auth.tokenUrl, `${mockMcp.origin}/token`);
-  assert.deepEqual(data.auth.scopes, ["read", "write"]);
-  assert.equal(data.auth.issuer, mockMcp.origin);
-  assert.equal(data.auth.resource, mockMcp.mcpUrl);
-
-  // Probe must NOT have run DCR or mutated catalog.
-  assert.equal(mockMcp.state.registerCalls, 0);
-  assert.equal(host.connectors.store.data.connectors.length, countBefore);
-  assert.equal(host.connectors.store.data.registrations.length, regBefore);
-  assert.equal(host.connectors.store.data.revision, revBefore);
-
-  // 404 endpoint -> 400 with clear guidance
-  const notFound = await fetch(`${origin}/admin/api/apps/probe`, {
-    method: "POST",
-    headers: {
-      cookie: `grokbot_admin=${adminToken}`,
-      "x-grokbot-csrf": "1",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ url: goneMcp.mcpUrl }),
-  });
-  assert.equal(notFound.status, 400);
-  const errBody = await notFound.json();
-  assert.match(errBody.error, /HTTP 404/);
-});
-
-test("review hardening: mixed DNS stays public-only, DNS timeout aborts, manual OAuth packages keep LAN endpoints while DCR packages need public HTTPS, and active registrations survive 200-entry pruning", async (t) => {
-  // Mixed public + LAN DNS must NOT relax to allow-lan.
-  assert.equal(
-    await resolvePolicyForMcpUrl("https://mixed.example.test/mcp", {
-      resolveDns: async () => [
-        { address: "93.184.216.34", family: 4 },
-        { address: "192.168.1.10", family: 4 },
-      ],
-    }),
-    "public-only",
-  );
-  // Pure LAN DNS still relaxes to allow-lan for admin-entered MCP.
-  assert.equal(
-    await resolvePolicyForMcpUrl("http://lan-only.example.test/mcp", {
-      resolveDns: async () => [
-        { address: "192.168.1.10", family: 4 },
-        { address: "10.0.0.5", family: 4 },
-      ],
-    }),
-    "allow-lan",
-  );
-
-  // Stalled DNS lookup aborts cleanly under timeoutMs.
-  const slowDnsFetch = createSafeFetch({
-    policy: "public-only",
-    timeoutMs: 80,
-    resolveDns: () => new Promise(() => {}),
-  });
-  await assert.rejects(
-    () => slowDnsFetch("https://stalled.example.test/mcp"),
-    (err) => err instanceof HttpError && err.status === 502 && /超时/.test(err.message),
-  );
-
-  // Packages with a Client ID keep the old address rules (admin connectors on a LAN IdP must
-  // still export), while the same package without a Client ID (DCR) must use public HTTPS.
-  const manualPackage = (clientId) => ({
-    schemaVersion: 1,
-    kind: "grokbot-app",
-    id: "manual-http-oauth",
-    version: "1.0.0",
-    name: "Manual HTTP OAuth",
-    description: "desc",
-    runtime: {
-      kind: "remote-mcp",
-      url: "http://192.168.1.10:8000/mcp",
-      transport: "streamable-http",
-      auth: {
-        type: "oauth2",
-        ...(clientId ? { clientId } : {}),
-        authorizationUrl: "http://192.168.1.10:8000/authorize",
-        tokenUrl: "http://192.168.1.10:8000/token",
-      },
-    },
-    files: [],
-  });
-  assert.equal(validatePlugin(manualPackage("manual-cid")).runtime.auth.clientId, "manual-cid");
-  assert.throws(() => validatePlugin(manualPackage()), { status: 400 });
-
-  // 200-entry pruning never evicts a registration referenced by an active connector credential.
-  const dir = await tempDir(t);
-  const store = await new ConnectorStore(dir).load();
-  await store.save({
-    id: "active-dcr",
-    name: "Active DCR",
-    url: "https://mcp.example.test/mcp",
-    auth: { type: "oauth2" },
-  });
-  const activeAs = "https://auth-active.example.test";
-  const activeRedirect = "https://host.example.test/connectors/oauth/callback";
-  await store.saveRegistration({
-    authorizationServer: activeAs,
-    redirectUri: activeRedirect,
-    clientId: "active-cid",
-    clientSecret: store.seal("active-secret"),
-    tokenEndpointAuthMethod: "client_secret_basic",
-    createdAt: 1,
-  });
-  await store.update(store.find("active-dcr"), (row) => {
-    row.installed = true;
-    row.credential = store.seal({
-      accessToken: "tok",
-      refreshToken: "ref",
-      expiresAt: Date.now() + 60_000,
-      dcr: true,
-      tokenUrl: `${activeAs}/token`,
-      clientId: "active-cid",
-      authorizationServer: activeAs,
-      redirectUri: activeRedirect,
-      tokenEndpointAuthMethod: "client_secret_basic",
-      policy: "public-only",
-    });
-  });
-  for (let i = 0; i < 205; i++) {
-    await store.saveRegistration({
-      authorizationServer: `https://auth-${i}.example.test`,
-      redirectUri: activeRedirect,
-      clientId: `cid-${i}`,
-      tokenEndpointAuthMethod: "none",
-      createdAt: 1000 + i,
-    });
-  }
-  assert.equal(
-    store.unsealRegistrationSecret(activeAs, activeRedirect, "active-cid"),
-    "active-secret",
-  );
-  // Keyed strictly by (authorizationServer, redirectUri)
-  assert.equal(store.findRegistration(activeAs, activeRedirect)?.clientId, "active-cid");
-});
-
-test("review hardening: malformed PRM 200 fails closed, OIDC preserves iss support, DCR falls back to client_secret_basic, and manual exchange keeps its configured fetcher", { skip: !dependencies }, async (t) => {
-  // 1. Malformed PRM returning 200 OK must reject rather than silently falling back.
-  const badPrm = await startServer(t, (req, res) => {
-    if (req.url === "/.well-known/oauth-protected-resource/mcp") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ not_a_resource: true }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  await assert.rejects(
-    () =>
-      discoverRemoteMcpOAuth(`${badPrm.origin}/mcp`, {
-        policy: "allow-lan",
-      }),
-    (err) => err instanceof HttpError && err.status === 502 && /Protected Resource Metadata/.test(err.message),
-  );
-
-  // 2. OIDC discovery (/.well-known/openid-configuration) preserves authorization_response_iss_parameter_supported: true.
-  const oidc = await startServer(t, (req, res) => {
-    if (req.url === "/.well-known/oauth-protected-resource/mcp") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          resource: `${oidc.origin}/mcp`,
-          authorization_servers: [oidc.origin],
-        }),
-      );
-      return;
-    }
-    if (req.url === "/.well-known/openid-configuration") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          issuer: oidc.origin,
-          authorization_endpoint: `${oidc.origin}/authorize`,
-          token_endpoint: `${oidc.origin}/token`,
-          jwks_uri: `${oidc.origin}/jwks.json`,
-          response_types_supported: ["code"],
-          subject_types_supported: ["public"],
-          id_token_signing_alg_values_supported: ["RS256"],
-          code_challenge_methods_supported: ["S256"],
-          authorization_response_iss_parameter_supported: true,
-        }),
-      );
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  const oidcDisc = await discoverRemoteMcpOAuth(`${oidc.origin}/mcp`, {
-    policy: "allow-lan",
-  });
-  assert.equal(oidcDisc.issuer, oidc.origin);
-
-  // 3. DCR fallback from "none" to "client_secret_basic" when token_endpoint_auth_methods_supported is omitted.
-  const seenMethods = [];
-  const basicOnlyDcr = await startServer(t, async (req, res) => {
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
-    if (req.url === "/register" && req.method === "POST") {
-      const body = JSON.parse(raw);
-      seenMethods.push(body.token_endpoint_auth_method);
-      if (body.token_endpoint_auth_method === "none") {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_client_metadata", error_description: "basic auth required" }));
-        return;
-      }
-      res.writeHead(201, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          client_id: "basic-fallback-cid",
-          client_secret: "basic-fallback-sec",
-          redirect_uris: body.redirect_uris,
-          token_endpoint_auth_method: "client_secret_basic",
-        }),
-      );
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  const regResult = await registerDynamicClient({
-    discovery: {
-      authorizationServer: basicOnlyDcr.origin,
-      registrationEndpoint: `${basicOnlyDcr.origin}/register`,
-      supportsDcr: true,
-      tokenEndpointAuthMethods: [],
-      metadata: {
-        issuer: basicOnlyDcr.origin,
-        authorization_endpoint: `${basicOnlyDcr.origin}/authorize`,
-        token_endpoint: `${basicOnlyDcr.origin}/token`,
-        registration_endpoint: `${basicOnlyDcr.origin}/register`,
-        response_types_supported: ["code"],
-        code_challenge_methods_supported: ["S256"],
-      },
-    },
-    redirectUri: "http://127.0.0.1:18080/connectors/oauth/callback",
-    policy: "allow-lan",
-  });
-  assert.deepEqual(seenMethods, ["none", "client_secret_basic"]);
-  assert.equal(regResult.clientId, "basic-fallback-cid");
-  assert.equal(regResult.tokenEndpointAuthMethod, "client_secret_basic");
-
-  // 4. Manual-mode OAuth exchange() keeps the plain fetch with the admin's own endpoints
-  //    (no discovery, no address policy), exactly as before DCR support: a public MCP whose
-  //    manually configured token endpoint is plain HTTP on this machine still works.
-  const manualCalls = [];
-  const manualToken = await startServer(t, async (req, res) => {
-    manualCalls.push({ url: req.url, body: await readBody(req) });
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ access_token: "manual-at", token_type: "Bearer" }));
-  });
-  const dir = await tempDir(t);
-  const store = await new ConnectorStore(dir).load();
-  await store.save({
-    id: "manual-pub",
-    name: "Manual Public",
-    url: "https://mcp.public.test/mcp",
-    auth: {
-      type: "oauth2",
-      clientId: "cid",
-      authorizationUrl: "https://auth.public.test/authorize",
-      tokenUrl: `${manualToken.origin}/token`,
-    },
-  });
-  const manualOAuth = new ConnectorOAuth(store, {
-    resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
-  });
-  const manualTokens = await manualOAuth.exchange(store.find("manual-pub"), {
-    grant_type: "authorization_code",
-    code: "c",
-    redirect_uri: "https://host.example.test/connectors/oauth/callback",
-    code_verifier: "v",
-  });
-  assert.equal(manualTokens.accessToken, "manual-at");
-  assert.equal(manualCalls.length, 1);
-  assert.equal(manualCalls[0].url, "/token");
-  assert.match(manualCalls[0].body, /client_id=cid/);
-});
-
-test("discovery skips redirected well-known guesses like the SDK, but an explicit resource_metadata redirect still fails", { skip: !dependencies }, async (t) => {
-  let explicitHeader = false;
-  const srv = await startServer(t, (req, res) => {
-    const origin = `http://127.0.0.1:${srv.port}`;
-    const path = new URL(req.url, origin).pathname;
-    if (path === "/mcp") {
-      res.writeHead(401, {
-        "www-authenticate": explicitHeader
-          ? `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`
-          : "Bearer",
-      });
-      return res.end();
-    }
-    if (path === "/.well-known/oauth-protected-resource/mcp" || path === "/.well-known/oauth-authorization-server") {
-      res.writeHead(302, { location: "/login" });
-      return res.end();
-    }
-    const json = (body) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
-    };
-    if (path === "/.well-known/oauth-protected-resource") {
-      return json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
-    }
-    if (path === "/.well-known/openid-configuration") {
-      return json({
-        issuer: origin,
-        authorization_endpoint: `${origin}/authorize`,
-        token_endpoint: `${origin}/token`,
-        jwks_uri: `${origin}/jwks`,
-        response_types_supported: ["code"],
-        subject_types_supported: ["public"],
-        id_token_signing_alg_values_supported: ["RS256"],
-        code_challenge_methods_supported: ["S256"],
-      });
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  const probed = await probeRemoteMcp({ url: `${srv.origin}/mcp` });
-  assert.equal(probed.auth.type, "oauth2");
-  assert.equal(probed.auth.tokenUrl, `${srv.origin}/token`);
-
-  explicitHeader = true;
-  await assert.rejects(() => probeRemoteMcp({ url: `${srv.origin}/mcp` }), (error) =>
-    error instanceof HttpError && error.status === 502 && /重定向/.test(error.message));
-});
-
-test("createSafeFetch turns out-of-range status codes and odd reason phrases into errors instead of crashing the Host", async (t) => {
-  for (const [statusLine, expectOk] of [
-    ["HTTP/1.1 600 Weird", false],
-    ["HTTP/1.1 999 Weird", false],
-    ["HTTP/1.1 101 Switching", false],
-    ["HTTP/1.1 200 OK\x7f", true],
-    ["HTTP/1.1 200 O\x01K", true],
-  ]) {
-    const server = net.createServer((socket) => {
-      socket.once("data", () =>
-        socket.end(Buffer.concat([
-          Buffer.from(statusLine, "latin1"),
-          Buffer.from("\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"),
-        ])),
-      );
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise((resolve) => server.close(resolve)));
-    const safeFetch = createSafeFetch({ policy: "allow-lan" });
-    const url = `http://127.0.0.1:${server.address().port}/`;
-    if (expectOk) {
-      const res = await safeFetch(url);
-      assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), {});
-    } else {
-      await assert.rejects(() => safeFetch(url), (error) => error instanceof HttpError && error.status === 502);
-    }
-  }
-});
-
-test("rawConnectorUrl blocks IPv4-mapped and NAT64 cloud metadata addresses including Azure WireServer", () => {
   for (const blocked of [
-    "http://168.63.129.16/token",
-    "http://[::ffff:168.63.129.16]/token",
-    "http://[::ffff:a83f:8110]/token",
-    "http://[64:ff9b::168.63.129.16]/token",
-    "http://[64:ff9b::169.254.169.254]/token",
-    "http://[64:ff9b::100.100.100.200]/token",
-  ]) {
-    assert.throws(() => rawConnectorUrl(blocked), { status: 400 }, `expected blocked: ${blocked}`);
+    'http://168.63.129.16/t', 'http://[::ffff:168.63.129.16]/t', 'http://[::ffff:a83f:8110]/t',
+    'http://[64:ff9b::168.63.129.16]/t', 'http://[64:ff9b::169.254.169.254]/t', 'http://[64:ff9b::100.100.100.200]/t',
+  ]) assert.throws(() => rawConnectorUrl(blocked), { status: 400 }, blocked);
+  assert.equal(rawConnectorUrl('http://192.168.1.10:8000/token'), 'http://192.168.1.10:8000/token');
+});
+
+test('connectors-store & plugin-package validate DCR/manual oauth2 and protect active registrations', async t => {
+  assert.deepEqual(
+    [rawConnectorUrl('https://auth.example.test', 'Issuer'), rawConnectorUrl('https://auth.example.test/', 'Issuer')],
+    ['https://auth.example.test', 'https://auth.example.test/'],
+  );
+  assert.throws(
+    () => validateConnector({ id: 'b', name: 'B', url: 'https://mcp.example.test/mcp', auth: { type: 'oauth2', clientId: 'c' } }),
+    { status: 400 },
+  );
+  const pkg = (u, a) => makeRemotePkg('remote-dcr', u, a);
+  assert.equal(validatePlugin(pkg('https://mcp.example.test/mcp', { type: 'oauth2' })).runtime.auth.clientId, undefined);
+  for (const url of [
+    'http://mcp.example.test/mcp', 'https://localhost/mcp', 'https://127.0.0.1/mcp',
+    'https://10.0.0.5/mcp', 'https://169.254.169.254/x', 'https://[::1]/mcp',
+  ]) assert.throws(() => validatePlugin(pkg(url, { type: 'oauth2' })), { status: 400 }, url);
+  const lanAuth = cid => ({
+    type: 'oauth2', ...(cid ? { clientId: cid } : {}),
+    authorizationUrl: 'http://192.168.1.10/a', tokenUrl: 'http://192.168.1.10/t',
+  });
+  assert.equal(validatePlugin(pkg('http://192.168.1.10/mcp', lanAuth('cid'))).runtime.auth.clientId, 'cid');
+  assert.throws(() => validatePlugin(pkg('http://192.168.1.10/mcp', lanAuth())), { status: 400 });
+  const store = await new ConnectorStore(await tempDir(t)).load();
+  await store.save({ id: 'dcr-app', name: 'D', url: 'https://mcp.example.test/mcp', auth: { type: 'oauth2' } });
+  const [redir, activeAs] = ['https://host.example.test/connectors/oauth/callback', 'https://auth-active.example.test'];
+  const reg = (as, extra) => ({
+    authorizationServer: as, redirectUri: redir, tokenEndpointAuthMethod: 'none', createdAt: Date.now(), ...extra,
+  });
+  await store.saveRegistration(reg('https://exp.example.test', { clientId: 'exp', expiresAt: Date.now() + 30_000 }));
+  assert.equal(store.findRegistration('https://exp.example.test', redir), null);
+  await store.saveRegistration(reg(activeAs, {
+    clientId: 'active-cid', clientSecret: store.seal('active-sec'), tokenEndpointAuthMethod: 'client_secret_basic', createdAt: 1,
+  }));
+  await store.update(store.find('dcr-app'), r => Object.assign(r, {
+    installed: true,
+    credential: store.seal({
+      accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 60_000, dcr: true, tokenUrl: `${activeAs}/token`,
+      clientId: 'active-cid', authorizationServer: activeAs, redirectUri: redir,
+      tokenEndpointAuthMethod: 'client_secret_basic', policy: 'public-only',
+    }),
+  }));
+  for (let i = 0; i < 205; i++) {
+    await store.saveRegistration(reg(`https://auth-${i}.example.test`, { clientId: `c-${i}`, createdAt: 1000 + i }));
   }
-  assert.equal(rawConnectorUrl("http://192.168.1.10:8000/token"), "http://192.168.1.10:8000/token");
-});
-
-test("discoverRemoteMcpOAuth rejects root issuer with userinfo while tolerating a single trailing slash", { skip: !dependencies }, async (t) => {
-  const userinfoIssuerSrv = await startMockOAuthMcpServer(t, {
-    asIssuerFromBase: (base) => base.replace(/^http:\/\//, "http://user:pass@"),
-  });
-  await assert.rejects(
-    () => discoverRemoteMcpOAuth(userinfoIssuerSrv.mcpUrl, { policy: "allow-lan" }),
-    (error) => error instanceof HttpError && error.status === 502,
+  assert.deepEqual(
+    [store.unsealRegistrationSecret(activeAs, redir, 'active-cid'), store.findRegistration(activeAs, redir)?.clientId],
+    ['active-sec', 'active-cid'],
   );
-
-  const slashIssuerSrv = await startMockOAuthMcpServer(t, {
-    asIssuerFromBase: (base) => `${base}/`,
-  });
-  const ok = await discoverRemoteMcpOAuth(slashIssuerSrv.mcpUrl, { policy: "allow-lan" });
-  assert.equal(ok.authorizationServer, `${new URL(slashIssuerSrv.mcpUrl).origin}/`);
 });
 
-test("DCR token endpoint keeps registration on 401 invalid_grant and drops it on invalid_client or bare 401", { skip: !dependencies }, async (t) => {
-  let nextReply = { status: 401, body: JSON.stringify({ error: "invalid_grant" }) };
-  const tokenSrv = await startServer(t, async (req, res) => {
-    await readBody(req);
-    res.writeHead(nextReply.status, { "content-type": "application/json" });
-    res.end(nextReply.body);
+test('createSafeFetch & resolvePolicyForMcpUrl enforce rebinding, redirects, byte-cap, timeout, DNS', async t => {
+  let hits = 0;
+  const { port, origin } = await startServer(t, (req, res) => {
+    hits++;
+    if (req.url === '/ok') return sendJson(res, 200, { ok: true });
+    if (req.url === '/redirect') return res.writeHead(302, { location: `${origin}/ok` }).end();
+    if (req.url === '/big-declared') return res.writeHead(200, { 'content-length': '4096' }).end(Buffer.alloc(4096, 0x61));
+    if (req.url === '/big-chunked') {
+      res.writeHead(200, { 'transfer-encoding': 'chunked' }).write('a'.repeat(2000));
+      return res.end('b'.repeat(2000));
+    }
+    res.writeHead(req.url === '/empty' ? 204 : 404).end();
   });
+  const safe = (policy, ips, extra = {}) => createSafeFetch({ policy, resolveDns: async () => ips.map(toAddr), ...extra });
+  const isBlocked = e => e instanceof HttpError && e.status === 502 && /不允许访问的网络地址/.test(e.message);
+  for (const ip of ['127.0.0.1', '169.254.169.254', '::ffff:127.0.0.1']) {
+    await assert.rejects(() => safe('public-only', [ip])(`https://rebind.example.test:${port}/ok`), isBlocked, ip);
+  }
+  let dnsCount = 0;
+  const rebindDns = async () => [toAddr(++dnsCount === 1 ? '93.184.216.34' : '127.0.0.1')];
+  await assertUrlAllowed(`https://rebind.example.test:${port}/ok`, { policy: 'public-only', resolveDns: rebindDns });
+  await assert.rejects(
+    () => createSafeFetch({ policy: 'public-only', resolveDns: rebindDns })(`https://rebind.example.test:${port}/ok`), isBlocked,
+  );
+  assert.equal(hits, 0);
+  for (const ip of ['169.254.169.254', '100.100.100.200', 'fe80::1']) {
+    await assert.rejects(() => safe('allow-lan', [ip])(`http://lan-bad.example.test:${port}/ok`), { status: 502 });
+  }
+  const lanFetch = safe('allow-lan', ['127.0.0.1'], { maxBytes: 1024 });
+  await assert.rejects(() => lanFetch('http://metadata.google.internal/computeMetadata/v1/'), { status: 502 });
+  assert.deepEqual(await (await lanFetch(`http://local.lan:${port}/ok`)).json(), { ok: true });
+  const emptyRes = await lanFetch(`http://local.lan:${port}/empty`);
+  assert.deepEqual([emptyRes.status, await emptyRes.text()], [204, '']);
+  for (const p of ['/redirect', '/big-declared']) {
+    await assert.rejects(() => lanFetch(`http://local.lan:${port}${p}`), { status: 502 });
+  }
+  await assert.rejects(() => lanFetch(`http://local.lan:${port}/big-chunked`).then(r => r.text()), { status: 502 });
+  const slowDns = createSafeFetch({ policy: 'public-only', timeoutMs: 60, resolveDns: () => new Promise(() => {}) });
+  await assert.rejects(
+    () => slowDns('https://stalled.example.test/mcp'), e => e instanceof HttpError && e.status === 502 && /超时/.test(e.message),
+  );
+  for (const [url, opts, expected] of [
+    ['http://127.0.0.1:8080/mcp', { forcePublicOnly: true }, 'public-only'],
+    ['http://127.0.0.1:8080/mcp', {}, 'allow-lan'],
+    ['https://mcp.example.test/mcp', { resolveDns: async () => [toAddr('93.184.216.34')] }, 'public-only'],
+    ['https://mixed.example.test/mcp', { resolveDns: async () => ['93.184.216.34', '192.168.1.10'].map(toAddr) }, 'public-only'],
+    ['http://lan.example.test/mcp', { resolveDns: async () => ['192.168.1.10', '10.0.0.5'].map(toAddr) }, 'allow-lan'],
+  ]) assert.equal(await resolvePolicyForMcpUrl(url, opts), expected, url);
+  await assert.rejects(
+    () => resolvePolicyForMcpUrl('http://meta.local/mcp', { resolveDns: async () => [toAddr('169.254.169.254')] }),
+    { status: 502 },
+  );
+  // Abnormal upstream HTTP status lines must turn into controlled errors or clean responses, never crash the Host.
+  for (const [statusLine, expectOk] of [
+    ['HTTP/1.1 600 Weird', false], ['HTTP/1.1 999 Weird', false], ['HTTP/1.1 101 Switching', false],
+    ['HTTP/1.1 200 OK\x7f', true], ['HTTP/1.1 200 O\x01K', true],
+  ]) {
+    const raw = net.createServer(sock => sock.once('data', () => sock.end(Buffer.concat([
+      Buffer.from(statusLine, 'latin1'), Buffer.from('\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}'),
+    ]))));
+    await new Promise(resolve => raw.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => raw.close(resolve)));
+    const url = `http://local.lan:${raw.address().port}/mcp`;
+    if (expectOk) assert.deepEqual([(await lanFetch(url)).status, await (await lanFetch(url)).text()], [200, '{}'], statusLine);
+    else await assert.rejects(() => lanFetch(url), err => err instanceof HttpError && err.status === 502, statusLine);
+  }
+});
 
-  const dir = await tempDir(t);
-  const store = await new ConnectorStore(dir).load();
+test('probeRemoteMcp & discoverRemoteMcpOAuth enforce modes, metadata, PKCE, redirects', { skip: !dependencies }, async t => {
+  const srv = await startMockOAuthMcpServer(t);
+  const disc = () => discoverRemoteMcpOAuth(srv.mcpUrl, { policy: 'allow-lan' });
+  for (const [opts, transport, expected] of [
+    [{ mcpStatus: 200 }, undefined, { transport: 'streamable-http', auth: { type: 'none' }, supportsDcr: false }],
+    [{ mcpStatus: 200, sseKeepOpen: true }, 'sse', { transport: 'sse', auth: { type: 'none' }, supportsDcr: false }],
+    [{ prm: false, as: false, rmHeader: false }, undefined, {
+      transport: 'streamable-http', auth: { type: 'bearer' }, supportsDcr: false,
+    }],
+  ]) {
+    srv.set(opts);
+    assert.deepEqual(await probeRemoteMcp({ url: srv.mcpUrl, transport }), { url: srv.mcpUrl, ...expected });
+  }
+  srv.set({
+    mcpPath: '/deep/mcp', prmPath: '/.well-known/oauth-protected-resource', rmHeader: false,
+    as: { registration_endpoint: undefined }, wwwAuthScope: 'tools:run',
+  });
+  const fbRes = await probeRemoteMcp({ url: srv.mcpUrl });
+  assert.deepEqual(
+    [fbRes.auth.type, fbRes.supportsDcr, fbRes.auth.scopes, fbRes.auth.issuer], ['oauth2', false, ['tools:run'], undefined],
+  );
+  srv.set({ mcpStatus: 410 });
+  await assert.rejects(
+    () => probeRemoteMcp({ url: srv.mcpUrl }),
+    e => e instanceof HttpError && e.status === 400 && e.message.includes('HTTP 410') && e.message.includes('可能已经换了'),
+  );
+  for (const [label, opts] of [
+    ['wrong resource', { prm: { resource: 'http://127.0.0.1:1/' } }],
+    ['sibling resource', { prm: o => ({ resource: `${o}/other` }) }],
+    ['malformed PRM', { prm: { resource: undefined, authorization_servers: undefined } }],
+    ['issuer origin', { as: { issuer: 'https://evil-issuer.example.test' } }],
+    ['issuer path', { as: o => ({ issuer: `${o}/tenant` }) }],
+    ['issuer userinfo', { as: o => ({ issuer: o.replace(/^http:\/\//, 'http://user:pass@') }) }],
+    ['missing PKCE', { as: { code_challenge_methods_supported: undefined } }],
+    ['plain PKCE', { as: { code_challenge_methods_supported: ['plain'] } }],
+  ]) {
+    srv.set(opts);
+    await assert.rejects(disc, { status: 502 }, label);
+  }
+  srv.set({ prm: o => ({ resource: o }), as: o => ({ issuer: `${o}/` }) });
+  const prefixDisc = await disc();
+  assert.deepEqual([prefixDisc.resource, prefixDisc.authorizationServer], [srv.origin, `${srv.origin}/`]);
+  // Redirects rejected on AS metadata, /register, /token, explicit PRM; skipped on well-known guesses -> OIDC.
+  srv.set({ redirectPath: '/.well-known/oauth-authorization-server' });
+  await assert.rejects(() => probeRemoteMcp({ url: srv.mcpUrl }), { status: 502 });
+  srv.set({ redirectPath: '/register' });
+  const redirDisc = await disc();
+  await assert.rejects(
+    () => registerDynamicClient({ discovery: redirDisc, redirectUri: 'http://127.0.0.1:18080/cb', policy: 'allow-lan' }),
+    { status: 502 },
+  );
+  const redirTok = await localDcr(t, { redirectPath: '/token' });
+  await completeAuth(redirTok.oauth, redirTok.row.id, 'c-redir', {}, { status: 502 });
+  srv.set({ oidcFallback: true, rmHeader: false });
+  const probed = await probeRemoteMcp({ url: srv.mcpUrl });
+  assert.deepEqual([probed.auth.type, probed.auth.tokenUrl, probed.auth.issuer], ['oauth2', `${srv.origin}/token`, srv.origin]);
+  srv.opts.rmHeader = true;
+  await assert.rejects(
+    () => probeRemoteMcp({ url: srv.mcpUrl }), e => e instanceof HttpError && e.status === 502 && /重定向/.test(e.message),
+  );
+  for (const url of ['http://169.254.169.254/latest/meta-data', 'http://mcp.example.test/.well-known/oauth-protected-resource']) {
+    await assert.rejects(() => discoverRemoteMcpOAuth('https://mcp.example.test/mcp', {
+      policy: 'public-only', resourceMetadataUrl: new URL(url), resolveDns: async () => [toAddr('93.184.216.34')],
+    }), { status: 502 }, url);
+  }
+  srv.set({ strictRedirect: true, fallbackBasic: true, as: { token_endpoint_auth_methods_supported: undefined } });
+  const strictDisc = await disc();
+  await assert.rejects(
+    () => registerDynamicClient({ discovery: strictDisc, redirectUri: 'http://192.168.1.50:18080/cb', policy: 'allow-lan' }),
+    e => e instanceof HttpError && e.status === 502 && e.message.includes('GROKBOT_PUBLIC_URL') && e.message.includes('HTTPS'),
+  );
+  srv.state.regMethods.length = 0;
+  const reg = await registerDynamicClient({
+    discovery: strictDisc, redirectUri: 'http://127.0.0.1:18080/cb', policy: 'allow-lan',
+  });
+  assert.deepEqual([srv.state.regMethods, reg.tokenEndpointAuthMethod], [['none', 'client_secret_basic'], 'client_secret_basic']);
+});
+
+test('ConnectorOAuth DCR lifecycle: reuse, renewal, auth methods, RFC 9207 iss, eviction', { skip: !dependencies }, async t => {
+  const { dir, srv, store, row, oauth } = await localDcr(t);
+  const [rev0, upd0, actor] = [store.data.revision, row.updatedAt, { kind: 'admin', hash: 'adm' }];
+  const beginId = async origin =>
+    new URL((await oauth.begin('dcr-local', origin, actor, 'admin')).authorizationUrl).searchParams.get('client_id');
+  const first = await oauth.begin('dcr-local', 'http://127.0.0.1:18080', actor, 'admin');
+  const u1 = new URL(first.authorizationUrl);
+  assert.deepEqual([srv.state.registerCalls, store.data.revision, row.updatedAt, row.auth.clientId], [1, rev0, upd0, undefined]);
+  assert.deepEqual([u1.searchParams.get('client_id'), u1.searchParams.get('code_challenge_method')], ['client+id-1', 'S256']);
+  assert.deepEqual(
+    [await beginId('http://127.0.0.1:18080'), await beginId('http://localhost:18080'), await beginId('http://127.0.0.1:18080')],
+    ['client+id-1', 'client+id-2', 'client+id-1'],
+  );
+  assert.equal(srv.state.registerCalls, 2);
+  assert.deepEqual(
+    await oauth.complete(new URLSearchParams({ state: first.stateId, code: 'c1' })), { ok: true, returnTo: 'admin' },
+  );
+  assert.deepEqual(await oauth.headers(row), { authorization: 'Bearer access-tok-1' });
+  // Forgotten client drops dead registration, renews on next begin(), and survives reload.
+  srv.state.clients.delete('client+id-1');
+  const forgotten = await oauth.begin('dcr-local', 'http://127.0.0.1:18080', actor, 'admin');
+  srv.opts.rejectUnknown = true;
+  await assert.rejects(() => oauth.complete(new URLSearchParams({ state: forgotten.stateId, code: 'cx' })), { status: 502 });
+  assert.equal(store.findRegistration(srv.origin, 'http://127.0.0.1:18080/connectors/oauth/callback'), null);
+  assert.equal(await beginId('http://127.0.0.1:18080'), 'client+id-3');
+  const reloadedOAuth = new ConnectorOAuth(await new ConnectorStore(dir).load());
+  const afterReload = await reloadedOAuth.begin('dcr-local', 'http://127.0.0.1:18080', actor, 'admin');
+  const reloadId = new URL(afterReload.authorizationUrl).searchParams.get('client_id');
+  assert.deepEqual([reloadId, srv.state.registerCalls], ['client+id-3', 3]);
+  // Token auth methods (client_secret_basic, client_secret_post, none) on code + refresh grants.
+  const basic = Buffer.from(`${encodeURIComponent('client+id-1')}:${encodeURIComponent('sec/ret+val=1')}`).toString('base64');
+  for (const method of ['client_secret_basic', 'client_secret_post', 'none']) {
+    const fx = await localDcr(t, { as: { token_endpoint_auth_methods_supported: [method] }, regAuthMethod: method });
+    await completeAuth(fx.oauth, fx.row.id, 'code-1');
+    const cred = fx.store.unseal(fx.row.credential);
+    assert.deepEqual([cred.dcr, cred.tokenEndpointAuthMethod], [true, method]);
+    fx.row.credential = fx.store.seal({ ...cred, expiresAt: Date.now() - 10_000 });
+    assert.deepEqual(await fx.oauth.headers(fx.row), { authorization: 'Bearer access-tok-2' });
+    for (const [i, grant] of ['authorization_code', 'refresh_token'].entries()) {
+      const { grantType, authorization, form } = fx.srv.state.tokenCalls[i];
+      assert.deepEqual([grantType, authorization, form.client_id, form.client_secret], [
+        grant, method === 'client_secret_basic' ? `Basic ${basic}` : null,
+        method === 'client_secret_basic' ? undefined : 'client+id-1',
+        method === 'client_secret_post' ? 'sec/ret+val=1' : undefined,
+      ]);
+    }
+  }
+  // RFC 9207 iss exact match (manual + advertised) and manual plain-HTTP token fetch.
+  srv.set({ as: { authorization_response_iss_parameter_supported: true } });
+  const issuer = 'https://auth.example.test';
   await store.save({
-    id: "dcr-err",
-    name: "DCR Err",
-    url: `${tokenSrv.origin}/mcp`,
-    auth: { type: "oauth2" },
+    id: 'manual-iss', name: 'M', url: 'https://mcp.public.test/mcp',
+    auth: { type: 'oauth2', authorizationUrl: `${issuer}/a`, tokenUrl: `${srv.origin}/token`, clientId: 'cid', issuer },
   });
-  const row = store.find("dcr-err");
-  const authServer = tokenSrv.origin;
-  const redirectUri = "http://127.0.0.1:18080/connectors/oauth/callback";
-  const oauth = new ConnectorOAuth(store);
+  const manualOAuth = new ConnectorOAuth(store, { resolveDns: async () => [toAddr('93.184.216.34')] });
+  await completeAuth(manualOAuth, 'manual-iss', 'c1', { iss: `${issuer}/` }, { status: 400 });
+  assert.deepEqual(await completeAuth(manualOAuth, 'manual-iss', 'c2', { iss: issuer }), { ok: true, returnTo: 'client' });
+  assert.equal(srv.state.tokenCalls.at(-1).form.client_id, 'cid');
+  await completeAuth(oauth, row.id, 'c4', {}, { status: 400 });
+  await completeAuth(oauth, row.id, 'c5', { iss: `${srv.origin}/` }, { status: 400 });
+  assert.deepEqual(await completeAuth(oauth, row.id, 'c6', { iss: srv.origin }), { ok: true, returnTo: 'client' });
+  // DCR token errors: keep registration on 401/400 invalid_grant; drop on invalid_client or bare/object 401.
+  const redir = 'http://127.0.0.1:18080/connectors/oauth/callback';
+  const baseReg = { authorizationServer: srv.origin, redirectUri: redir, tokenEndpointAuthMethod: 'client_secret_basic' };
+  for (const [id, status, body, keep] of [
+    ['cid-keep-401', 401, { error: 'invalid_grant' }, true], ['cid-drop-400', 400, { error: 'invalid_client' }, false],
+    ['cid-bare-401', 401, 'Unauthorized', false], ['cid-obj-401', 401, { error: { code: 401 } }, false],
+    ['cid-keep-400', 400, { error: 'invalid_grant' }, true],
+  ]) {
+    await store.saveRegistration({ ...baseReg, clientId: id, clientSecret: store.seal('sec'), createdAt: Date.now() });
+    srv.opts.tokenReply = { status, body };
+    const rt = { ...baseReg, dcr: true, tokenUrl: `${srv.origin}/token`, clientId: id, clientSecret: 'sec', policy: 'allow-lan' };
+    await assert.rejects(() => oauth.exchange(row, { grant_type: 'refresh_token', refresh_token: 'rt' }, rt), { status: 502 });
+    assert.equal(store.findRegistration(srv.origin, redir)?.clientId ?? null, keep ? id : null, id);
+  }
+});
 
-  const seedRegistration = async (clientId) => {
-    await store.saveRegistration({
-      authorizationServer: authServer,
-      redirectUri,
-      clientId,
-      clientSecret: store.seal("secret-val"),
-      tokenEndpointAuthMethod: "client_secret_basic",
-      createdAt: Date.now(),
-    });
-    return {
-      dcr: true,
-      tokenUrl: `${tokenSrv.origin}/token`,
-      clientId,
-      clientSecret: "secret-val",
-      authorizationServer: authServer,
-      redirectUri,
-      tokenEndpointAuthMethod: "client_secret_basic",
-      policy: "allow-lan",
-    };
+test('grokbot-app remote-mcp DCR checks pinned URLs, public-only, and export hygiene', { skip: !dependencies }, async t => {
+  const [dir, pub, auth] = [await tempDir(t), 'https://mcp.example.test', 'https://auth.example.test'];
+  const base = { authEp: `${auth}/authorize`, tokenEp: `${auth}/token`, prmAs: auth, ip: '93.184.216.34' };
+  const cfg = { ...base };
+  const jRes = (b, s = 200, h = {}) =>
+    new Response(JSON.stringify(b), { status: s, headers: { 'content-type': 'application/json', ...h } });
+  const prmUrl = `${pub}/.well-known/oauth-protected-resource/mcp`;
+  const mockFetch = async (input, init = {}) => {
+    const href = new URL(typeof input === 'string' || input instanceof URL ? input : input.url).href;
+    if (href === `${pub}/mcp`) return jRes({}, 401, { 'www-authenticate': `Bearer resource_metadata="${prmUrl}"` });
+    if (href === prmUrl) return jRes({ resource: `${pub}/mcp`, authorization_servers: [cfg.prmAs] });
+    if (href === `${auth}/.well-known/oauth-authorization-server`) {
+      return jRes({
+        issuer: auth, authorization_endpoint: cfg.authEp, token_endpoint: cfg.tokenEp, registration_endpoint: `${auth}/register`,
+        response_types_supported: ['code'], code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['client_secret_basic'], authorization_response_iss_parameter_supported: true,
+      });
+    }
+    if (href === `${auth}/register`) {
+      return jRes({
+        client_id: 'pub-dcr-cid', client_secret: 'pub-dcr-secret',
+        redirect_uris: JSON.parse(String(init.body ?? '{}')).redirect_uris, token_endpoint_auth_method: 'client_secret_basic',
+      }, 201);
+    }
+    if (href === `${auth}/token`) {
+      return jRes({ access_token: 'pub-access-tok', refresh_token: 'pub-refresh-tok', token_type: 'Bearer', expires_in: 3600 });
+    }
+    return new Response('404', { status: 404 });
   };
+  const connectors = await new Connectors(dir, { resolveDns: async () => [toAddr(cfg.ip)], discoveryFetch: mockFetch }).load();
+  t.after(() => connectors.close());
+  const hostCall = async () => assert.fail('unexpected hostCall');
+  const plugins = await new Plugins(dir, { connectors, skills: await new Skills(dir).load(), hostCall }).load();
+  const apps = await new Applications({ connectors, plugins, hostCall }).load();
+  const dcrPkg = makeRemotePkg('cloud-dcr', `${pub}/mcp`, {
+    type: 'oauth2', authorizationUrl: `${auth}/authorize`, tokenUrl: `${auth}/token`,
+  });
+  const callB = (n, a) => connectors.mcp.call(BUILDER_ID, n, a).then(r => JSON.parse(r.content[0].text));
+  assert.deepEqual([
+    (await callB('validate_application', { package: dcrPkg })).valid, (await callB('submit_application', { package: dcrPkg })).id,
+  ], [true, 'cloud-dcr']);
+  const begin = () => connectors.oauth.begin('cloud-dcr', 'https://host.example.test', { kind: 'admin', hash: 'adm' }, 'admin');
+  for (const patch of [
+    { ip: '127.0.0.1' }, { ip: '10.0.0.5' }, { ip: '169.254.169.254' },
+    { prmAs: 'http://auth.example.test' }, { authEp: `${auth}/hijacked-a` }, { tokenEp: `${auth}/hijacked-t` },
+  ]) {
+    Object.assign(cfg, base, patch);
+    await assert.rejects(begin, { status: 502 }, JSON.stringify(patch));
+  }
+  Object.assign(cfg, base);
+  await connectors.oauth.complete(new URLSearchParams({ state: (await begin()).stateId, code: 'pkg', iss: auth }));
+  const exp = apps.export('cloud-dcr');
+  assert.equal(exp.runtime.auth.clientId, undefined);
+  assert.doesNotMatch(JSON.stringify(exp), /pub-dcr-cid|pub-dcr-secret|pub-access-tok|pub-refresh-tok/);
+});
 
-  // 1. 401 invalid_grant must NOT drop a valid shared DCR registration.
-  const runtime1 = await seedRegistration("cid-keep");
-  nextReply = { status: 401, body: JSON.stringify({ error: "invalid_grant" }) };
-  await assert.rejects(
-    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-1" }, runtime1),
-    { status: 502 },
-  );
-  assert.equal(store.findRegistration(authServer, redirectUri)?.clientId, "cid-keep");
-
-  // 2. 400 invalid_client must drop the registration.
-  nextReply = { status: 400, body: JSON.stringify({ error: "invalid_client" }) };
-  await assert.rejects(
-    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-1" }, runtime1),
-    { status: 502 },
-  );
-  assert.equal(store.findRegistration(authServer, redirectUri), null);
-
-  // 3. Bare 401 without an OAuth error code must also drop the registration.
-  const runtime2 = await seedRegistration("cid-bare-401");
-  nextReply = { status: 401, body: "Unauthorized" };
-  await assert.rejects(
-    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-2" }, runtime2),
-    { status: 502 },
-  );
-  assert.equal(store.findRegistration(authServer, redirectUri), null);
-
-  // 4. A 401 whose "error" is not an OAuth error code string (non-standard object) counts as bare.
-  const runtime3 = await seedRegistration("cid-object-401");
-  nextReply = { status: 401, body: JSON.stringify({ error: { code: 401, message: "Unauthorized" } }) };
-  await assert.rejects(
-    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-3" }, runtime3),
-    { status: 502 },
-  );
-  assert.equal(store.findRegistration(authServer, redirectUri), null);
-
-  // 5. Other 400 errors keep the registration.
-  const runtime4 = await seedRegistration("cid-keep-400");
-  nextReply = { status: 400, body: JSON.stringify({ error: "invalid_grant" }) };
-  await assert.rejects(
-    () => oauth.exchange(row, { grant_type: "refresh_token", refresh_token: "rt-4" }, runtime4),
-    { status: 502 },
-  );
-  assert.equal(store.findRegistration(authServer, redirectUri)?.clientId, "cid-keep-400");
+test('POST /admin/api/apps/probe enforces admin auth + CSRF and never mutates catalog', { skip: !fullServerDeps }, async t => {
+  const core = await startServer(t, (_req, res) => sendJson(res, 200, null));
+  const mockMcp = await startMockOAuthMcpServer(t, {
+    prm: { scopes_supported: ['read', 'write'] }, as: { authorization_response_iss_parameter_supported: true },
+  });
+  const { host, origin, headers, api } = await startAdminHost(t, {
+    hostUrl: core.origin, vncUrl: core.origin, forkVncUrl: core.origin, internalToken: 'c'.repeat(40),
+    connectorOptions: { resolveDns: async () => [toAddr('127.0.0.1')] },
+  });
+  const rawProbe = hdrs => fetch(`${origin}/admin/api/apps/probe`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...hdrs }, body: JSON.stringify({ url: mockMcp.mcpUrl }),
+  });
+  assert.equal((await rawProbe({ cookie: headers.cookie })).status, 403);
+  assert.equal((await rawProbe({ 'x-grokbot-csrf': '1' })).status, 401);
+  const { data: sd } = host.connectors.store;
+  const snap = () => [sd.connectors.length, sd.registrations.length, sd.revision];
+  const before = snap();
+  const data = await (await api('POST', '/admin/api/apps/probe', {
+    url: mockMcp.mcpUrl, transport: 'streamable-http',
+  }, 200)).json();
+  assert.deepEqual(data, {
+    url: mockMcp.mcpUrl, transport: 'streamable-http', supportsDcr: true,
+    auth: {
+      type: 'oauth2', authorizationUrl: `${mockMcp.origin}/authorize`, tokenUrl: `${mockMcp.origin}/token`,
+      scopes: ['read', 'write'], issuer: mockMcp.origin, resource: mockMcp.mcpUrl,
+    },
+  });
+  assert.deepEqual([mockMcp.state.registerCalls, snap()], [0, before]);
+  mockMcp.opts.mcpStatus = 404;
+  assert.match((await (await api('POST', '/admin/api/apps/probe', { url: mockMcp.mcpUrl }, 400)).json()).error, /HTTP 404/);
 });

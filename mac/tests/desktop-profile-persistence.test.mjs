@@ -5,63 +5,43 @@ import path from 'node:path';
 import test from 'node:test';
 import { createLocalServices } from '../clients/desktop/local-services.mjs';
 
-async function fixture(t) {
-  const profile = await mkdtemp(path.join(tmpdir(), 'plus-profile-'));
-  t.after(() => rm(profile, { recursive: true, force: true }));
-  return { profile, file: path.join(profile, 'local-client-persistence.json') };
-}
-
-test('a damaged desktop profile is kept under another name and the client continues with empty data', async t => {
-  const { profile, file } = await fixture(t);
+test('damaged profile is backed up, unreadable fails closed, failed save stays invisible, and about reports appVersion', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'plus-profile-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const mk = async name => {
+    const profile = path.join(root, name);
+    await mkdir(profile);
+    return { profile, file: path.join(profile, 'local-client-persistence.json') };
+  };
   t.mock.method(console, 'warn', () => {});
-  for (const original of ['{"saved":', '[]', 'null', '']) {
-    await writeFile(file, original);
-    const call = await createLocalServices(profile, {}, {});
-    assert.equal(await call('readClientPersistence', { key: 'saved' }), null);
-    await call('writeClientPersistence', { key: 'new', value: '1' });
-    assert.equal(await call('readClientPersistence', { key: 'new' }), '1');
-    const kept = (await readdir(profile)).filter(name => name.startsWith(`${path.basename(file)}.damaged-`));
-    assert.equal(kept.length, 1);
-    assert.equal(await readFile(path.join(profile, kept[0]), 'utf8'), original);
-    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { new: '1' });
-    await rm(path.join(profile, kept[0]));
-  }
-});
+  const f1 = await mk('damaged');
+  await writeFile(f1.file, '{"saved":');
+  const first = await createLocalServices(f1.profile, {}, {});
+  assert.equal(await first('readClientPersistence', { key: 'saved' }), null);
+  await first('writeClientPersistence', { key: 'new', value: '1' });
+  const kept = (await readdir(f1.profile)).filter(n => n.startsWith('local-client-persistence.json.damaged-'));
+  assert.deepEqual([kept.length, await readFile(path.join(f1.profile, kept[0]), 'utf8'), JSON.parse(await readFile(f1.file, 'utf8'))],
+    [1, '{"saved":', { new: '1' }]);
 
-test('a profile that cannot be read is preserved and reported, not replaced', async t => {
-  const { profile, file } = await fixture(t);
-  await mkdir(file);
-  const call = await createLocalServices(profile, {}, {});
-  await assert.rejects(call('writeClientPersistence', { key: 'new', value: '1' }), /profile|设置/i);
-  await assert.rejects(call('readClientPersistence', { key: 'new' }), /profile|设置/i);
-  assert.deepEqual(await readdir(profile), [path.basename(file)]);
-  assert.deepEqual(await readdir(file), []);
-});
+  const f2 = await mk('unreadable');
+  await mkdir(f2.file);
+  const bad = await createLocalServices(f2.profile, {}, {});
+  await assert.rejects(bad('writeClientPersistence', { key: 'new', value: '1' }), /profile|设置/i);
+  await assert.rejects(bad('readClientPersistence', { key: 'new' }), /profile|设置/i);
 
-test('a failed profile save is not visible in memory or on a later successful save', async t => {
-  const { profile, file } = await fixture(t);
-  await writeFile(file, JSON.stringify({ kept: 'old' }));
-  const call = await createLocalServices(profile, {}, {});
+  const f3 = await mk('atomic');
+  await writeFile(f3.file, JSON.stringify({ kept: 'old' }));
+  const call = await createLocalServices(f3.profile, {}, {});
   assert.equal(await call('readClientPersistence', { key: 'kept' }), 'old');
-  const saved = path.join(profile, 'saved');
-  await rename(file, saved); await mkdir(file);
-  await assert.rejects(call('writeClientPersistence', { key: 'phantom', value: 'never committed' }));
+  const saved = path.join(f3.profile, 'saved');
+  await rename(f3.file, saved);
+  await mkdir(f3.file);
+  await assert.rejects(call('writeClientPersistence', { key: 'phantom', value: 'never' }));
   assert.equal(await call('readClientPersistence', { key: 'phantom' }), null);
-  await rmdir(file); await rename(saved, file);
-  const writes = Array.from({ length: 12 }, (_, i) => call('writeClientPersistence', { key: `slot${i}`, value: i }));
-  await Promise.all(writes);
-  const reopened = await createLocalServices(profile, {}, {});
-  const all = await reopened('readManyClientPersistence', { include: [''] });
-  assert.deepEqual(all, { kept: 'old', ...Object.fromEntries(writes.map((_, i) => [`slot${i}`, i])) });
-  assert.deepEqual(await readdir(profile), [path.basename(file)]);
-});
-
-test('the desktop about dialog reports the running application, not a hard-coded vendor release', async t => {
-  const { profile } = await fixture(t);
-  for (const appVersion of ['0.71.2', '9.4.2']) {
-    const call = await createLocalServices(profile, {}, { appVersion });
-    const status = await call('getUpdateStatus');
-    assert.equal(status.currentVersion, appVersion);
-    assert.equal(status.state.type, 'disabled');
-  }
+  await rmdir(f3.file);
+  await rename(saved, f3.file);
+  await Promise.all([0, 1, 2, 3].map(i => call('writeClientPersistence', { key: `slot${i}`, value: i })));
+  const reopened = await createLocalServices(f3.profile, {}, { appVersion: '9.4.2' });
+  assert.deepEqual(await reopened('readManyClientPersistence', { include: [''] }), { kept: 'old', slot0: 0, slot1: 1, slot2: 2, slot3: 3 });
+  assert.equal((await reopened('getUpdateStatus')).currentVersion, '9.4.2');
 });

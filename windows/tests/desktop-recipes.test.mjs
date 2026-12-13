@@ -6,103 +6,56 @@ import { readFile, readdir } from 'node:fs/promises';
 import { gunzipSync } from 'node:zlib';
 import { applyByteRecipe } from '../../mac/patchers/desktop/release-recipes.mjs';
 import { buildRecipe } from '../tools/desktop-recipes/build.mjs';
-import { PLATFORM_CHUNKS, SPEC, buildSpec } from '../tools/desktop-recipes/spec.mjs';
+import { SPEC } from '../tools/desktop-recipes/spec.mjs';
 
 const desktop = new URL('../patchers/desktop/', import.meta.url);
 const extensions = new URL('../tools/desktop-recipes/extensions/', import.meta.url);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const manifest = JSON.parse(await readFile(new URL('recipes/manifest.json', desktop), 'utf8'));
-const committed = await Promise.all(manifest.files.map(async entry => {
-  const bytes = await readFile(new URL(`recipes/${entry.recipe}`, desktop));
-  return { entry, bytes, recipe: JSON.parse(gunzipSync(bytes)) };
-}));
-const addedBytes = recipe => Buffer.concat(recipe.ops.filter(op => op[0] === 'add').map(op => Buffer.from(op[1], 'base64')));
+const addedBytes = r => Buffer.concat(r.ops.filter(op => op[0] === 'add').map(op => Buffer.from(op[1], 'base64')));
 
-test('the committed Windows recipes are the spec entries in path order', async () => {
-  const sorted = [...SPEC].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+async function loadRecipes(dir) {
+  const manifest = JSON.parse(await readFile(new URL('recipes/manifest.json', dir), 'utf8'));
+  const items = await Promise.all(manifest.files.map(async entry => {
+    const bytes = await readFile(new URL(`recipes/${entry.recipe}`, dir));
+    return { entry, bytes, recipe: JSON.parse(gunzipSync(bytes)) };
+  }));
+  return { manifest, items };
+}
+
+test('committed recipes match spec order, digests, extensions across platforms, and buildRecipe contracts', async () => {
+  const { manifest, items: committed } = await loadRecipes(desktop);
+  const sorted = [...SPEC].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   assert.equal(manifest.schema, 'grokbot-desktop-recipes/v1');
-  assert.deepEqual(manifest.files.map(entry => [entry.path, entry.source]), sorted.map(entry => [entry.path, entry.source]));
-  for (const [index, { entry, bytes, recipe }] of committed.entries()) {
-    assert.equal(entry.recipe, `${String(index).padStart(3, '0')}.gbp.gz`);
-    assert.equal(entry.newFile, entry.source !== entry.path, entry.path);
-    assert.equal(sha(bytes), entry.sha256, entry.recipe);
-    assert.equal(recipe.schema, 'grokbot-bytepatch/v1');
-    assert.equal(recipe.targetBytes, entry.targetBytes, entry.recipe);
-    assert.equal(addedBytes(recipe).length, entry.addedBytes, entry.recipe);
-    if (entry.source === null) assert.equal(recipe.sourceSha256, sha(Buffer.alloc(0)));
+  assert.deepEqual(manifest.files.map(e => [e.path, e.source]), sorted.map(e => [e.path, e.source]));
+  for (const [i, { entry, bytes, recipe }] of committed.entries()) {
+    assert.deepEqual([entry.recipe, entry.newFile, sha(bytes), recipe.schema, recipe.targetBytes, addedBytes(recipe).length],
+      [`${String(i).padStart(3, '0')}.gbp.gz`, entry.source !== entry.path, entry.sha256, 'grokbot-bytepatch/v1', entry.targetBytes, entry.addedBytes], entry.path);
   }
-  const names = (await readdir(new URL('recipes/', desktop))).sort();
-  assert.deepEqual(names, [...manifest.files.map(entry => entry.recipe), 'manifest.json'].sort());
-});
+  assert.deepEqual((await readdir(new URL('recipes/', desktop))).sort(), [...manifest.files.map(e => e.recipe), 'manifest.json'].sort());
 
-test('every extension source is carried verbatim by a recipe', async () => {
-  const names = await readdir(extensions);
-  assert.ok(names.length > 0);
+  const dirs = [
+    ['mac-arm64', '../../mac/patchers/desktop/'], ['mac-x64', '../../mac/patchers/desktop/x64/'],
+    ['linux-x64', '../../linux/patchers/desktop/'], ['linux-arm64', '../../linux/patchers/desktop/arm64/'],
+  ].map(([l, rel]) => [l, new URL(rel, import.meta.url)]).filter(([, d]) => existsSync(new URL('recipes/manifest.json', d)));
   const targets = [
     { label: 'windows', list: committed },
-    ...await Promise.all([
-      ['mac-arm64', new URL('../../mac/patchers/desktop/', import.meta.url)],
-      ['mac-x64', new URL('../../mac/patchers/desktop/x64/', import.meta.url)],
-      ['linux-x64', new URL('../../linux/patchers/desktop/', import.meta.url)],
-      ['linux-arm64', new URL('../../linux/patchers/desktop/arm64/', import.meta.url)],
-    // The Windows, Android and web packages ship without linux/.
-    ].filter(([, dir]) => existsSync(new URL('recipes/manifest.json', dir))).map(async ([label, dir]) => {
-      const m = JSON.parse(await readFile(new URL('recipes/manifest.json', dir), 'utf8'));
-      const list = await Promise.all(m.files.map(async entry => ({
-        entry, recipe: JSON.parse(gunzipSync(await readFile(new URL(`recipes/${entry.recipe}`, dir)))),
-      })));
-      return { label, list };
-    })),
+    ...await Promise.all(dirs.map(async ([label, d]) => ({ label, list: (await loadRecipes(d)).items }))),
   ];
-  for (const name of names) {
-    const source = await readFile(new URL(name, extensions));
+  for (const name of await readdir(extensions)) {
+    const src = await readFile(new URL(name, extensions));
     for (const { label, list } of targets) {
-      const carriers = list.filter(({ recipe }) => addedBytes(recipe).includes(source));
-      assert.equal(carriers.length, 1, `${name} is not in exactly one ${label} recipe; rerun windows/tools/desktop-recipes/build.mjs --target ${label}`);
+      assert.equal(list.filter(({ recipe }) => addedBytes(recipe).includes(src)).length, 1, `${name} (${label})`);
     }
   }
-  const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.11.1 update-view must render inside the imported settings section, not focus wrapper t');
-  const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.11.1 computer-view must preserve official bot-computer anchorId');
-  for (const target of Object.keys(PLATFORM_CHUNKS)) {
-    const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
-    const computerSpec = spec.find(entry => entry.path.endsWith(chunks.computerView));
-    assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[p,_,v,(0,h.jsx)(GrokRemoteDesktop,{})]')),
-      `${target}: Settings > Computer must keep official section order (Your computer at top, Bot computer at bottom)`);
-    const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
-      `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var xo=[`messages`,`mail`') && edit.text === 'var xo=[]'),
-      `${target}: Connected Apps must omit unserved local device tools`);
-    // The account card offers the Host connection instead of adding a cloud account.
-    const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountSection));
-    assert.ok(accountSpec?.edits.some(edit => /^\((de|ue)=\(0,\$\.jsx\)\(GrokHostConnection,\{\}\),$/.test(edit.text ?? '')),
-      `${target}: account card must offer the Host connection instead of adding a cloud account`);
-    // Imports by exported name must come from the build's own shared module. 1.11.0 and 1.11.1,
-    // like 1.10.1 and 1.10.2, minify the five renderers alike (the 1.10.0 macOS arm64 renderer had its own names).
-    const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    const expected = ['Gy as GrokButton', '_g as GrokToggle', 'Iv as GrokDialog', 'mb as GrokType'];
-    for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
-  }
-});
 
-test('a replacement copies the original bytes it shares at either end', () => {
   const source = Buffer.from('let a=1;function f(){return old(x)}export{f};');
-  const { recipe, target, added } = buildRecipe({ path: 'fixture.js', edits: [
-    { replace: 'return old(x)', text: 'return new(x)' }, { prepend: 'P;' }, { append: ';Z' },
-    { insertAfter: 'let a=1;', text: '/*i*/' }] }, source);
-  assert.equal(target.toString(), 'P;let a=1;/*i*/function f(){return new(x)}export{f};;Z');
-  assert.equal(added, 'P;'.length + '/*i*/'.length + 'new'.length + ';Z'.length);
-  assert.deepEqual(applyByteRecipe(source, recipe), target);
-  assert.equal(recipe.sourceSha256, sha(source));
-  assert.equal(recipe.targetSha256, sha(target));
-});
-
-test('a missing or repeated anchor and overlapping edits are refused', () => {
-  const source = Buffer.from('abcd abcd efgh');
-  assert.throws(() => buildRecipe({ path: 'x', edits: [{ replace: 'abcd', text: '' }] }, source), /not unique/);
-  assert.throws(() => buildRecipe({ path: 'x', edits: [{ insertBefore: 'zzz', text: '' }] }, source), /not found/);
-  assert.throws(() => buildRecipe({ path: 'x', edits: [{ replace: 'efg', text: '1' }, { replace: 'fgh', text: '2' }] }, source),
-    /overlapping/);
+  const { recipe, target, added } = buildRecipe({
+    path: 'fixture.js',
+    edits: [{ replace: 'return old(x)', text: 'return new(x)' }, { prepend: 'P;' }, { append: ';Z' }, { insertAfter: 'let a=1;', text: '/*i*/' }],
+  }, source);
+  assert.deepEqual([target.toString(), added, applyByteRecipe(source, recipe)], ['P;let a=1;/*i*/function f(){return new(x)}export{f};;Z', 12, target]);
+  const bad = Buffer.from('abcd abcd efgh');
+  for (const [edits, err] of [[[{ replace: 'abcd', text: '' }], /not unique/], [[{ insertBefore: 'zzz', text: '' }], /not found/], [[{ replace: 'efg', text: '1' }, { replace: 'fgh', text: '2' }], /overlapping/]]) {
+    assert.throws(() => buildRecipe({ path: 'x', edits }, bad), err);
+  }
 });

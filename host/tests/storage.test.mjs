@@ -2,23 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { syncRenamedDirectory } from '../server/storage.mjs';
 
-function handle(sync) {
-  let closed = false;
-  return { sync, close: async () => { closed = true; }, get closed() { return closed; } };
-}
+const handle = sync => ({ sync, closed: false, async close() { this.closed = true; } });
 
-test('Windows accepts EPERM only when syncing a renamed directory', async () => {
-  const error = Object.assign(new Error('directory fsync is unsupported'), { code: 'EPERM' });
-  const directory = handle(async () => { throw error; });
-  await syncRenamedDirectory('fixture', { platform: 'win32', openFile: async () => directory });
-  assert.equal(directory.closed, true);
-});
+test('syncRenamedDirectory ignores EPERM only on Windows and keeps other sync errors fatal', async () => {
+  const winDir = handle(async () => { throw Object.assign(new Error('unsupported'), { code: 'EPERM' }); });
+  await syncRenamedDirectory('fixture', { platform: 'win32', openFile: async () => winDir });
+  assert.equal(winDir.closed, true);
 
-test('directory sync failures remain fatal on other platforms and error codes', async () => {
   for (const [platform, code] of [['linux', 'EPERM'], ['win32', 'EIO']]) {
     const error = Object.assign(new Error('sync failure'), { code });
-    const directory = handle(async () => { throw error; });
-    await assert.rejects(syncRenamedDirectory('fixture', { platform, openFile: async () => directory }), error);
-    assert.equal(directory.closed, true);
+    const dir = handle(async () => { throw error; });
+    await assert.rejects(syncRenamedDirectory('fixture', { platform, openFile: async () => dir }), error);
+    assert.equal(dir.closed, true);
   }
 });

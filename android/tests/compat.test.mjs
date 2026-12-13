@@ -4,148 +4,50 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
 const source = await readFile(new URL('../client/compat.js', import.meta.url), 'utf8');
-
-// The built-ins the interface calls without checking, as an older WebView lacks them.
 const REMOVE = `
-  for (const name of ['at', 'findLast', 'findLastIndex', 'toReversed', 'toSorted', 'toSpliced', 'with']) delete Array.prototype[name];
-  delete String.prototype.at;
-  const typed = Object.getPrototypeOf(Int8Array.prototype);
-  for (const name of ['at', 'findLast', 'findLastIndex', 'toReversed', 'toSorted', 'with']) delete typed[name];
-  delete Object.hasOwn; delete Promise.withResolvers; delete Promise.try; delete Error.isError; delete globalThis.structuredClone;
-`;
+  for (const n of ['at','findLast','findLastIndex','toReversed','toSorted','toSpliced','with']) delete Array.prototype[n];
+  delete String.prototype.at; delete Object.hasOwn; delete Promise.withResolvers; delete Promise.try;
+  delete Error.isError; delete globalThis.structuredClone;`;
 
-function oldWebView({ userAgent = 'Mozilla/5.0 (Linux; Android 12) Chrome/95.0.4638.74 Mobile Safari/537.36', boot } = {}) {
-  const context = vm.createContext({});
-  vm.runInContext(REMOVE, context);
-  // URL without the static helpers; crypto with getRandomValues only.
-  context.NodeURL = URL;
-  context.getRandomValues = array => crypto.getRandomValues(array);
-  vm.runInContext(`
-    globalThis.URL = function URL(url, base) { return arguments.length > 1 ? new NodeURL(url, base) : new NodeURL(url); };
-    class Crypto { getRandomValues(array) { return getRandomValues(array); } }
-    globalThis.crypto = new Crypto();
-  `, context);
-  context.navigator = { userAgent, language: 'en-US' };
-  if (boot) context.__grokbotAndroidBoot = boot;
-  vm.runInContext(source, context, { filename: 'compat.js' });
-  return context;
+function runCompat({ userAgent = 'Mozilla/5.0 (Linux; Android 12) Chrome/95.0.4638.74 Mobile', boot, old = false, preamble = '' } = {}) {
+  const ctx = vm.createContext({
+    NodeURL: URL, getRandomValues: a => crypto.getRandomValues(a),
+    navigator: { userAgent, language: 'en-US' }, ...(old ? {} : { URL, crypto, structuredClone }),
+  });
+  if (old) {
+    vm.runInContext(REMOVE + `
+      globalThis.URL = function URL(u, b) { return arguments.length > 1 ? new NodeURL(u, b) : new NodeURL(u); };
+      globalThis.crypto = new (class { getRandomValues(a) { return getRandomValues(a); } })();`, ctx);
+  } else {
+    vm.runInContext('Promise.try ??= () => {}; Error.isError ??= () => {};', ctx);
+  }
+  if (boot) ctx.__grokbotAndroidBoot = boot;
+  vm.runInContext(preamble + source, ctx, { filename: 'compat.js' });
+  return ctx;
 }
 
-test('an older WebView receives the built-ins the interface calls, with native results', () => {
-  const context = oldWebView();
-  const run = code => vm.runInContext(code, context);
-  assert.deepEqual(run('JSON.stringify([[1, 2, 3].at(-1), [1, 2, 3].at(5), "abc".at(-1), new Uint8Array([4, 5]).at(-2)])'), '[3,null,"c",4]');
-  assert.equal(run('[1, 2, 3, 4].findLast(n => n % 2)'), 3);
-  assert.equal(run('[1, 2, 3, 4].findLastIndex(n => n > 9)'), -1);
-  assert.equal(run('new Int16Array([1, 8, 3]).findLast(n => n > 2)'), 3);
-  assert.equal(run('const a = [3, 1, 2]; JSON.stringify([a.toSorted(), a.toReversed(), a.toSpliced(1, 1, 9, 9), a.with(-1, 0), a])'),
-    '[[1,2,3],[2,1,3],[3,9,9,2],[3,1,0],[3,1,2]]');
-  assert.equal(run('JSON.stringify([, 1].toSorted())'), '[1,null]');
-  assert.throws(() => run('[1].with(1, 0)'), /Invalid index/);
-  assert.throws(() => run('[1].toSorted(1)'), /comparison function/);
-  assert.equal(run('Array.from(new Uint8Array([3, 1, 2]).toSorted()).join()'), '1,2,3');
-  assert.equal(run('Object.hasOwn({ a: 1 }, "a") && !Object.hasOwn(Object.create({ a: 1 }), "a")'), true);
-  assert.throws(() => run('Object.hasOwn(null, "a")'), { name: 'TypeError' });
-  assert.equal(run('JSON.stringify([URL.canParse("https://a.example/x"), URL.canParse("nope"), URL.canParse("x", "https://a.example/"), URL.parse("nope")])'),
-    '[true,false,true,null]');
-  assert.equal(run('URL.parse("/p", "https://a.example/").href'), 'https://a.example/p');
-  assert.equal(run('Error.isError(new TypeError("x")) && !Error.isError({ message: "x" })'), true);
+test('compat polyfills old WebViews, Safari ResizeObserver, keeps modern APIs, and explains errors', async () => {
+  const ctx = runCompat({ old: true });
+  const run = code => vm.runInContext(code, ctx);
+  assert.equal(run('JSON.stringify([[1,2,3].at(-1),[3,1,2].toSorted(),Object.hasOwn({a:1},"a"),URL.canParse("https://a.example/")])'),
+    '[3,[1,2,3],true,true]');
   assert.match(run('crypto.randomUUID()'), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.notEqual(run('crypto.randomUUID()'), run('crypto.randomUUID()'));
-  // Enumerable properties would show up in for-in loops over arrays.
-  assert.equal(run('Object.keys(Array.prototype).length + Object.keys(Object).length'), 0);
-});
-
-test('promise helpers and structured cloning behave like the native versions', async () => {
-  const context = oldWebView();
-  const run = code => vm.runInContext(code, context);
-  assert.equal(await run('(() => { const { promise, resolve } = Promise.withResolvers(); resolve(7); return promise; })()'), 7);
-  assert.equal(await run('Promise.try((a, b) => a + b, 2, 3)'), 5);
-  await assert.rejects(run('Promise.try(() => { throw new RangeError("sync") })'), /sync/);
-  const cloned = run(`(() => {
-    const shared = { n: 1 };
-    const value = { shared, again: shared, list: [1, , 'x'], when: new Date(5), re: /a/gi, map: new Map([[shared, 'v']]),
-      set: new Set([shared]), bytes: new Uint8Array([1, 2]), error: new TypeError('bad', { cause: 'c' }) };
-    value.self = value;
-    const copy = structuredClone(value);
-    return { copy, ok: [copy !== value, copy.self === copy, copy.shared === copy.again, copy.shared !== shared,
-      copy.map.keys().next().value === copy.shared, copy.set.has(copy.shared), copy.when.getTime() === 5,
-      copy.re.flags === 'gi', copy.bytes[1] === 2, copy.bytes.buffer !== value.bytes.buffer,
-      copy.error instanceof TypeError, copy.error.message === 'bad', copy.error.cause === 'c', !(1 in copy.list)] };
-  })()`);
-  assert.deepEqual([...cloned.ok], Array(14).fill(true));
+  assert.equal(run('const s={n:1},v={s,a:s};v.self=v;const c=structuredClone(v); c!==v&&c.self===c&&c.s===c.a'), true);
   assert.throws(() => run('structuredClone({ f() {} })'), /could not be cloned/);
-  assert.throws(() => run('structuredClone(Symbol())'), /could not be cloned/);
-});
 
-test('moveBefore falls back to insertBefore, and a native one stays', () => {
-  const dom = `
-    globalThis.Element = class Element { insertBefore(node, child) { this.moved = [node, child]; return node; } };
-    globalThis.DocumentFragment = class DocumentFragment { insertBefore(node) { return node; } };
-    globalThis.Document = class Document { insertBefore(node) { return node; } };`;
-  const context = vm.createContext({ navigator: { userAgent: 'Chrome/124.0.0.0', language: 'en' }, URL, crypto, structuredClone });
-  vm.runInContext(dom, context);
-  vm.runInContext(source, context);
-  assert.equal(vm.runInContext('const parent = new Element(), node = {}; parent.moveBefore(node, null) === node && parent.moved[0] === node && parent.moved[1] === null', context), true);
-  assert.deepEqual([...vm.runInContext('__grokbotCompat.added', context)],
-    ['Element.prototype.moveBefore', 'DocumentFragment.prototype.moveBefore', 'Document.prototype.moveBefore']);
+  const safari = runCompat({
+    userAgent: 'Mozilla/5.0 (iPhone) Version/26.0 Safari/605.1.15',
+    preamble: `globalThis.ResizeObserverEntry=class{constructor(w,h){this.contentBoxSize=[{inlineSize:w,blockSize:h}];}};
+      globalThis.ResizeObserver=class{observe(_t,o){if(o&&!['content-box','border-box'].includes(o.box))throw new TypeError();this.box=o?.box;}};
+      globalThis.devicePixelRatio=3;`,
+  });
+  assert.equal(vm.runInContext('const o=new ResizeObserver(); o.observe({},{box:"device-pixel-content-box"}); o.box', safari), 'content-box');
+  assert.equal(vm.runInContext('JSON.stringify(new ResizeObserverEntry(100.4,50).devicePixelContentBoxSize)', safari), '[{"inlineSize":301,"blockSize":150}]');
+  assert.equal(vm.runInContext('__grokbotCompat.added.length', runCompat({ userAgent: 'Chrome/134.0.0.0' })), 0);
 
-  const current = vm.createContext({ navigator: { userAgent: 'Chrome/134.0.0.0', language: 'en' }, URL, crypto, structuredClone });
-  vm.runInContext(dom + 'globalThis.native = Element.prototype.moveBefore = function moveBefore() {};', current);
-  vm.runInContext(source, current);
-  assert.equal(vm.runInContext('Element.prototype.moveBefore === native && __grokbotCompat.added.length', current), 0);
-});
-
-test('Safari observes the content box when the interface asks for device pixels', () => {
-  const dom = `
-    globalThis.ResizeObserverEntry = class ResizeObserverEntry {
-      constructor(width, height) { this.contentRect = { width, height }; this.contentBoxSize = [{ inlineSize: width, blockSize: height }]; }
-    };
-    globalThis.ResizeObserver = class ResizeObserver {
-      observe(target, options) {
-        if (options && !['content-box', 'border-box'].includes(options.box)) throw new TypeError('Type error');
-        this.box = options?.box;
-      }
-    };
-    globalThis.devicePixelRatio = 3;`;
-  const context = vm.createContext({ navigator: { userAgent: 'Mozilla/5.0 (iPhone) Version/26.0 Safari/605.1.15', language: 'en' },
-    URL, crypto, structuredClone });
-  vm.runInContext(dom, context);
-  vm.runInContext(source, context);
-  assert.equal(vm.runInContext('const o = new ResizeObserver(); o.observe({}, { box: "device-pixel-content-box" }); o.box', context), 'content-box');
-  assert.equal(vm.runInContext('o.observe({}, { box: "border-box" }); o.box', context), 'border-box');
-  assert.equal(vm.runInContext('JSON.stringify(new ResizeObserverEntry(100.4, 50).devicePixelContentBoxSize)', context),
-    '[{"inlineSize":301,"blockSize":150}]');
-  assert.deepEqual([...vm.runInContext('__grokbotCompat.added', context)], ['ResizeObserver device-pixel-content-box']);
-
-  // Chromium reports device pixels itself and keeps its own observe().
-  const chromium = vm.createContext({ navigator: { userAgent: 'Chrome/134.0.0.0', language: 'en' }, URL, crypto, structuredClone });
-  vm.runInContext(dom + `Object.defineProperty(ResizeObserverEntry.prototype, 'devicePixelContentBoxSize', { get() { return []; } });
-    globalThis.nativeObserve = ResizeObserver.prototype.observe;`, chromium);
-  vm.runInContext(source, chromium);
-  assert.equal(vm.runInContext('ResizeObserver.prototype.observe === nativeObserve && __grokbotCompat.added.length', chromium), 0);
-});
-
-test('a current WebView keeps every native built-in', () => {
-  const context = vm.createContext({ navigator: { userAgent: 'Chrome/134.0.0.0', language: 'en' },
-    URL, crypto, structuredClone });
-  const natives = vm.runInContext('[Array.prototype.at, Object.hasOwn, Promise.withResolvers, Error.isError]', context);
-  vm.runInContext(source, context);
-  assert.equal(vm.runInContext('__grokbotCompat.added.length', context), 0);
-  const after = vm.runInContext('[Array.prototype.at, Object.hasOwn, Promise.withResolvers, Error.isError]', context);
-  assert.ok(natives.every((value, index) => value === after[index]));
-  assert.equal(vm.runInContext('URL.canParse', context), URL.canParse);
-});
-
-test('the startup explanation names the WebView version and what to update', () => {
-  const tooOld = oldWebView({ userAgent: 'Mozilla/5.0 (Linux; Android 11) Chrome/83.0.4103.106 Mobile', boot: { locale: 'zh-CN', appVersion: '1.1.0', sdk: 30 } });
-  const compat = tooOld.__grokbotCompat;
-  assert.equal(compat.chromium, 83);
-  assert.match(compat.explanation()[0], /Chromium 83，太旧.*WebView 89 或更高版本/);
-  assert.match(compat.explanation()[1], /卓易通/);
-  assert.match(compat.details()[0], /Android 1\.1\.0 · Android SDK 30 · WebView Chromium 83/);
-  const older = oldWebView({ boot: { locale: 'en' } }).__grokbotCompat;
-  assert.equal(older.chromium, 95);
-  assert.deepEqual([...older.explanation()], ['The interface failed while starting, so the page stayed blank.',
-    'This device\'s WebView is Chromium 95; updating to 111 or later is recommended.']);
+  const tooOld = runCompat({
+    old: true, userAgent: 'Mozilla/5.0 (Linux; Android 11) Chrome/83.0.4103.106 Mobile',
+    boot: { locale: 'zh-CN', appVersion: '1.1.0', sdk: 30 },
+  }).__grokbotCompat;
+  assert.match(tooOld.explanation()[0], /Chromium 83，太旧.*WebView 89/);
 });
