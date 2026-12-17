@@ -49,6 +49,9 @@ export const boot = {
   isEgressTunnelEnabled: false,
   isWebauthnProxyEnabled: true,
   isBotColorInChatEnabled: false,
+  // 1.12.1 lets the pointer cursor be chosen behind a feature gate this client leaves off;
+  // the official default is the pointer.
+  clickableCursor: "pointer",
   egressTunnelStatus: { enabled: false, active: false },
   rosterPhotos: null,
   computerUseHelperName: "Grok Bot Computer Use",
@@ -76,8 +79,32 @@ export function probeLocalMethod(trusted, declared, call, method) {
  * Methods of each RPC edge in the official preload. The minified declaration
  * helper is renamed per build (`t()` in 0.71.2, `n()` in 1.1.0). Edges other
  * than `main` declare their methods inline; `main` keeps everything else.
+ * 1.12.1 declares every edge as one compact list instead:
+ * `edge("main",hasEvents,["method",flags,...])`.
  */
 export function desktopEdges(preload) {
+  const compact = [...preload.matchAll(/[A-Za-z_$][\w$]*\("([a-z][a-z-]*)",!?[01],\["/g)];
+  if (compact.length) {
+    const edges = new Map();
+    for (const match of compact) {
+      const start = match.index + match[0].length - 2;
+      let end = start;
+      for (let depth = 0; end < preload.length; end++) {
+        if (preload[end] === '[') depth++;
+        else if (preload[end] === ']' && --depth === 0) break;
+      }
+      const list = JSON.parse(preload.slice(start, end + 1));
+      const names = list.filter((value, index) => index % 2 === 0);
+      if (names.some(name => typeof name !== 'string') || list.some((value, index) => index % 2 === 1 && !Number.isInteger(value))) {
+        throw new Error(`Unexpected declaration of the ${match[1]} edge in the official preload`);
+      }
+      edges.set(match[1], new Set([...(edges.get(match[1]) ?? []), ...names]));
+    }
+    const main = edges.get('main');
+    if (!main) throw new Error('The official preload declares no main edge');
+    edges.delete('main');
+    return { main, others: edges };
+  }
   const declared = source => [...source.matchAll(/([A-Za-z_$][\w$]*):[A-Za-z_$][\w$]*\(\)\.(?:args|noArgs)/g)].map(match => match[1]);
   const counts = new Map();
   for (const name of declared(preload)) counts.set(name, (counts.get(name) ?? 0) + 1);
@@ -159,8 +186,9 @@ export async function createLocalServices(profile, window, { command, request, a
 
     getCursorAuthStatus: () => auth,
     getCursorLoginFlight: () => ({ kind: "idle" }),
+    // 1.12.1 lists saved accounts other than the active one on Settings > Account, matched by id.
     listCursorAccounts: () => ({
-      accounts: [auth],
+      accounts: [{ ...auth, id: auth.authId, name: auth.displayName }],
       activeAccountId: auth.authId,
       corrupt: false,
     }),

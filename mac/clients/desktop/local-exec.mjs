@@ -106,17 +106,18 @@ export async function createLocalExec({ payload, profile, config, command, reque
   let native, codex, closed = false;
   // The Host derives the platform from this prefix; macOS keeps its original form.
   const machineId = machineIdForPlatform(config.deviceId);
-  let permission = 'ask', customLabel = '', writes = Promise.resolve();
+  let permission = 'ask', customLabel = '', riskAccepted = false, writes = Promise.resolve();
   try {
     const value = JSON.parse(await readFile(settingsPath, 'utf8'));
     if (['ask', 'never', 'always'].includes(value.permission)) permission = value.permission;
+    riskAccepted = value.riskAccepted === true;
     const loadedLabel = sanitizeComputerLabel(value.label);
     if (loadedLabel) customLabel = [...loadedLabel].slice(0, 100).join('');
   } catch {}
   const currentLabel = () => customLabel || sanitizeComputerLabel(os.hostname()) || os.hostname();
   const serialize = task => { writes = writes.catch(() => {}).then(task); return writes; };
   const save = async (filename, value) => { await writeFile(`${filename}.tmp`, JSON.stringify(value), { mode: 0o600 }); await rename(`${filename}.tmp`, filename); };
-  const persistSettings = () => save(settingsPath, { permission, ...(customLabel ? { label: customLabel } : {}) });
+  const persistSettings = () => save(settingsPath, { permission, ...(customLabel ? { label: customLabel } : {}), ...(riskAccepted ? { riskAccepted } : {}) });
   const publishPermission = async (value = permission) => {
     // The original Host has separate single-machine and per-machine stores.
     await command('setHostSettings', { localToolPermission: value });
@@ -158,6 +159,9 @@ export async function createLocalExec({ payload, profile, config, command, reque
     close: () => { closed = true; provider.close(); native?.close(); },
     handlers: {
       getLocalToolPermission: () => permission,
+      // 1.12.1 asks once before local execution is turned on from Never; the answer stays on this computer.
+      getLocalExecutionRiskAcknowledgment: () => ({ required: true, accepted: riskAccepted }),
+      acceptLocalExecutionRisk: async () => { riskAccepted = true; await serialize(persistSettings); return null; },
       setLocalToolPermission: async args => {
         if (!['ask', 'never', 'always'].includes(args?.permission)) throw new Error(grokText('无效的本机权限设置', 'Invalid local access permission'));
         if (args.machineId && args.machineId !== machineId) {

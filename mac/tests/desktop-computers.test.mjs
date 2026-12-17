@@ -187,6 +187,18 @@ test('createLocalExec handles getSandMachines, sanitized updateSandMachineLabel 
   await assert.rejects(() => exec.handlers.removeSandMachine(), /sand-machine\/removal-refused: not_removable/);
 });
 
+test('the 1.12.1 local execution warning is asked once and remembered on this computer', async t => {
+  const { exec, profile } = await createExecFixture(t);
+  assert.deepEqual(await exec.handlers.getLocalExecutionRiskAcknowledgment(), { required: true, accepted: false });
+  assert.equal(await exec.handlers.acceptLocalExecutionRisk(), null);
+  assert.deepEqual(await exec.handlers.getLocalExecutionRiskAcknowledgment(), { required: true, accepted: true });
+  const saved = JSON.parse(await readFile(path.join(profile, 'local-exec/settings.json'), 'utf8'));
+  assert.equal(saved.riskAccepted, true);
+  // A permission change keeps the answer.
+  await exec.handlers.setLocalToolPermission({ permission: 'never' });
+  assert.equal(JSON.parse(await readFile(path.join(profile, 'local-exec/settings.json'), 'utf8')).riskAccepted, true);
+});
+
 test('getSandMachines falls back to current computer only when /local/computers fails or times out', async t => {
   for (const error of [
     Object.assign(new Error('Forbidden'), { httpStatus: 403 }),

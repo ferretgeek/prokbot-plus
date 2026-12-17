@@ -62,6 +62,9 @@ export function createSettings({ profile, window, app, nativeTheme, settings, en
     },
     getSpellCheckEnabled: () => settings.spellCheck,
     setSpellCheckEnabled: async ({ enabled }) => { settings.spellCheck = Boolean(enabled); await persist(); window.webContents.session.setSpellCheckerEnabled(settings.spellCheck); return settings.spellCheck; },
+    // The pointer cursor setting is gated off, as in the official app without the gate.
+    getClickableCursor: () => 'pointer',
+    setClickableCursor: () => 'pointer',
     getBotColorInChatEnabled: () => settings.botColor,
     setBotColorInChatEnabled: async ({ enabled }) => { settings.botColor = Boolean(enabled); boot.isBotColorInChatEnabled = settings.botColor; await persist(); return settings.botColor; },
     getHardwareAcceleration: hardware,

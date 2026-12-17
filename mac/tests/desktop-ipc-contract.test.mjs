@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -226,6 +226,27 @@ test('a 1.4.0 voice-host edge that spreads shared groups and repeats main reads 
   assert.deepEqual([...main].sort(), ['getCursorStorageAllowed', 'getLanguageState', 'getThemeState', 'getVoiceCallEngine']);
   assert.deepEqual([...others].map(([edge, names]) => [edge, [...names]]),
     [['voice-host', ['getCursorStorageAllowed', 'noteReady', 'publishElapsed']]]);
+});
+
+test('1.12.1 compact edge declarations keep each edge to its own list and the main edge to its methods', () => {
+  // The 1.12.1 preload declares each edge once: edge("name",hasEvents,["method",flags,...]).
+  const preload = 'var Tu=sr("bot-dictation-settings",!0,["readSnapshot",0,"writeSettings",2]);'
+    + 'var bt=lr("main",!0,["openExternal",3,"getThemeState",0,"getLocalExecutionRiskAcknowledgment",0,"acceptLocalExecutionRisk",1]);'
+    + 'var Rt=pr("floating-prompt",!0,["readState",0,"present",3]);var St=hr("spotlight",!1,["open",3]);';
+  const { main, others } = desktopEdges(preload);
+  assert.deepEqual([...main], ['openExternal', 'getThemeState', 'getLocalExecutionRiskAcknowledgment', 'acceptLocalExecutionRisk']);
+  assert.deepEqual([...others].map(([edge, names]) => [edge, [...names]]),
+    [['bot-dictation-settings', ['readSnapshot', 'writeSettings']], ['floating-prompt', ['readState', 'present']], ['spotlight', ['open']]]);
+  assert.throws(() => desktopEdges('var M=lr("main",!0,["openExternal","x"]);'), /main edge/);
+  assert.throws(() => desktopEdges('var S=hr("spotlight",!0,["open",3]);'), /no main edge/);
+});
+
+test('the saved account list names the active local account by id', async t => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'grokbot-accounts-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const call = await createLocalServices(profile, {}, {});
+  const { accounts, activeAccountId } = await call('listCursorAccounts');
+  assert.deepEqual(accounts.map(account => account.id), [activeAccountId]);
 });
 
 test('desktop coordinator deduplicates in-flight IDs per port and cancellation wins over a late success', async t => {
