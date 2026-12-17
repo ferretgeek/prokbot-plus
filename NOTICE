@@ -15,21 +15,22 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-15)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-17)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
    - windows/: patcher, recipes, per-user installer source (Go), prebuilt
      grokbot-tailcat.exe and installer stub, tests. The patcher builds from
-     the official Windows 1.11.3 installer by default and from 1.11.2 /
-     1.11.1 / 1.11.0 / 1.10.2 / 1.10.1 / 1.10.0 / 1.9.0 / 1.7.0 / 1.6.0 /
-     1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks; inputs.mjs
+     the official Windows 1.12.1 installer by default and from 1.11.3 /
+     1.11.2 / 1.11.1 / 1.11.0 / 1.10.2 / 1.10.1 / 1.10.0 / 1.9.0 / 1.7.0 /
+     1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks; inputs.mjs
      recognizes an input by size and SHA-256.
    - windows/tools/desktop-recipes/: generator, anchored edit list and the
-     project code appended to original modules, producing the 1.11.3 recipes
+     project code appended to original modules, producing the 1.12.1 recipes
      for Windows x64, macOS ARM64, macOS Intel, Linux x64 and Linux ARM64
-     from the user's own original package. The 1.11.2 recipes come from the
-     same tool at commit e25c624, the 1.11.1 recipes at commit 4c462ce, the
+     from the user's own original package. The 1.11.3 recipes come from the
+     same tool at commit 0130040, the 1.11.2 recipes at commit e25c624, the
+     1.11.1 recipes at commit 4c462ce, the
      1.11.0 recipes at commit 83226f6, the
      1.10.2 recipes at commit 0dc6b27, the
      1.10.1 recipes at commit 2cc764c, the 1.10.0 recipes at commit 5961585,
@@ -922,6 +923,41 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-15)
       (records the official 1.11.3 channels) and the tests that name the
       pinned versions; mac/tests/desktop-inputs.test.mjs compares the Intel
       and Apple silicon recipes exactly again.
+
+46. Desktop 1.12.1 (Windows x64, macOS ARM64 / Intel, Linux x64 / ARM64).
+    - windows/tools/desktop-recipes/spec.mjs and extensions/ point at the
+      official 1.12.1 modules. 1.12.1 reminifies the renderer and the main
+      process; the Windows renderer is minified on its own, so spec.mjs
+      picks per-target names with by(windows, others). The extensions now
+      reach the original React, JSX runtime, settings section and row and
+      Bot fields through aliases the recipes define (GrokReact, GrokJsx,
+      GrokSection, GrokRow, GrokLineField, GrokTextField). Settings keep only
+      the second layout: the account card edits move to the Account page
+      (account-section.js), Updates is a section of General
+      (local-version.js, was update-view.js), the Bot computer section of the
+      Bot page opens the Host page (bot-view.js, was computer-view.js); the
+      Usage and Vault pages and the security key proxy group on Permissions
+      stay hidden. The voiceCalls capability follows the sand_voice_call gate
+      again. The exported main-process names, the daemon (now split into
+      on-demand modules) and the coordinator follow their 1.12.1 names, each
+      matched by its definition. build.mjs generates the 1.12.1 recipes and
+      notification policies of all five targets from the user's own original
+      packages.
+    - mac/clients/desktop/local-services.mjs reads the compact 1.12.1 preload
+      edge declarations as well as the older style, boots with the default
+      pointer cursor, and lists the saved local account with its id;
+      settings.mjs answers the cursor setting; local-exec.mjs keeps the
+      local execution risk acknowledgment on this computer.
+    - windows/patchers/desktop/ pins the official 1.12.1 by default and keeps
+      1.11.3 (windows/patchers/desktop/1.11.3/, recipes generated at commit
+      0130040) and the earlier versions as fallbacks. The Mac and Linux
+      patchers pin the official 1.12.1; native-helper.mjs accepts the 1.12.1
+      universal CUGrokBotService helper with its Team ID entries at the new
+      offsets.
+    - linux/patchers/desktop/patch.mjs help text, ci/release-packages.py
+      (requires the 1.11.3 fallback files), ci/official-snapshot.json
+      (records the official 1.12.1 channels), the README version tables and
+      the tests that name the pinned versions or the settings structure.
 
 Upstream ProkBot changes incorporated
 -------------------------------------
