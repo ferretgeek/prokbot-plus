@@ -61,28 +61,38 @@ test('every extension source is carried verbatim by a recipe', async () => {
       assert.equal(carriers.length, 1, `${name} is not in exactly one ${label} recipe; rerun windows/tools/desktop-recipes/build.mjs --target ${label}`);
     }
   }
-  const updateView = await readFile(new URL('update-view.js', extensions), 'utf8');
-  assert.match(updateView, /\(0,\s*c\.jsx\)\(GrokSettingsSection,\s*\{/, '1.11.3 update-view must render inside the imported settings section, not focus wrapper t');
-  const computerView = await readFile(new URL('computer-view.js', extensions), 'utf8');
-  assert.match(computerView, /anchorId:\s*'bot-computer'/, '1.11.3 computer-view must preserve official bot-computer anchorId');
+  // 1.12.1 keeps one settings layout: Updates is a section of General, the Bot's computer a
+  // section of Settings > Bot, the account card its own page.
+  const localVersion = await readFile(new URL('local-version.js', extensions), 'utf8');
+  assert.doesNotMatch(localVersion, /GrokSettingsSection/, '1.12.1 local version renders inside the official Updates section of General');
   for (const target of Object.keys(PLATFORM_CHUNKS)) {
     const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
-    const computerSpec = spec.find(entry => entry.path.endsWith(chunks.computerView));
-    assert.ok(computerSpec?.edits.some(edit => edit.text?.includes('children:[p,_,v,(0,h.jsx)(GrokRemoteDesktop,{})]')),
-      `${target}: Settings > Computer must keep official section order (Your computer at top, Bot computer at bottom)`);
+    const general = spec.find(entry => entry.path.endsWith(chunks.generalPane));
+    assert.ok(general?.edits.some(edit => edit.text?.includes('anchorId:`grok-bot-updates`') && edit.text.includes('children:(0,$.jsx)(GrokLocalVersion,{})')),
+      `${target}: the Updates section of General must show the local version instead of the updater`);
+    const botView = spec.find(entry => entry.path.endsWith(chunks.botView));
+    assert.ok(botView?.edits.some(edit => edit.text?.includes('anchorId:`bot-computer`') && edit.text.includes('(GrokRemoteDesktop,{})')),
+      `${target}: Settings > Bot must keep the official bot-computer section and open the Host page from it`);
     const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
     assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
       `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var xo=[`messages`,`mail`') && edit.text === 'var xo=[]'),
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var Go=[`messages`,`mail`') && edit.text === 'var Go=[]'),
       `${target}: Connected Apps must omit unserved local device tools`);
     // The account card offers the Host connection instead of adding a cloud account.
-    const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountSection));
-    assert.ok(accountSpec?.edits.some(edit => /^\((de|ue)=\(0,\$\.jsx\)\(GrokHostConnection,\{\}\),$/.test(edit.text ?? '')),
-      `${target}: account card must offer the Host connection instead of adding a cloud account`);
-    // Imports by exported name must come from the build's own shared module. 1.11.3 minifies the
-    // five renderers alike again (1.11.2, like 1.10.0, had given the macOS arm64 renderer its own names).
+    const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountView));
+    assert.ok(accountSpec?.edits.some(edit => edit.text?.startsWith('(w=(0,X.jsxs)(`span`,') && edit.text.includes('(GrokHostConnection,{})')),
+      `${target}: account card must offer the Host connection`);
+    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(M=null,'),
+      `${target}: account card must not offer adding a cloud account`);
+    // No cloud usage or Vault pages, and calls follow the local realtime voice gate.
+    const app = spec.find(entry => entry.path.endsWith(chunks.eagerApp));
+    assert.ok(app?.edits.some(edit => edit.text === 'case`usage`:case`vault`:return!1;'), `${target}: Usage and Vault settings must stay hidden`);
+    const platformSpec = spec.find(entry => entry.path.endsWith(chunks.eagerPlatform));
+    assert.ok(platformSpec?.edits.some(edit => edit.text?.includes('(t!==`voiceCalls`||grokVoice)')), `${target}: the voiceCalls capability must follow sand_voice_call`);
+    // Imports by exported name must come from the build's own shared module. 1.12.1 minifies the
+    // Windows renderer on its own; the macOS and Linux renderers share their names.
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    const expected = ['Gy as GrokButton', '_g as GrokToggle', 'Iv as GrokDialog', 'mb as GrokType'];
+    const expected = target === 'windows' ? ['db as GrokButton', 'rb as GrokToggle', 'b_ as GrokDialog', 'bb as GrokType'] : ['rb as GrokButton', 'Yy as GrokToggle', 'f_ as GrokDialog', 'fb as GrokType'];
     for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
   }
 });

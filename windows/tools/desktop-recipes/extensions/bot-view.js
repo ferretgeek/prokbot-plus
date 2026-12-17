@@ -1,9 +1,9 @@
-
-// Appended to the original 1.11.3 Computer settings module; h and d are its JSX runtime and
-// section, and the recipe imports the row, button and type styles. The Host page manages the Bot's computer.
+// Appended to the original 1.12.1 Bot settings module, whose cloud computer section shows this row.
+// The recipe names its JSX runtime GrokJsx and imports the settings row, button and type styles.
+// The Host page manages the Bot's computer.
 function GrokRemoteDesktop() {
-  return (0, h.jsx)(d, { anchorId: 'bot-computer', title: grokText('远程桌面', 'Remote desktop'), children: (0, h.jsx)(GrokSettingsRow, {
+  return GrokJsx.jsx(GrokSettingsRow, {
     anchorId: null, label: grokText('Bot 的运行环境', 'Where your Bot runs'), variant: 'card',
-    children: (0, h.jsx)(GrokButton, { onClick: () => window.localBot.openManagement(), size: 'md', style: GrokType.sm, type: 'button', variant: 'secondary', children: grokText('管理', 'Manage') }),
-  }) });
+    children: GrokJsx.jsx(GrokButton, { onClick: () => window.localBot.openManagement(), size: 'md', style: GrokType.sm, type: 'button', variant: 'secondary', children: grokText('管理', 'Manage') }),
+  });
 }
