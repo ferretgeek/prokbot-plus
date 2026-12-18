@@ -15,21 +15,22 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-17)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-18)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
    - windows/: patcher, recipes, per-user installer source (Go), prebuilt
      grokbot-tailcat.exe and installer stub, tests. The patcher builds from
-     the official Windows 1.12.1 installer by default and from 1.11.3 /
-     1.11.2 / 1.11.1 / 1.11.0 / 1.10.2 / 1.10.1 / 1.10.0 / 1.9.0 / 1.7.0 /
-     1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks; inputs.mjs
-     recognizes an input by size and SHA-256.
+     the official Windows 1.13.1 installer by default and from 1.12.1 /
+     1.11.3 / 1.11.2 / 1.11.1 / 1.11.0 / 1.10.2 / 1.10.1 / 1.10.0 / 1.9.0 /
+     1.7.0 / 1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks;
+     inputs.mjs recognizes an input by size and SHA-256.
    - windows/tools/desktop-recipes/: generator, anchored edit list and the
-     project code appended to original modules, producing the 1.12.1 recipes
+     project code appended to original modules, producing the 1.13.1 recipes
      for Windows x64, macOS ARM64, macOS Intel, Linux x64 and Linux ARM64
-     from the user's own original package. The 1.11.3 recipes come from the
-     same tool at commit 0130040, the 1.11.2 recipes at commit e25c624, the
+     from the user's own original package. The 1.12.1 recipes come from the
+     same tool at commit 8b2958e, the 1.11.3 recipes at commit 0130040, the
+     1.11.2 recipes at commit e25c624, the
      1.11.1 recipes at commit 4c462ce, the
      1.11.0 recipes at commit 83226f6, the
      1.10.2 recipes at commit 0dc6b27, the
@@ -958,6 +959,35 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-17)
       (requires the 1.11.3 fallback files), ci/official-snapshot.json
       (records the official 1.12.1 channels), the README version tables and
       the tests that name the pinned versions or the settings structure.
+
+47. Desktop 1.13.1 (Windows x64, macOS ARM64 / Intel, Linux x64 / ARM64).
+    - windows/tools/desktop-recipes/spec.mjs and extensions/ point at the
+      official 1.13.1 modules. 1.13.1 reminifies the renderer and the main
+      process; the five renderers share their names again, so spec.mjs no
+      longer picks per-target text, and the Mac coordinator uses the same
+      names as the others. index.eager-platform and index.eager-app are each
+      split into four parts; spec.mjs edits the part that holds each anchor,
+      the added code imports the button and type styles from platform part 1
+      and the toggle and dialog from part 2, and the Bot settings code
+      (eager-app.js) is appended to app part 2. The Bot templates link moved
+      into the connected apps module, and the "no connected apps" text into
+      the custom connector detail module. The exported main-process names,
+      the daemon and the coordinator follow their 1.13.1 names, each matched
+      by its definition. build.mjs generates the 1.13.1 recipes and
+      notification policies of all five targets from the user's own original
+      packages.
+    - mac/clients/desktop/local-services.mjs answers the new
+      listGrokBotConnections read with the official unavailable reply.
+    - windows/patchers/desktop/ pins the official 1.13.1 by default and keeps
+      1.12.1 (windows/patchers/desktop/1.12.1/, recipes generated at commit
+      8b2958e) and the earlier versions as fallbacks. The Mac and Linux
+      patchers pin the official 1.13.1; native-helper.mjs accepts the 1.13.1
+      universal CUGrokBotService helper with its Team ID entries at the new
+      offsets.
+    - linux/patchers/desktop/patch.mjs help text, ci/release-packages.py
+      (requires the 1.12.1 fallback files), ci/official-snapshot.json
+      (records the official 1.13.1 channels), the README version tables and
+      the tests that name the pinned versions or the split modules.
 
 Upstream ProkBot changes incorporated
 -------------------------------------
