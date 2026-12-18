@@ -1,5 +1,5 @@
 
-// Appended to the original 1.12.1 General settings module. The recipe names its JSX runtime, React,
+// Appended to the original 1.13.1 General settings module. The recipe names its JSX runtime, React,
 // settings section and settings row GrokJsx, GrokReact, GrokSection and GrokRow and imports GrokToggle.
 function GrokRealtimeVoiceSettings() {
   const [enabled, setEnabled] = GrokReact.useState(false), [busy, setBusy] = GrokReact.useState(true), [error, setError] = GrokReact.useState('');

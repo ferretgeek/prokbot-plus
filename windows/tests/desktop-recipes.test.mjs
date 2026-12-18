@@ -61,10 +61,10 @@ test('every extension source is carried verbatim by a recipe', async () => {
       assert.equal(carriers.length, 1, `${name} is not in exactly one ${label} recipe; rerun windows/tools/desktop-recipes/build.mjs --target ${label}`);
     }
   }
-  // 1.12.1 keeps one settings layout: Updates is a section of General, the Bot's computer a
-  // section of Settings > Bot, the account card its own page.
+  // 1.12.1 and later keep one settings layout: Updates is a section of General, the Bot's computer
+  // a section of Settings > Bot, the account card its own page.
   const localVersion = await readFile(new URL('local-version.js', extensions), 'utf8');
-  assert.doesNotMatch(localVersion, /GrokSettingsSection/, '1.12.1 local version renders inside the official Updates section of General');
+  assert.doesNotMatch(localVersion, /GrokSettingsSection/, 'the local version renders inside the official Updates section of General');
   for (const target of Object.keys(PLATFORM_CHUNKS)) {
     const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
     const general = spec.find(entry => entry.path.endsWith(chunks.generalPane));
@@ -76,24 +76,27 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
     assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
       `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var Go=[`messages`,`mail`') && edit.text === 'var Go=[]'),
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var es=[`messages`,`mail`') && edit.text === 'var es=[]'),
       `${target}: Connected Apps must omit unserved local device tools`);
     // The account card offers the Host connection instead of adding a cloud account.
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountView));
-    assert.ok(accountSpec?.edits.some(edit => edit.text?.startsWith('(w=(0,X.jsxs)(`span`,') && edit.text.includes('(GrokHostConnection,{})')),
+    assert.ok(accountSpec?.edits.some(edit => edit.text?.startsWith('(E=(0,Z.jsxs)(`span`,') && edit.text.includes('(GrokHostConnection,{})')),
       `${target}: account card must offer the Host connection`);
-    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(M=null,'),
+    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(N=null,'),
       `${target}: account card must not offer adding a cloud account`);
-    // No cloud usage or Vault pages, and calls follow the local realtime voice gate.
-    const app = spec.find(entry => entry.path.endsWith(chunks.eagerApp));
+    // No cloud usage or Vault pages, and calls follow the local realtime voice gate. 1.13.1 splits
+    // the app and platform modules into four parts each.
+    const app = spec.find(entry => entry.path.endsWith(chunks.eagerApp3));
     assert.ok(app?.edits.some(edit => edit.text === 'case`usage`:case`vault`:return!1;'), `${target}: Usage and Vault settings must stay hidden`);
-    const platformSpec = spec.find(entry => entry.path.endsWith(chunks.eagerPlatform));
+    const platformSpec = spec.find(entry => entry.path.endsWith(chunks.eagerPlatform0));
     assert.ok(platformSpec?.edits.some(edit => edit.text?.includes('(t!==`voiceCalls`||grokVoice)')), `${target}: the voiceCalls capability must follow sand_voice_call`);
-    // Imports by exported name must come from the build's own shared module. 1.12.1 minifies the
-    // Windows renderer on its own; the macOS and Linux renderers share their names.
+    // Imports by exported name must come from the part of the build's shared module that exports
+    // them. 1.13.1 minifies the five renderers alike: button and type styles live in part 1,
+    // toggle and dialog in part 2.
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    const expected = target === 'windows' ? ['db as GrokButton', 'rb as GrokToggle', 'b_ as GrokDialog', 'bb as GrokType'] : ['rb as GrokButton', 'Yy as GrokToggle', 'f_ as GrokDialog', 'fb as GrokType'];
-    for (const name of expected) assert.ok(imports.includes(name), `${target}: ${name}`);
+    for (const [name, chunk] of [['Xf as GrokButton', chunks.eagerPlatform1], ['rp as GrokType', chunks.eagerPlatform1],
+      ['Di as GrokToggle', chunks.eagerPlatform2], ['ro as GrokDialog', chunks.eagerPlatform2]])
+      assert.ok(imports.split('\n').some(line => line.includes(name) && line.endsWith(`from './${chunk}';`)), `${target}: ${name} from ${chunk}`);
   }
 });
 

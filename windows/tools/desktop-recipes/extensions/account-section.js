@@ -1,5 +1,5 @@
 
-// Appended to the original 1.12.1 Account settings module. The recipe names its JSX runtime and
+// Appended to the original 1.13.1 Account settings module. The recipe names its JSX runtime and
 // React GrokJsx and GrokReact and imports GrokToggle, GrokButton and GrokDialog by their exported
 // names.
 // The dialogs reuse the original modal parts.
