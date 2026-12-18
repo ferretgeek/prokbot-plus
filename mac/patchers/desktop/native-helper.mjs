@@ -1,15 +1,15 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
-// Grok Bot 1.12.1 universal helper: Swift Array<String> backing the stdio
+// Grok Bot 1.13.1 universal helper: Swift Array<String> backing the stdio
 // peer policy, one entry in each architecture. The UID/signature checks stay intact.
 // The Apple Silicon and Intel downloads carry separately signed builds of the same
 // universal helper, with the team at the same offsets.
 const digests = new Set([
-  'e8c38d21c687f552cabc821d7fe496f3850cc446ec333fbf63b55ad631f02fe0', // darwin-arm64 DMG
-  '3cffa24d25583af71c45a3202688693ef6099e3ed201cab84f5db4bdc7152b43', // darwin-x64 DMG
+  '2e482af1cae57f41c38245e73cee1ea2acf34e66af84e922e98253c56c39c6a6', // darwin-arm64 DMG
+  'f3865504d158620c930dfcbaccd77f240cf6a62301beb5e6110764f6910c12ef', // darwin-x64 DMG
 ]);
-const teamOffsets = [0x358b00, 0x9763c0];
+const teamOffsets = [0x371d78, 0x9ba648];
 export async function patchNativeHelperTeam(filename, teamId) {
   if (!/^[A-Z0-9]{10}$/.test(teamId)) throw new Error('Computer helper requires a certificate Team ID');
   const bytes = await readFile(filename);
