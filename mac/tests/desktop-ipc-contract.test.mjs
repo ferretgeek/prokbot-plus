@@ -93,6 +93,8 @@ test('desktop IPC probes require a trusted window, a declaration and an installe
   // 1.7.0 reads: no team IP allowlist and no Okta Bot creation without a team.
   assert.deepEqual(await call('getTeamNetworkAccess'), { kind: 'admitted' });
   assert.deepEqual(await call('getOktaBotCreateAvailability'), { kind: 'unavailable' });
+  // 1.13.1 reads a Bot's connections with other people's Bots; there is no cloud service for them.
+  assert.deepEqual(await call('listGrokBotConnections'), { kind: 'unavailable' });
   // 1.9.0 reads: no proxy in front of this computer, no team marketplaces and no tailnet.
   assert.deepEqual(await call('getComputerProxyAccess'), { kind: 'reachable' });
   assert.deepEqual(await call('getMcpTeamCatalog'), []);

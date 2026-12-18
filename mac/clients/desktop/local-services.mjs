@@ -310,6 +310,9 @@ export async function createLocalServices(profile, window, { command, request, a
     // app window, as the official client does while the Spotlight gate is off.
     getGrokBotXStatus: () => ({ kind: 'unsupported' }),
     listGrokBotMessagingTrustedGroups: () => ({ kind: 'hidden' }),
+    // 1.13.1 reads the Bot's connections with other people's Bots; the official main process
+    // answers `unavailable` when the cloud service does not offer them.
+    listGrokBotConnections: () => ({ kind: 'unavailable' }),
     getCursorMarketingIdentity: () => ({ authId: auth.authId, identity: { workspace: 'none' } }),
     getMacAppIcons: () => ({}),
     // The official avatar-clip cache accepts up to 100 objects per request; without roster photo
