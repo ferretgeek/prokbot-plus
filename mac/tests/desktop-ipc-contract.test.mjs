@@ -95,6 +95,15 @@ test('desktop IPC probes require a trusted window, a declaration and an installe
   assert.deepEqual(await call('getOktaBotCreateAvailability'), { kind: 'unavailable' });
   // 1.13.1 reads a Bot's connections with other people's Bots; there is no cloud service for them.
   assert.deepEqual(await call('listGrokBotConnections'), { kind: 'unavailable' });
+  // 1.14.0 reads: an OS notification permission the client cannot read, no cloud live internet
+  // option and no local computer previews (each the official answer when there is nothing).
+  assert.deepEqual(await call('getDesktopNotificationPermission'), { status: 'unknown', canOpenSettings: false });
+  assert.deepEqual(await call('requestDesktopNotificationPermission'), { status: 'unknown', canOpenSettings: false });
+  assert.equal(await call('openDesktopNotificationSettings'), false);
+  assert.deepEqual(await call('getLiveInternetOptIn'), { available: false, optedIn: false });
+  assert.deepEqual(await call('getLocalComputerPreviews'), { sessions: [] });
+  assert.equal(await call('watchLocalComputerPreview', { conversationId: 'c', quality: 'thumbnail', watcherId: 'w' }), null);
+  assert.equal(await call('unwatchLocalComputerPreview', { watcherId: 'w' }), null);
   // 1.9.0 reads: no proxy in front of this computer, no team marketplaces and no tailnet.
   assert.deepEqual(await call('getComputerProxyAccess'), { kind: 'reachable' });
   assert.deepEqual(await call('getMcpTeamCatalog'), []);

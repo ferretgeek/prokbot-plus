@@ -313,6 +313,16 @@ export async function createLocalServices(profile, window, { command, request, a
     // 1.13.1 reads the Bot's connections with other people's Bots; the official main process
     // answers `unavailable` when the cloud service does not offer them.
     listGrokBotConnections: () => ({ kind: 'unavailable' }),
+    // 1.14.0 reads these on its own. Each answer is the official main process's own when it has
+    // nothing to offer: the OS notification permission it cannot read (as on Linux, so no prompt
+    // and no settings link), no cloud live-internet option, and no local computer previews.
+    getDesktopNotificationPermission: () => ({ status: 'unknown', canOpenSettings: false }),
+    requestDesktopNotificationPermission: () => ({ status: 'unknown', canOpenSettings: false }),
+    openDesktopNotificationSettings: () => false,
+    getLiveInternetOptIn: () => ({ available: false, optedIn: false }),
+    getLocalComputerPreviews: () => ({ sessions: [] }),
+    watchLocalComputerPreview: () => null,
+    unwatchLocalComputerPreview: () => null,
     getCursorMarketingIdentity: () => ({ authId: auth.authId, identity: { workspace: 'none' } }),
     getMacAppIcons: () => ({}),
     // The official avatar-clip cache accepts up to 100 objects per request; without roster photo
