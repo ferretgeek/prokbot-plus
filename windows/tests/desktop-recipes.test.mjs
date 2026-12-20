@@ -76,7 +76,7 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
     assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
       `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var es=[`messages`,`mail`') && edit.text === 'var es=[]'),
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var fa=[`messages`,`mail`') && edit.text === 'var fa=[]'),
       `${target}: Connected Apps must omit unserved local device tools`);
     // The account card offers the Host connection instead of adding a cloud account.
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountView));
@@ -84,18 +84,18 @@ test('every extension source is carried verbatim by a recipe', async () => {
       `${target}: account card must offer the Host connection`);
     assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(N=null,'),
       `${target}: account card must not offer adding a cloud account`);
-    // No cloud usage or Vault pages, and calls follow the local realtime voice gate. 1.13.1 splits
-    // the app and platform modules into four parts each.
+    // No cloud usage or Vault pages, and calls follow the local realtime voice gate. 1.13.1 and
+    // later split the app and platform modules into four parts each.
     const app = spec.find(entry => entry.path.endsWith(chunks.eagerApp3));
     assert.ok(app?.edits.some(edit => edit.text === 'case`usage`:case`vault`:return!1;'), `${target}: Usage and Vault settings must stay hidden`);
     const platformSpec = spec.find(entry => entry.path.endsWith(chunks.eagerPlatform0));
     assert.ok(platformSpec?.edits.some(edit => edit.text?.includes('(t!==`voiceCalls`||grokVoice)')), `${target}: the voiceCalls capability must follow sand_voice_call`);
     // Imports by exported name must come from the part of the build's shared module that exports
-    // them. 1.13.1 minifies the five renderers alike: button and type styles live in part 1,
-    // toggle and dialog in part 2.
+    // them. 1.13.1 and later minify the five renderers alike: button and type styles live in
+    // part 1, toggle and dialog in part 2.
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    for (const [name, chunk] of [['Xf as GrokButton', chunks.eagerPlatform1], ['rp as GrokType', chunks.eagerPlatform1],
-      ['Di as GrokToggle', chunks.eagerPlatform2], ['ro as GrokDialog', chunks.eagerPlatform2]])
+    for (const [name, chunk] of [['nm as GrokButton', chunks.eagerPlatform1], ['lm as GrokType', chunks.eagerPlatform1],
+      ['li as GrokToggle', chunks.eagerPlatform2], ['Ha as GrokDialog', chunks.eagerPlatform2]])
       assert.ok(imports.split('\n').some(line => line.includes(name) && line.endsWith(`from './${chunk}';`)), `${target}: ${name} from ${chunk}`);
   }
 });
