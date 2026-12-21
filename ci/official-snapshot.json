@@ -3,5 +3,5 @@
   "windows": { "version": "1.14.0", "build": "ca06e62d39cec89bf1a79e14035cdf8ff12a959e", "archiveBytes": 134267104, "observedArchiveSha256": "6ff790a8720f48d56eabaaa2698c9e2446880506292ef83f8b7cbb62adfcf0c0", "observedAsarSha256": "2a87287b1c7b66bddc9158160203413ac6795911d22b43a8ec137831069151dd" },
   "mac": { "version": "1.14.0", "build": "ca06e62d39cec89bf1a79e14035cdf8ff12a959e", "archiveBytes": 177886138, "observedArchiveSha256": "b4c7c536c1c49d988ae637b8d93cd978a1d266ea3889f73e83f462ae60b0aa8f" },
   "linux": { "version": "1.14.0", "build": "ca06e62d39cec89bf1a79e14035cdf8ff12a959e", "archiveBytes": 124656348, "observedArchiveSha256": "dc618b029f72a2ed6c526e9aa051bfbdde933ec81883222b92e10cbcd4236d55", "observedAsarSha256": "25f2593426a521a0945ee8b18887dde20b2bb93aae980fef6c410f164982f6a7" },
-  "ios": { "version": "1.32.0", "store": "us", "trackId": 6794501026 }
+  "ios": { "version": "1.33.0", "store": "us", "trackId": 6794501026 }
 }
