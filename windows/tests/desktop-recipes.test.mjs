@@ -68,7 +68,7 @@ test('every extension source is carried verbatim by a recipe', async () => {
   for (const target of Object.keys(PLATFORM_CHUNKS)) {
     const spec = buildSpec(target), chunks = PLATFORM_CHUNKS[target];
     const general = spec.find(entry => entry.path.endsWith(chunks.generalPane));
-    assert.ok(general?.edits.some(edit => edit.text?.includes('anchorId:`grok-bot-updates`') && edit.text.includes('children:(0,$.jsx)(GrokLocalVersion,{})')),
+    assert.ok(general?.edits.some(edit => edit.text?.includes('anchorId:`grok-bot-updates`') && edit.text.includes('(GrokLocalVersion,{})')),
       `${target}: the Updates section of General must show the local version instead of the updater`);
     const botView = spec.find(entry => entry.path.endsWith(chunks.botView));
     assert.ok(botView?.edits.some(edit => edit.text?.includes('anchorId:`bot-computer`') && edit.text.includes('(GrokRemoteDesktop,{})')),
@@ -76,14 +76,16 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
     assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
       `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var fa=[`messages`,`mail`') && edit.text === 'var fa=[]'),
+    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var ba=[`messages`,`mail`') && edit.text === 'var ba=[]'),
       `${target}: Connected Apps must omit unserved local device tools`);
     // The account card offers the Host connection instead of adding a cloud account.
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountView));
     assert.ok(accountSpec?.edits.some(edit => edit.text?.startsWith('(E=(0,Z.jsxs)(`span`,') && edit.text.includes('(GrokHostConnection,{})')),
       `${target}: account card must offer the Host connection`);
-    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(N=null,'),
+    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(F=null,'),
       `${target}: account card must not offer adding a cloud account`);
+    assert.ok(accountSpec?.edits.some(edit => edit.replace === '(o=(0,Z.jsx)($e,{}),t[2]=o)' && edit.text === '(o=null,t[2]=o)'),
+      `${target}: the Account page must not show the cloud Team Bot accounts`);
     // No cloud usage or Vault pages, and calls follow the local realtime voice gate. 1.13.1 and
     // later split the app and platform modules into four parts each.
     const app = spec.find(entry => entry.path.endsWith(chunks.eagerApp3));
@@ -91,11 +93,11 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const platformSpec = spec.find(entry => entry.path.endsWith(chunks.eagerPlatform0));
     assert.ok(platformSpec?.edits.some(edit => edit.text?.includes('(t!==`voiceCalls`||grokVoice)')), `${target}: the voiceCalls capability must follow sand_voice_call`);
     // Imports by exported name must come from the part of the build's shared module that exports
-    // them. 1.13.1 and later minify the five renderers alike: button and type styles live in
-    // part 1, toggle and dialog in part 2.
+    // them. 1.13.1 and later minify the five renderers alike. Since 1.15.0 the button lives in
+    // part 2 with the toggle and dialog; the type styles stay in part 1.
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    for (const [name, chunk] of [['nm as GrokButton', chunks.eagerPlatform1], ['lm as GrokType', chunks.eagerPlatform1],
-      ['li as GrokToggle', chunks.eagerPlatform2], ['Ha as GrokDialog', chunks.eagerPlatform2]])
+    for (const [name, chunk] of [['Gs as GrokButton', chunks.eagerPlatform2], ['Jm as GrokType', chunks.eagerPlatform1],
+      ['ri as GrokToggle', chunks.eagerPlatform2], ['yo as GrokDialog', chunks.eagerPlatform2]])
       assert.ok(imports.split('\n').some(line => line.includes(name) && line.endsWith(`from './${chunk}';`)), `${target}: ${name} from ${chunk}`);
   }
 });
