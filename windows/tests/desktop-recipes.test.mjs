@@ -82,7 +82,7 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountView));
     assert.ok(accountSpec?.edits.some(edit => edit.text?.startsWith('(E=(0,Z.jsxs)(`span`,') && edit.text.includes('(GrokHostConnection,{})')),
       `${target}: account card must offer the Host connection`);
-    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(F=null,'),
+    assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(N=null,'),
       `${target}: account card must not offer adding a cloud account`);
     assert.ok(accountSpec?.edits.some(edit => edit.replace === '(o=(0,Z.jsx)($e,{}),t[2]=o)' && edit.text === '(o=null,t[2]=o)'),
       `${target}: the Account page must not show the cloud Team Bot accounts`);
@@ -96,7 +96,7 @@ test('every extension source is carried verbatim by a recipe', async () => {
     // them. 1.13.1 and later minify the five renderers alike. Since 1.15.0 the button lives in
     // part 2 with the toggle and dialog; the type styles stay in part 1.
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    for (const [name, chunk] of [['Gs as GrokButton', chunks.eagerPlatform2], ['Jm as GrokType', chunks.eagerPlatform1],
+    for (const [name, chunk] of [['Gs as GrokButton', chunks.eagerPlatform2], ['Xm as GrokType', chunks.eagerPlatform1],
       ['ri as GrokToggle', chunks.eagerPlatform2], ['yo as GrokDialog', chunks.eagerPlatform2]])
       assert.ok(imports.split('\n').some(line => line.includes(name) && line.endsWith(`from './${chunk}';`)), `${target}: ${name} from ${chunk}`);
   }

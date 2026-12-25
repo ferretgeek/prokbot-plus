@@ -1,4 +1,4 @@
-// Appended to the original 1.15.0 Bot settings module, whose cloud computer section shows this row.
+// Appended to the original 1.15.1 Bot settings module, whose cloud computer section shows this row.
 // The recipe names its JSX runtime GrokJsx and imports the settings row, button and type styles.
 // The Host page manages the Bot's computer.
 function GrokRemoteDesktop() {
