@@ -1,7 +1,8 @@
 
-// Appended to the original 1.15.1 app module part that holds the Bot settings (index.eager-app-2).
-// The recipe names its React, JSX runtime and multi-line Bot field GrokReact, GrokJsx and
-// GrokTextField and imports GrokDialog and the plain text input GrokInput. 1.15.0 has no
+// Appended to the original 1.16.0 app module part that holds the Bot settings card (index.eager-app-3;
+// 1.15.x kept it in index.eager-app-2). The recipe names its React, JSX runtime and multi-line Bot
+// field (imported from index.eager-app-2) GrokReact, GrokJsx and GrokTextField and imports
+// GrokDialog and the plain text input GrokInput. 1.15.0 has no
 // single-line Bot field any more, so the title keeps its own draft in the original input.
 const GrokLibraryFiles = GrokReact.lazy(() => import(new URL(GROK_LIBRARY_CHUNK, import.meta.url).href)
   .then(module => ({ default: module.GrokLibraryFiles })));

@@ -76,7 +76,7 @@ test('every extension source is carried verbatim by a recipe', async () => {
     const connectedAppsSpec = spec.find(entry => entry.path.endsWith(chunks.connectedApps));
     assert.ok(connectedAppsSpec?.edits.some(edit => edit.insertBefore?.includes('platform===`darwin`') && edit.text === 'return null;'),
       `${target}: Connected Apps must hide the unimplemented This Mac device-tool section`);
-    assert.ok(connectedAppsSpec?.edits.some(edit => edit.replace?.startsWith('var ba=[`messages`,`mail`') && edit.text === 'var ba=[]'),
+    assert.ok(connectedAppsSpec?.edits.some(edit => /^var [\w$]+=\[`messages`,`mail`/.test(edit.replace ?? '') && /^var [\w$]+=\[\]$/.test(edit.text ?? '')),
       `${target}: Connected Apps must omit unserved local device tools`);
     // The account card offers the Host connection instead of adding a cloud account.
     const accountSpec = spec.find(entry => entry.path.endsWith(chunks.accountView));
@@ -84,20 +84,24 @@ test('every extension source is carried verbatim by a recipe', async () => {
       `${target}: account card must offer the Host connection`);
     assert.ok(accountSpec?.edits.some(edit => edit.replace?.includes('id:`MPPZ54`') && edit.text === '(N=null,'),
       `${target}: account card must not offer adding a cloud account`);
-    assert.ok(accountSpec?.edits.some(edit => edit.replace === '(o=(0,Z.jsx)($e,{}),t[2]=o)' && edit.text === '(o=null,t[2]=o)'),
+    assert.ok(accountSpec?.edits.some(edit => /^\(o=\(0,Z\.jsx\)\([\w$]+,\{\}\),t\[2\]=o\)$/.test(edit.replace ?? '') && edit.text === '(o=null,t[2]=o)'),
       `${target}: the Account page must not show the cloud Team Bot accounts`);
     // No cloud usage or Vault pages, and calls follow the local realtime voice gate. 1.13.1 and
     // later split the app and platform modules into four parts each.
     const app = spec.find(entry => entry.path.endsWith(chunks.eagerApp3));
     assert.ok(app?.edits.some(edit => edit.text === 'case`usage`:case`vault`:return!1;'), `${target}: Usage and Vault settings must stay hidden`);
+    // 1.16.0 moves the Bot settings card to part 3; the Bot's voice settings stay in part 2.
+    assert.ok(app?.edits.some(edit => edit.text?.includes('(GrokLocalSettings,{agent:n})')), `${target}: the Bot card must keep the Host settings`);
+    assert.ok(spec.find(entry => entry.path.endsWith(chunks.eagerApp2))?.edits.some(edit => edit.insertAfter?.startsWith('function ') && edit.text === 'return null;'),
+      `${target}: the Bot must not offer voice settings`);
     const platformSpec = spec.find(entry => entry.path.endsWith(chunks.eagerPlatform0));
     assert.ok(platformSpec?.edits.some(edit => edit.text?.includes('(t!==`voiceCalls`||grokVoice)')), `${target}: the voiceCalls capability must follow sand_voice_call`);
     // Imports by exported name must come from the part of the build's shared module that exports
     // them. 1.13.1 and later minify the five renderers alike. Since 1.15.0 the button lives in
-    // part 2 with the toggle and dialog; the type styles stay in part 1.
+    // part 2 with the toggle and dialog; the type styles stay in part 1 (1.16.0 renames all four).
     const imports = spec.flatMap(entry => entry.edits.map(edit => edit.prepend ?? '')).join('\n');
-    for (const [name, chunk] of [['Gs as GrokButton', chunks.eagerPlatform2], ['Xm as GrokType', chunks.eagerPlatform1],
-      ['ri as GrokToggle', chunks.eagerPlatform2], ['yo as GrokDialog', chunks.eagerPlatform2]])
+    for (const [name, chunk] of [['Ds as GrokButton', chunks.eagerPlatform2], ['km as GrokType', chunks.eagerPlatform1],
+      ['$r as GrokToggle', chunks.eagerPlatform2], ['jo as GrokDialog', chunks.eagerPlatform2]])
       assert.ok(imports.split('\n').some(line => line.includes(name) && line.endsWith(`from './${chunk}';`)), `${target}: ${name} from ${chunk}`);
   }
 });
