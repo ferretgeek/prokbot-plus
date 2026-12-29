@@ -15,21 +15,21 @@ modifications below. The noncommercial conditions also apply to everything
 ProkBot Plus adds; none of it is offered under terms that allow commercial use.
 CHANGELOG.md lists the changes by release.
 
-Modifications made in ProkBot Plus (2026-11-07 to 2026-12-29)
+Modifications made in ProkBot Plus (2026-11-07 to 2026-12-30)
 --------------------------------------------------------------
 
 1. Windows x64 client (new)
    - windows/: patcher, recipes, per-user installer source (Go), prebuilt
      grokbot-tailcat.exe and installer stub, tests. The patcher builds from
-     the official Windows 1.16.0 installer by default and from 1.15.1 /
-     1.15.0 / 1.14.0 / 1.13.1 / 1.12.1 / 1.11.3 / 1.11.2 / 1.11.1 / 1.11.0 / 1.10.2 / 1.10.1 / 1.10.0 / 1.9.0 /
+     the official Windows 1.16.1 installer by default and from 1.16.0 /
+     1.15.1 / 1.15.0 / 1.14.0 / 1.13.1 / 1.12.1 / 1.11.3 / 1.11.2 / 1.11.1 / 1.11.0 / 1.10.2 / 1.10.1 / 1.10.0 / 1.9.0 /
      1.7.0 / 1.6.0 / 1.4.0 / 1.3.0 / 1.2.3 / 1.1.0 / 0.71.2 as fallbacks;
      inputs.mjs recognizes an input by size and SHA-256.
    - windows/tools/desktop-recipes/: generator, anchored edit list and the
-     project code appended to original modules, producing the 1.16.0 recipes
+     project code appended to original modules, producing the 1.16.1 recipes
      for Windows x64, macOS ARM64, macOS Intel, Linux x64 and Linux ARM64
-     from the user's own original package. The 1.15.1 recipes come from the
-     same tool at commit d5735b1, the 1.15.0 recipes at commit 4819698, the 1.14.0 recipes at commit d461a98, the 1.13.1 recipes at commit 453e6dc, the
+     from the user's own original package. The 1.16.0 recipes come from the
+     same tool at commit 8c01508, the 1.15.1 recipes at commit d5735b1, the 1.15.0 recipes at commit 4819698, the 1.14.0 recipes at commit d461a98, the 1.13.1 recipes at commit 453e6dc, the
      1.12.1 recipes at commit 8b2958e, the
      1.11.3 recipes at commit 0130040, the
      1.11.2 recipes at commit e25c624, the
@@ -1095,6 +1095,26 @@ Modifications made in ProkBot Plus (2026-11-07 to 2026-12-29)
       (requires the 1.15.1 fallback files), ci/official-snapshot.json
       (records the official 1.16.0 channels), the README version tables and
       the tests that name the pinned versions or the UI exports.
+
+52. Desktop 1.16.1 (Windows x64, macOS ARM64 / Intel, Linux x64 / ARM64).
+    - windows/tools/desktop-recipes/spec.mjs points at the official 1.16.1
+      modules. In the renderer 1.16.1 only changes the billing code and the
+      version string; the anchors and original names the edits use are
+      unchanged, and the chunks get new file names. The main-app and
+      main-core copies stop at their new entry points and export the reused
+      functions under their new short names, matched by definition and the
+      same on all five targets.
+      build.mjs generates the 1.16.1 recipes and notification policies of
+      all five targets from the user's own original packages.
+    - windows/patchers/desktop/ pins the official 1.16.1 by default and keeps
+      1.16.0 (windows/patchers/desktop/1.16.0/, recipes generated at commit
+      8c01508) and the earlier versions as fallbacks. The Mac and Linux
+      patchers pin the official 1.16.1; native-helper.mjs accepts the 1.16.1
+      universal CUGrokBotService helper (Team ID entries at the same offsets).
+    - linux/patchers/desktop/patch.mjs help text, ci/release-packages.py
+      (requires the 1.16.0 fallback files), ci/official-snapshot.json
+      (records the official 1.16.1 channels), the README version tables and
+      the tests that name the pinned versions.
 
 Upstream ProkBot changes incorporated
 -------------------------------------
