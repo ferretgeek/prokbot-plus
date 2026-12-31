@@ -80,7 +80,8 @@ export function probeLocalMethod(trusted, declared, call, method) {
  * helper is renamed per build (`t()` in 0.71.2, `n()` in 1.1.0). Edges other
  * than `main` declare their methods inline; `main` keeps everything else.
  * 1.12.1 declares every edge as one compact list instead:
- * `edge("main",hasEvents,["method",flags,...])`.
+ * `edge("main",hasEvents,["method",flags,...])`; a few edges (the call bar, and the call popover
+ * 1.17.0 adds) keep the inline style next to the compact ones.
  */
 export function desktopEdges(preload) {
   const compact = [...preload.matchAll(/[A-Za-z_$][\w$]*\("([a-z][a-z-]*)",!?[01],\["/g)];
@@ -103,11 +104,19 @@ export function desktopEdges(preload) {
     const main = edges.get('main');
     if (!main) throw new Error('The official preload declares no main edge');
     edges.delete('main');
+    // 1.17.0 still declares the call popover edge in the object style next to the compact ones.
+    for (const [edge, names] of objectEdges(preload)) edges.set(edge, new Set([...(edges.get(edge) ?? []), ...names]));
     return { main, others: edges };
   }
-  const declared = source => [...source.matchAll(/([A-Za-z_$][\w$]*):[A-Za-z_$][\w$]*\(\)\.(?:args|noArgs)/g)].map(match => match[1]);
   const counts = new Map();
   for (const name of declared(preload)) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const others = objectEdges(preload);
+  for (const names of others.values()) for (const name of names) counts.set(name, counts.get(name) - 1);
+  return { main: new Set([...counts].filter(([, count]) => count > 0).map(([name]) => name)), others };
+}
+const declared = source => [...source.matchAll(/([A-Za-z_$][\w$]*):[A-Za-z_$][\w$]*\(\)\.(?:args|noArgs)/g)].map(match => match[1]);
+// Edges other than main declared as edge("name",{methods:{...}}) (the style before 1.12.1).
+function objectEdges(preload) {
   const others = new Map();
   for (const match of preload.matchAll(/\("([a-z][a-z-]*)",\{methods:\{/g)) {
     if (match[1] === 'main') continue;
@@ -116,11 +125,9 @@ export function desktopEdges(preload) {
       if (preload[end] === '{') depth++;
       else if (preload[end] === '}' && --depth === 0) break;
     }
-    const names = declared(preload.slice(match.index, end));
-    others.set(match[1], new Set(names));
-    for (const name of names) counts.set(name, counts.get(name) - 1);
+    others.set(match[1], new Set(declared(preload.slice(match.index, end))));
   }
-  return { main: new Set([...counts].filter(([, count]) => count > 0).map(([name]) => name)), others };
+  return others;
 }
 
 export async function createLocalServices(profile, window, { command, request, attachment, attachmentHandlers = {}, connection, disconnect, notifications, pickAvatarFile, openExternal, settings = {}, appVersion, persistence = createClientPersistence(profile), emit = () => {} }) {
@@ -298,6 +305,13 @@ export async function createLocalServices(profile, window, { command, request, a
     // cloud has none for is an empty list.
     getGrokBotAgentTemplateSkills: () => [],
     getGrokBotAgentPreview: () => ({ people: [], stats: null, popularWithRoles: [] }),
+    // 1.17.0's Bot pane and Manage page read the Bot's plugins; this is the official answer for a
+    // Bot the cloud has no plugins or marketplace for.
+    getGrokBotAgentPlugins: () => ({ marketplace: null, plugins: [], serviceAccountsEnabled: false }),
+    // 1.17.0 reads the Mac contacts sync state on macOS; the Host has no contacts sync, so it is
+    // reported unavailable (the renderer's own off-Mac starting value).
+    getMacContactsSyncState: () => ({ supported: false, sourceId: null, deviceLabel: null, permission: 'unavailable', phase: 'idle',
+      uploadedCount: 0, totalCount: 0, syncedCount: null, lastSyncedAtMs: null, truncated: false, failureKind: null, errorMessage: null, retryable: false }),
     browseGrokBotTeamAgents: () => ({ kind: 'unranked' }),
     getPluginMcpServerLinks: () => null,
     getGrokBotAutomationPurchase: () => null,
@@ -380,6 +394,8 @@ export async function createLocalServices(profile, window, { command, request, a
     [grokBot('ListGrokBotAgentPastMeetings')]: () => ({ meetings: [] }),
     // 1.11.0 lists a Bot's skills here (1.10 asked getGrokBotAgentBotSkills): the cloud has none.
     [grokBot('ListGrokBotAgentSkills')]: () => ({ skills: [] }),
+    // 1.17.0's Bot pane lists the Bot's cloud routines (team automations): the cloud has none.
+    [grokBot('ListGrokBotAgentRoutines')]: () => ({ routines: [] }),
     // Team memberships (1.9.0 read them through listCursorTeamMemberships): no teams.
     'cursor:aiserver.v1.DashboardService/GetTeams': () => ({ teams: [] }),
     // 1.11.0 reads and saves pinned Bots and sidebar sections through these two routes, which the

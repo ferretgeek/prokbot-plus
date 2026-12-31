@@ -252,6 +252,17 @@ test('1.12.1 compact edge declarations keep each edge to its own list and the ma
   assert.throws(() => desktopEdges('var S=hr("spotlight",!0,["open",3]);'), /no main edge/);
 });
 
+test('1.17.0 inline call popover edges next to compact ones stay out of the main edge', () => {
+  // The call popover (and the older call bar) keep the inline declaration among compact edges.
+  const preload = 'var bt=lr("main",!0,["openExternal",3,"getThemeState",0]);var St=hr("spotlight",!1,["open",3]);'
+    + 'Rn=ie("call-popover",{methods:{readState:$().noArgs,choose:N().args({presentationId:$e}),readSettings:$().noArgs}}),'
+    + 'Bn=ie("call-bar",{methods:{readState:$().noArgs}});';
+  const { main, others } = desktopEdges(preload);
+  assert.deepEqual([...main], ['openExternal', 'getThemeState']);
+  assert.deepEqual([...others].map(([edge, names]) => [edge, [...names]]),
+    [['spotlight', ['open']], ['call-popover', ['readState', 'choose', 'readSettings']], ['call-bar', ['readState']]]);
+});
+
 test('the saved account list names the active local account by id', async t => {
   const profile = await mkdtemp(path.join(os.tmpdir(), 'grokbot-accounts-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
