@@ -1,9 +1,10 @@
 
-// Appended to the original 1.16.1 app module part that holds the Bot settings card (index.eager-app-3;
+// Appended to the original 1.17.0 app module part that holds the Bot settings card (index.eager-app-3;
 // 1.15.x kept it in index.eager-app-2). The recipe names its React, JSX runtime and multi-line Bot
 // field (imported from index.eager-app-2) GrokReact, GrokJsx and GrokTextField and imports
-// GrokDialog and the plain text input GrokInput. 1.15.0 has no
+// GrokDialog, GrokButton and the plain text input GrokInput. 1.15.0 has no
 // single-line Bot field any more, so the title keeps its own draft in the original input.
+// 1.17.0 opens the card from the Bot pane through GrokBotSettingsButton.
 const GrokLibraryFiles = GrokReact.lazy(() => import(new URL(GROK_LIBRARY_CHUNK, import.meta.url).href)
   .then(module => ({ default: module.GrokLibraryFiles })));
 function GrokTitleField({ value, onCommit }) {
@@ -54,4 +55,7 @@ function GrokLocalSettings({ agent }) {
         children: GrokJsx.jsx(GrokLibraryFiles, { agent }) }) }),
     ] }) : null,
   ] });
+}
+function GrokBotSettingsButton({ onClick }) {
+  return GrokJsx.jsx(GrokButton, { onClick, size: 'sm', type: 'button', variant: 'secondary', children: grokText('设置', 'Settings') });
 }
