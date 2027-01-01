@@ -6,7 +6,7 @@
       "source": "dist/electron-main/main-app.cjs",
       "newFile": true,
       "recipe": "000.gbp.gz",
-      "sha256": "d119b89773bda5d5fda19cc12f4ac18c1f9e72e889291e00d23b7770bf1d9cc5",
+      "sha256": "41fa2015c8157c075f99744934f3c608e28e972b8f58d2984db80f69f60ed4eb",
       "targetBytes": 3176148,
       "addedBytes": 138
     },
@@ -15,7 +15,7 @@
       "source": "dist/electron-main/main-core.cjs",
       "newFile": true,
       "recipe": "001.gbp.gz",
-      "sha256": "14babea1c33f8a63c1cea0103dc24af225b49b0193c99a139e5e732b3035a78c",
+      "sha256": "015d14991bd7c22f1ac13f9bd046391d45a214f2515d5af144748942a759af6b",
       "targetBytes": 931276,
       "addedBytes": 37
     },
@@ -24,7 +24,7 @@
       "source": "dist/local-exec-daemon/main.cjs",
       "newFile": false,
       "recipe": "002.gbp.gz",
-      "sha256": "3c43fb95986bbf3b7f5c9240f4c5a245e827060f1f0ee4067f17e404e9816b4d",
+      "sha256": "d21e0bce0a0dd1848d778ee16272089147d861540fcff68524f2716d9bd28a9c",
       "targetBytes": 435672,
       "addedBytes": 161
     },
@@ -33,106 +33,106 @@
       "source": "dist/node-agent-coordinator/main.cjs",
       "newFile": true,
       "recipe": "003.gbp.gz",
-      "sha256": "fc70f45c6e6277ec396cb771b05ab1f501404256e9b15ea2a8f9526ca08e4d41",
+      "sha256": "57f7a1b6c769d362e3089b4912a0b54829cddedae0ff15941d126f32776333a6",
       "targetBytes": 644293,
       "addedBytes": 172
     },
     {
-      "path": "dist/renderer/assets/chunk-bot-store-files-library-BqsyctfF.js",
-      "source": "dist/renderer/assets/chunk-bot-store-files-library-BqsyctfF.js",
+      "path": "dist/renderer/assets/chunk-bot-store-files-library-BJFP1y6e.js",
+      "source": "dist/renderer/assets/chunk-bot-store-files-library-BJFP1y6e.js",
       "newFile": false,
       "recipe": "004.gbp.gz",
-      "sha256": "48b60d67ea051616275d7c7c17f717a73e7ff4d95d7fcb0a95615984c849cfed",
+      "sha256": "c1093318dce9125c7b4bd8bb0d58c09fa8bab1a7490aa8683f5da6ac18db5190",
       "targetBytes": 9269,
       "addedBytes": 1294
     },
     {
-      "path": "dist/renderer/assets/chunk-general-pane-BR3G-FfD.js",
-      "source": "dist/renderer/assets/chunk-general-pane-BR3G-FfD.js",
+      "path": "dist/renderer/assets/chunk-general-pane-DzOd16QZ.js",
+      "source": "dist/renderer/assets/chunk-general-pane-DzOd16QZ.js",
       "newFile": false,
       "recipe": "005.gbp.gz",
-      "sha256": "cc5389a9995fbb61427d54e31860786c3d46fd7054314b806492112850a00431",
+      "sha256": "a65b9b51ac45cdcd74e58fbcb36427a32c13eb59372306cb723adb837bde776f",
       "targetBytes": 50896,
       "addedBytes": 2764
     },
     {
-      "path": "dist/renderer/assets/chunk-marketplace-browse-model-dWhPlwm1.js",
-      "source": "dist/renderer/assets/chunk-marketplace-browse-model-dWhPlwm1.js",
+      "path": "dist/renderer/assets/chunk-marketplace-browse-model-C_1UWeGZ.js",
+      "source": "dist/renderer/assets/chunk-marketplace-browse-model-C_1UWeGZ.js",
       "newFile": false,
       "recipe": "006.gbp.gz",
-      "sha256": "d3bd83fa3ce7f4c0cf62b68539138e63c4f5883ad263c3cf4fa644f656b75528",
+      "sha256": "edac740b32e4ddf4b27ac2b7e2e4db306e853c4b8ce0bc3f758ec421cfca515e",
       "targetBytes": 2547,
       "addedBytes": 32
     },
     {
-      "path": "dist/renderer/assets/chunk-plugin-detail-view-haSBwGrV.js",
-      "source": "dist/renderer/assets/chunk-plugin-detail-view-haSBwGrV.js",
+      "path": "dist/renderer/assets/chunk-plugin-detail-view-Dvo_ZgyT.js",
+      "source": "dist/renderer/assets/chunk-plugin-detail-view-Dvo_ZgyT.js",
       "newFile": false,
       "recipe": "007.gbp.gz",
-      "sha256": "d0bd40ef533fd8859af85e00c86d81f1a948f197457b96f302510d2bd58509cc",
+      "sha256": "04d7160093c4c7a0d019384c7c94055c5263e44d40431311bf6600f47982be70",
       "targetBytes": 119760,
       "addedBytes": 83
     },
     {
-      "path": "dist/renderer/assets/chunk-sentry-sdk-D3FB7VL5.js",
-      "source": "dist/renderer/assets/chunk-sentry-sdk-D3FB7VL5.js",
+      "path": "dist/renderer/assets/chunk-sentry-sdk-DQ1rPUBd.js",
+      "source": "dist/renderer/assets/chunk-sentry-sdk-DQ1rPUBd.js",
       "newFile": false,
       "recipe": "008.gbp.gz",
-      "sha256": "12ecf875ab58c34a08209b6ec3b84580c616d265a6e266bf7983dd31f45ec823",
+      "sha256": "f4c9f9f58cb41353fc293fdcc725c3b570f4e0ea2f063250ed5787d47b9f7afe",
       "targetBytes": 131,
       "addedBytes": 131
     },
     {
-      "path": "dist/renderer/assets/chunk-user-custom-connector-detail-VLlU4t8m.js",
-      "source": "dist/renderer/assets/chunk-user-custom-connector-detail-VLlU4t8m.js",
+      "path": "dist/renderer/assets/chunk-user-custom-connector-detail-bfrxfxJG.js",
+      "source": "dist/renderer/assets/chunk-user-custom-connector-detail-bfrxfxJG.js",
       "newFile": false,
       "recipe": "009.gbp.gz",
-      "sha256": "2a32f40b2f312c8bdd424181d7c1907b89f1925d926f8f3574df9dcc38fea822",
+      "sha256": "25de0692032a031948d157d03426998332562e7e53653236a0973053b715c23b",
       "targetBytes": 75491,
       "addedBytes": 98
     },
     {
-      "path": "dist/renderer/assets/chunk-view-CIzsnCxh.js",
-      "source": "dist/renderer/assets/chunk-view-CIzsnCxh.js",
+      "path": "dist/renderer/assets/chunk-view-B29MjW2M.js",
+      "source": "dist/renderer/assets/chunk-view-B29MjW2M.js",
       "newFile": false,
       "recipe": "010.gbp.gz",
-      "sha256": "ee24847e7de282a513168432e19a186c813d2e61b2ac9fbc264feac4c209c66a",
-      "targetBytes": 92988,
-      "addedBytes": 4
-    },
-    {
-      "path": "dist/renderer/assets/chunk-view-DYqHzFJb.js",
-      "source": "dist/renderer/assets/chunk-view-DYqHzFJb.js",
-      "newFile": false,
-      "recipe": "011.gbp.gz",
-      "sha256": "5d14e0bde6b0541fe25669718530783f9af2b118b133489679cfab8a98214d58",
-      "targetBytes": 66591,
-      "addedBytes": 17367
-    },
-    {
-      "path": "dist/renderer/assets/chunk-view-DpwHHsDZ.js",
-      "source": "dist/renderer/assets/chunk-view-DpwHHsDZ.js",
-      "newFile": false,
-      "recipe": "012.gbp.gz",
-      "sha256": "f1c1d7714b77d542da49937bd006a7b0c5553086223d2c42a3e367c4b6e02961",
-      "targetBytes": 108671,
-      "addedBytes": 986
-    },
-    {
-      "path": "dist/renderer/assets/chunk-view-OOGv87pX.js",
-      "source": "dist/renderer/assets/chunk-view-OOGv87pX.js",
-      "newFile": false,
-      "recipe": "013.gbp.gz",
-      "sha256": "75f36ded81466baad5c186017c32884975736db079598157aedc02cacabe0ba0",
+      "sha256": "fd7d0e9ea8373b81121264e617c6425c9ec9f4bbe34847e0c1530af46e35a076",
       "targetBytes": 172946,
       "addedBytes": 46
     },
     {
-      "path": "dist/renderer/assets/chunk-voice-call-popover-C93okVxn.js",
-      "source": "dist/renderer/assets/chunk-voice-call-popover-C93okVxn.js",
+      "path": "dist/renderer/assets/chunk-view-BWYBthRB.js",
+      "source": "dist/renderer/assets/chunk-view-BWYBthRB.js",
+      "newFile": false,
+      "recipe": "011.gbp.gz",
+      "sha256": "591447d73036f1eb7c97100c005dac44149797bd1b1d1cfe2ff5bb98dddcbd7e",
+      "targetBytes": 108671,
+      "addedBytes": 986
+    },
+    {
+      "path": "dist/renderer/assets/chunk-view-DtQXTC8A.js",
+      "source": "dist/renderer/assets/chunk-view-DtQXTC8A.js",
+      "newFile": false,
+      "recipe": "012.gbp.gz",
+      "sha256": "ee8881c2afaba6b43dab29054c14919711ba0a2f21cea8ac6941a67c6e771910",
+      "targetBytes": 66591,
+      "addedBytes": 17367
+    },
+    {
+      "path": "dist/renderer/assets/chunk-view-qljBckQX.js",
+      "source": "dist/renderer/assets/chunk-view-qljBckQX.js",
+      "newFile": false,
+      "recipe": "013.gbp.gz",
+      "sha256": "107fa26ae6f67f0baff22c405ff924a810c28982ebc9035b1150f883cd535d3f",
+      "targetBytes": 92988,
+      "addedBytes": 4
+    },
+    {
+      "path": "dist/renderer/assets/chunk-voice-call-popover-m-6CyW3I.js",
+      "source": "dist/renderer/assets/chunk-voice-call-popover-m-6CyW3I.js",
       "newFile": false,
       "recipe": "014.gbp.gz",
-      "sha256": "4be247dd5c0edebe6f8d42f4eaf3bdd36e1ff36ee6670b4c8d8c20e442e2bf71",
+      "sha256": "bb3f7fa1691f65a3eb1f47938f1a923ba6aadc201e6f3be5519e8a8a22a3481b",
       "targetBytes": 35236,
       "addedBytes": 2
     },
@@ -146,21 +146,21 @@
       "addedBytes": 478
     },
     {
-      "path": "dist/renderer/assets/index.eager-app-0-DP-OZKaQ.js",
-      "source": "dist/renderer/assets/index.eager-app-0-DP-OZKaQ.js",
+      "path": "dist/renderer/assets/index.eager-app-0-CbRAZvqx.js",
+      "source": "dist/renderer/assets/index.eager-app-0-CbRAZvqx.js",
       "newFile": false,
       "recipe": "016.gbp.gz",
-      "sha256": "691f00af6f7dd1bd7f5e7e13666d971a4fec4ae86821b08b5aaf8a1700b3c5cd",
+      "sha256": "7fce6166597c84e4ca1eab9c1722035110b11b29eeb9f790abe5c897c416f0cb",
       "targetBytes": 1190748,
       "addedBytes": 244
     },
     {
-      "path": "dist/renderer/assets/index.eager-app-3-BTVTCQFy.js",
-      "source": "dist/renderer/assets/index.eager-app-3-BTVTCQFy.js",
+      "path": "dist/renderer/assets/index.eager-app-3-DS79oOlW.js",
+      "source": "dist/renderer/assets/index.eager-app-3-DS79oOlW.js",
       "newFile": false,
       "recipe": "017.gbp.gz",
-      "sha256": "8c7060516495d18002873323e5af2dde201599b8b7efe247817a786e1e50d935",
-      "targetBytes": 1155075,
+      "sha256": "49179bc8a3d922f4e6723a0c102f4154bbcd6a3a17447d8cd00cd7ca35f9e848",
+      "targetBytes": 1155072,
       "addedBytes": 5135
     },
     {
@@ -200,11 +200,11 @@
       "addedBytes": 35
     },
     {
-      "path": "dist/renderer/assets/index.eager-platform-3-ugW36t0a.js",
-      "source": "dist/renderer/assets/index.eager-platform-3-ugW36t0a.js",
+      "path": "dist/renderer/assets/index.eager-platform-3-KZhA-ZZs.js",
+      "source": "dist/renderer/assets/index.eager-platform-3-KZhA-ZZs.js",
       "newFile": false,
       "recipe": "022.gbp.gz",
-      "sha256": "cd6c9ea3d451990576855787f57b8846a2cff0ec523e9e30482cb915052e4341",
+      "sha256": "123e732f0f65a689f4c880f48c3660469d63a0ced7b73d9ed18c33348d0f6177",
       "targetBytes": 1416086,
       "addedBytes": 39
     },
@@ -213,7 +213,7 @@
       "source": "dist/renderer/index.html",
       "newFile": false,
       "recipe": "023.gbp.gz",
-      "sha256": "797e11d1e05c010496f7e0bdbdaa029deb9970eba24846660165961661bdcbb3",
+      "sha256": "f5cf41b94b8efd2ccb7550e1dee16feb207fa09379674b4fe904b7997dd3fde1",
       "targetBytes": 8818,
       "addedBytes": 0
     }

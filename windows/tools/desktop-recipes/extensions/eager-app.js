@@ -1,5 +1,5 @@
 
-// Appended to the original 1.17.0 app module part that holds the Bot settings card (index.eager-app-3;
+// Appended to the original 1.17.1 app module part that holds the Bot settings card (index.eager-app-3;
 // 1.15.x kept it in index.eager-app-2). The recipe names its React, JSX runtime and multi-line Bot
 // field (imported from index.eager-app-2) GrokReact, GrokJsx and GrokTextField and imports
 // GrokDialog, GrokButton and the plain text input GrokInput. 1.15.0 has no
